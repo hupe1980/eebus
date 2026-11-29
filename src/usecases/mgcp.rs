@@ -60,8 +60,8 @@ use crate::model::{
     CmdData, DeviceConfigurationKeyId, DeviceConfigurationKeyName, DeviceConfigurationKeyValueData,
     DeviceConfigurationKeyValueDescriptionData, DeviceConfigurationKeyValueDescriptionListData,
     DeviceConfigurationKeyValueListData, DeviceConfigurationKeyValueType,
-    DeviceConfigurationKeyValueValue, EntityType, FeatureType, Function, Role, ScaledNumber,
-    UnitOfMeasurement,
+    DeviceConfigurationKeyValueValue, EntityType, FeatureType, Function, IntoScaled, Role,
+    ScaledNumber, UnitOfMeasurement,
 };
 use crate::spine::{LocalFeature, Operations};
 use crate::usecases::descriptor::{
@@ -127,15 +127,21 @@ pub fn curtailment_description() -> CmdData {
 
 /// The limitation factor's current value, as a percentage (MGCP Table 24).
 ///
-/// Values outside `0..=100` are clamped: the specification fixes the range, and a factor
-/// above 100 would tell a client it may feed in more than the building can produce.
-pub fn curtailment_value(percent: f64) -> CmdData {
-    let percent = percent.clamp(*CURTAILMENT_RANGE.start(), *CURTAILMENT_RANGE.end());
-    curtailment_value_scaled(ScaledNumber::from_f64(percent, 2).unwrap_or_default())
-}
-
-/// [`curtailment_value`] for a factor given exactly, clamped to [`CURTAILMENT_RANGE`].
-pub fn curtailment_value_scaled(percent: ScaledNumber) -> CmdData {
+/// Takes whatever the caller holds ([`IntoScaled`]): a whole percentage, an exact
+/// [`ScaledNumber`], or an `f64` kept to three decimals. Values outside `0..=100` are
+/// clamped, exactly: the specification fixes the range, and a factor above 100 would tell a
+/// client it may feed in more than the building can produce.
+///
+/// ```
+/// use eebus::model::{CmdData, ScaledNumber};
+/// use eebus::usecases::mgcp::{CURTAILMENT_KEY, curtailment_value, read_curtailment_scaled};
+///
+/// let data = curtailment_value(100.0 / 3.0);
+/// assert_eq!(read_curtailment_scaled(&data, CURTAILMENT_KEY), Some(ScaledNumber::new(33_333, -3)));
+/// assert_eq!(read_curtailment_scaled(&curtailment_value(120), CURTAILMENT_KEY), Some(ScaledNumber::whole(100)));
+/// ```
+pub fn curtailment_value(percent: impl IntoScaled) -> CmdData {
+    let percent = percent.into_scaled();
     CmdData::DeviceConfigurationKeyValueListData(DeviceConfigurationKeyValueListData {
         device_configuration_key_value_data: Some(vec![DeviceConfigurationKeyValueData {
             key_id: Some(CURTAILMENT_KEY),
@@ -185,6 +191,11 @@ pub fn read_curtailment_scaled(
         .and_then(|entry| entry.value.as_ref())
         .and_then(|value| value.scaled_number)
         .filter(|factor| factor.to_f64().is_some())
+}
+
+/// Whether `value` is a quantity: present and representable.
+fn is_present(value: &ScaledNumber) -> bool {
+    value.to_f64().is_some()
 }
 
 /// A factor held to [`CURTAILMENT_RANGE`], exactly: the ends are whole numbers, so a
@@ -295,14 +306,16 @@ impl Curtailment {
             .and_then(|(_, value)| clamp_factor(*value))
     }
 
-    /// The factor as a ceiling in watts, given the building's installed peak power.
-    pub fn limit(&self, nominal_peak_watts: f64) -> Option<FeedInLimit> {
-        self.limit_scaled(ScaledNumber::from_f64(nominal_peak_watts.max(0.0), 3)?)
-    }
-
-    /// [`limit`](Self::limit) with the peak power given exactly.
-    pub fn limit_scaled(&self, nominal_peak: ScaledNumber) -> Option<FeedInLimit> {
-        Some(FeedInLimit::new_scaled(self.factor_scaled()?, nominal_peak))
+    /// The factor as a ceiling in watts, given the building's installed peak power in watts
+    /// ([`IntoScaled`]).
+    ///
+    /// [`None`] while the factor is unknown, or when the peak power is not a number.
+    pub fn limit(&self, nominal_peak: impl IntoScaled) -> Option<FeedInLimit> {
+        let nominal_peak = nominal_peak.into_scaled();
+        if !is_present(&nominal_peak) {
+            return None;
+        }
+        Some(FeedInLimit::new(self.factor_scaled()?, nominal_peak))
     }
 }
 
@@ -324,7 +337,7 @@ impl Curtailment {
 /// use eebus::usecases::mgcp::FeedInLimit;
 ///
 /// // 70 % of a 12 kWp array: the classic §9 configuration.
-/// let limit = FeedInLimit::new(70.0, 12_000.0);
+/// let limit = FeedInLimit::new(70, 12_000);
 /// assert_eq!(limit.watts(), 8_400.0);
 /// assert!(limit.permits(8_000.0));
 /// assert!(!limit.permits(9_000.0));
@@ -336,37 +349,30 @@ pub struct FeedInLimit {
 }
 
 impl FeedInLimit {
-    /// A ceiling from the factor and the building's cumulated nominal PV peak power.
+    /// A ceiling from the factor, as a percentage, and the building's cumulated nominal PV
+    /// peak power, in watts — each whatever the caller holds ([`IntoScaled`]).
     ///
-    /// The factor is clamped to [`CURTAILMENT_RANGE`], as
-    /// [`curtailment_value`] clamps it on the way out: a factor above 100 % would
-    /// otherwise permit more feed-in than the array can produce, which is not a
-    /// limitation at all. Both go to exact values at three decimals.
-    pub fn new(factor_percent: f64, nominal_peak_watts: f64) -> Self {
-        Self::new_scaled(
-            ScaledNumber::from_f64(factor_percent, 3).unwrap_or_default(),
-            ScaledNumber::from_f64(nominal_peak_watts.max(0.0), 3).unwrap_or_default(),
-        )
-    }
-
-    /// A ceiling from the factor and the peak power, exactly.
+    /// The factor is clamped to [`CURTAILMENT_RANGE`], as [`curtailment_value`] clamps it
+    /// on the way out: a factor above 100 % would otherwise permit more feed-in than the
+    /// array can produce, which is not a limitation at all. A negative peak power is zero.
     ///
     /// ```
     /// use eebus::model::ScaledNumber;
     /// use eebus::usecases::mgcp::FeedInLimit;
     ///
-    /// let limit = FeedInLimit::new_scaled(ScaledNumber::whole(7), ScaledNumber::whole(9_900));
+    /// let limit = FeedInLimit::new(7, 9_900);
     /// assert_eq!(limit.scaled(), Some(ScaledNumber::whole(693)));
-    /// assert_eq!(limit.watts(), 693.0);
+    /// assert_eq!(limit, FeedInLimit::new(ScaledNumber::new(70, -1), 9_900.0));
     /// ```
-    pub fn new_scaled(factor_percent: ScaledNumber, nominal_peak: ScaledNumber) -> Self {
-        let nominal_peak = if nominal_peak.to_f64().is_some_and(|w| w < 0.0) {
+    pub fn new(factor_percent: impl IntoScaled, nominal_peak: impl IntoScaled) -> Self {
+        let nominal_peak = nominal_peak.into_scaled();
+        let nominal_peak = if nominal_peak.number.is_some_and(|n| n.get() < 0) {
             ScaledNumber::whole(0)
         } else {
             nominal_peak.canonical()
         };
         Self {
-            factor: clamp_factor(factor_percent).unwrap_or_default(),
+            factor: clamp_factor(factor_percent.into_scaled()).unwrap_or_default(),
             nominal_peak,
         }
     }
@@ -382,10 +388,13 @@ impl FeedInLimit {
     pub fn from_data(
         data: &CmdData,
         key: DeviceConfigurationKeyId,
-        nominal_peak_watts: f64,
+        nominal_peak: impl IntoScaled,
     ) -> Option<Self> {
-        let peak = ScaledNumber::from_f64(nominal_peak_watts.max(0.0), 3)?;
-        read_curtailment_scaled(data, key).map(|factor| Self::new_scaled(factor, peak))
+        let nominal_peak = nominal_peak.into_scaled();
+        if !is_present(&nominal_peak) {
+            return None;
+        }
+        read_curtailment_scaled(data, key).map(|factor| Self::new(factor, nominal_peak))
     }
 
     /// The factor as it crossed the wire, as a percentage.
@@ -433,7 +442,7 @@ impl FeedInLimit {
     /// [`LimitWrite`]: crate::usecases::limitation::LimitWrite
     pub fn as_production_limit(self) -> crate::usecases::limitation::LimitWrite {
         match self.scaled() {
-            Some(watts) => crate::usecases::limitation::LimitWrite::active_scaled(watts),
+            Some(watts) => crate::usecases::limitation::LimitWrite::active(watts),
             None => crate::usecases::limitation::LimitWrite::active(self.watts()),
         }
     }
@@ -651,11 +660,11 @@ mod tests {
         }
         let mut factor = Curtailment::new();
         factor.describe(&curtailment_description());
-        factor.apply(&curtailment_value_scaled(ScaledNumber::new(705, -1)));
+        factor.apply(&curtailment_value(ScaledNumber::new(705, -1)));
         assert_eq!(factor.factor_scaled(), Some(ScaledNumber::new(705, -1)));
         assert_eq!(
             factor
-                .limit_scaled(ScaledNumber::whole(10_000))
+                .limit(ScaledNumber::whole(10_000))
                 .and_then(FeedInLimit::scaled),
             Some(ScaledNumber::whole(7_050))
         );

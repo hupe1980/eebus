@@ -710,7 +710,7 @@ fn production_limit_sign_is_exact_at_the_numeric_boundaries() {
             .is_err()
     );
     assert!(
-        LimitWrite::active_scaled(ScaledNumber::new(-1, i16::MIN))
+        LimitWrite::active(ScaledNumber::new(-1, i16::MIN))
             .check()
             .is_err()
     );
@@ -754,7 +754,7 @@ proptest! {
         use eebus::usecases::cob::{
             self, BatteryControl, CobConfig, ControlMode, EffectiveControl, InverterKind, SetpointWrite,
         };
-        let write = SetpointWrite::active_for_scaled(value, Duration::from_secs(60 * minutes + 60));
+        let write = SetpointWrite::active_for(value, Duration::from_secs(60 * minutes + 60));
         let mut inverter = BatteryControl::new(
             CobConfig::new(InverterKind::Battery, Duration::from_secs(2 * 3_600)),
             Duration::ZERO,
@@ -771,4 +771,64 @@ proptest! {
         let published = cob::read_setpoint_write(&cob::setpoint_data(&inverter)).expect("published");
         prop_assert_eq!(published.scaled(), value.canonical());
     }
+}
+
+// ---- exact text and one way in (022) --------------------------------------------------
+
+proptest! {
+    /// 022-exact-by-default/SR-026, SR-027 (SC-001): over every mantissa and every scale, the
+    /// printed text is short and reads back as the same quantity.
+    #[test]
+    fn every_quantity_prints_short_and_parses_back(number in any::<i64>(), scale in any::<i16>()) {
+        let value = ScaledNumber::new(number, scale);
+        let printed = value.to_string();
+        prop_assert!(printed.len() <= ScaledNumber::MAX_TEXT_LEN, "{} is too long", printed);
+        prop_assert_eq!(printed.parse::<ScaledNumber>(), Ok(value.canonical()));
+    }
+
+    /// 022-exact-by-default/SR-028: arbitrary text never panics the parser, and whatever it
+    /// accepts prints back to something that parses to the same value.
+    #[test]
+    fn arbitrary_text_never_panics_the_parser(text in "[-+.eE0-9a-z ]{0,40}|\\PC{0,40}") {
+        if let Ok(value) = text.parse::<ScaledNumber>() {
+            prop_assert_eq!(value, value.canonical());
+            prop_assert_eq!(value.to_string().parse::<ScaledNumber>(), Ok(value));
+        }
+    }
+
+    /// 022-exact-by-default/SR-030: a decimal with at most three decimals, read as a float and
+    /// converted, is that decimal — below 10¹², where such a decimal names one float only.
+    #[test]
+    fn a_float_converts_to_the_decimal_it_was_written_as(
+        mantissa in -999_999_999_999_999i64..=999_999_999_999_999,
+        decimals in 0i16..=3,
+    ) {
+        use eebus::model::IntoScaled;
+        let exact = ScaledNumber::new(mantissa, -decimals);
+        let float: f64 = exact.to_string().parse().unwrap();
+        prop_assert_eq!(float.into_scaled(), exact.canonical());
+    }
+
+    /// `round_half_away` agrees with `f64::round` everywhere, including above 2⁵² and 2⁶³.
+    #[test]
+    fn round_half_away_agrees_with_std(v in any::<f64>()) {
+        let ours = eebus::model::round_half_away(v);
+        let std = v.round();
+        prop_assert!(ours == std || (ours.is_nan() && std.is_nan()), "{} → {} vs {}", v, ours, std);
+    }
+}
+
+/// The inputs a shift-and-cast rounding gets wrong: just below ½, above 2⁵², above 2⁶³.
+#[test]
+fn round_half_away_is_exact_at_its_old_failures() {
+    use eebus::model::round_half_away;
+    assert_eq!(round_half_away(0.499_999_999_999_999_94), 0.0);
+    assert_eq!(round_half_away(-0.499_999_999_999_999_94), 0.0);
+    assert_eq!(
+        round_half_away(4_503_599_627_370_497.0),
+        4_503_599_627_370_497.0
+    );
+    assert_eq!(round_half_away(1e30), 1e30);
+    assert_eq!(round_half_away(2.5), 3.0);
+    assert_eq!(round_half_away(-2.5), -3.0);
 }

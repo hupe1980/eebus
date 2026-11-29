@@ -41,7 +41,7 @@ What differs per use case is whether the API takes a **signed value** or a **mag
 
 LPC and LPP share one state machine, and both sides of it — the Energy Guard and the
 Controllable System — take the limit as a **nonnegative magnitude**. "Cap at 4 kW" is
-`LimitWrite::active(4_000.0)` in both directions. The direction is a property of the use
+`LimitWrite::active(4_000)` in both directions. The direction is a property of the use
 case, applied at the wire boundary: LPC writes +4 000 W, LPP writes −4 000 W, and both read
 the signed value back as 4 000. The failsafe limit and the nominal maximum are magnitudes on
 the wire as well; only the *active* production limit carries the minus sign.
@@ -50,7 +50,7 @@ the wire as well; only the *active* production limit carries the minus sign.
 use eebus::usecases::limitation::LimitWrite;
 
 // The same request, whichever direction the guard was built for.
-guard.require(&inverter, Some(LimitWrite::active(4_000.0)), now)?;
+guard.require(&inverter, Some(LimitWrite::active(4_000)), now)?;
 ```
 
 ## Counters of production

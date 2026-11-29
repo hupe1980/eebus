@@ -86,9 +86,9 @@ use crate::model::{
     CmdData, DeviceConfigurationKeyId, DeviceConfigurationKeyName, DeviceConfigurationKeyValueData,
     DeviceConfigurationKeyValueDescriptionData, DeviceConfigurationKeyValueDescriptionListData,
     DeviceConfigurationKeyValueListData, DeviceConfigurationKeyValueType,
-    DeviceConfigurationKeyValueValue, EntityType, ErrorNumber, FeatureType, Function, Role,
-    ScaledNumber, ScopeType, SetpointData, SetpointDescriptionData, SetpointDescriptionListData,
-    SetpointId, SetpointListData, SetpointType, UnitOfMeasurement,
+    DeviceConfigurationKeyValueValue, EntityType, ErrorNumber, FeatureType, Function, IntoScaled,
+    Role, ScaledNumber, ScopeType, SetpointData, SetpointDescriptionData,
+    SetpointDescriptionListData, SetpointId, SetpointListData, SetpointType, UnitOfMeasurement,
 };
 use crate::spine::{LocalFeature, Operations};
 use crate::usecases::descriptor::{ActorRole, FunctionUse, Scenario, Support, UseCaseDescriptor};
@@ -318,44 +318,36 @@ pub struct SetpointWrite {
 }
 
 impl SetpointWrite {
-    /// An activated setpoint without a duration, exactly.
+    /// An activated setpoint without a duration, passive sign convention: positive
+    /// charges, negative discharges.
+    ///
+    /// Takes whatever the caller holds ([`IntoScaled`]): whole watts, an exact
+    /// [`ScaledNumber`], or an `f64` kept to a milliwatt. NaN and ±∞ become an absent
+    /// value, which the inverter refuses as [`NackReason::NotFinite`].
     ///
     /// ```
     /// use eebus::model::ScaledNumber;
     /// use eebus::usecases::cob::SetpointWrite;
     ///
-    /// let discharge = SetpointWrite::active_scaled(ScaledNumber::new(-25_005, -1));
-    /// assert_eq!(discharge.watts(), -2_500.5);
+    /// let discharge = SetpointWrite::active(ScaledNumber::new(-25_005, -1));
     /// assert_eq!(discharge, SetpointWrite::active(-2_500.5));
-    /// assert_eq!(SetpointWrite::active(4_000.0).scaled().to_i64(), Some(4_000));
+    /// assert_eq!(discharge.to_string(), "-2500.5 W");
+    /// assert_eq!(SetpointWrite::active(4_000).scaled().to_i64(), Some(4_000));
     /// ```
-    pub fn active_scaled(value: ScaledNumber) -> Self {
+    pub fn active(watts: impl IntoScaled) -> Self {
         Self {
             is_active: true,
-            value: value.canonical(),
+            value: watts.into_scaled().canonical(),
             duration: None,
         }
     }
 
-    /// An activated setpoint valid for `duration`, exactly.
-    pub fn active_for_scaled(value: ScaledNumber, duration: Duration) -> Self {
+    /// An activated setpoint valid for `duration`.
+    pub fn active_for(watts: impl IntoScaled, duration: Duration) -> Self {
         Self {
             duration: Some(duration),
-            ..Self::active_scaled(value)
+            ..Self::active(watts)
         }
-    }
-
-    /// An activated setpoint without a duration, to a milliwatt.
-    ///
-    /// NaN and ±∞ become an absent value, which the inverter refuses as
-    /// [`NackReason::NotFinite`].
-    pub fn active(watts: f64) -> Self {
-        Self::active_scaled(exact_watts(watts))
-    }
-
-    /// An activated setpoint valid for `duration`, to a milliwatt.
-    pub fn active_for(watts: f64, duration: Duration) -> Self {
-        Self::active_for_scaled(exact_watts(watts), duration)
     }
 
     /// A deactivated setpoint, which hands the inverter back to its default.
@@ -378,12 +370,11 @@ impl SetpointWrite {
     }
 }
 
-/// `watts` to a milliwatt, canonical; absent when it is not a number, which the inverter
-/// then refuses as [`NackReason::NotFinite`].
-fn exact_watts(watts: f64) -> ScaledNumber {
-    ScaledNumber::from_f64(watts, 3)
-        .map(ScaledNumber::canonical)
-        .unwrap_or_default()
+/// `-2500.5 W`, `-2500.5 W for 900 s`, `deactivated`.
+impl core::fmt::Display for SetpointWrite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        crate::usecases::limitation::fmt_write(f, self.is_active, self.value, self.duration)
+    }
 }
 
 /// Whether `value` is a quantity at all: present and representable.
@@ -470,29 +461,17 @@ impl CobConfig {
         }
     }
 
-    /// Sets the failsafe setpoint, in watts, to a milliwatt.
+    /// Sets the failsafe setpoint, in watts ([`IntoScaled`]).
     #[must_use]
-    pub fn with_failsafe(self, watts: f64) -> Self {
-        self.with_failsafe_scaled(exact_watts(watts))
-    }
-
-    /// Sets the failsafe setpoint, in watts, exactly.
-    #[must_use]
-    pub fn with_failsafe_scaled(mut self, value: ScaledNumber) -> Self {
-        self.failsafe = value.canonical();
+    pub fn with_failsafe(mut self, watts: impl IntoScaled) -> Self {
+        self.failsafe = watts.into_scaled().canonical();
         self
     }
 
-    /// Sets the default setpoint, in watts, to a milliwatt.
+    /// Sets the default setpoint, in watts ([`IntoScaled`]).
     #[must_use]
-    pub fn with_default(self, watts: f64) -> Self {
-        self.with_default_scaled(exact_watts(watts))
-    }
-
-    /// Sets the default setpoint, in watts, exactly.
-    #[must_use]
-    pub fn with_default_scaled(mut self, value: ScaledNumber) -> Self {
-        self.default = value.canonical();
+    pub fn with_default(mut self, watts: impl IntoScaled) -> Self {
+        self.default = watts.into_scaled().canonical();
         self
     }
 
@@ -1002,7 +981,7 @@ pub fn read_setpoint_write(data: &CmdData) -> Option<SetpointWrite> {
 /// use eebus::model::ScaledNumber;
 /// use eebus::usecases::cob::{self, SetpointWrite};
 ///
-/// let write = SetpointWrite::active_for_scaled(ScaledNumber::whole(-3_000), Duration::from_secs(900));
+/// let write = SetpointWrite::active_for(ScaledNumber::whole(-3_000), Duration::from_secs(900));
 /// let payload = cob::setpoint_write_data(&write, cob::SETPOINT_ID);
 /// assert_eq!(cob::read_setpoint_write(&payload), Some(write));
 /// ```
@@ -1682,7 +1661,7 @@ mod tests {
         assert_eq!(read_setpoint_write(&overflowing), None, "NACK, not zero");
 
         let outcome = inverter.on_setpoint(
-            &SetpointWrite::active_scaled(ScaledNumber::new(i64::MAX, i16::MAX)),
+            &SetpointWrite::active(ScaledNumber::new(i64::MAX, i16::MAX)),
             true,
             secs(13),
         );
@@ -1703,7 +1682,7 @@ mod tests {
     #[test]
     fn configured_power_is_published_and_read_exactly() {
         let config = CobConfig::new(InverterKind::Hybrid, secs(2 * 3_600))
-            .with_default_scaled(ScaledNumber::new(1_234_567, -3))
+            .with_default(ScaledNumber::new(1_234_567, -3))
             .with_failsafe(-500.0);
         let inverter = BatteryControl::new(config, secs(0));
         let published = configuration_values(&inverter);
@@ -1728,8 +1707,8 @@ mod tests {
     #[test]
     fn the_cem_write_round_trips_through_the_inverter_reader() {
         for write in [
-            SetpointWrite::active_for_scaled(ScaledNumber::whole(4_000), secs(900)),
-            SetpointWrite::active_scaled(ScaledNumber::new(-25_005, -1)),
+            SetpointWrite::active_for(ScaledNumber::whole(4_000), secs(900)),
+            SetpointWrite::active(ScaledNumber::new(-25_005, -1)),
             SetpointWrite::deactivated(),
         ] {
             let payload = setpoint_write_data(&write, SETPOINT_ID);

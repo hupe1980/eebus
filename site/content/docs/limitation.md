@@ -181,7 +181,7 @@ policy sees 4,000 W and its SPINE readback reports −4,000 W.
 
 | Grid request | Local `require` argument | LPC wire value | LPP wire value | `isLimitActive` |
 |---|---|---:|---:|---|
-| Limit to 4 kW | `Some(LimitWrite::active(4_000.0))` | +4,000 W | −4,000 W | `true` |
+| Limit to 4 kW | `Some(LimitWrite::active(4_000))` | +4,000 W | −4,000 W | `true` |
 | Limit to zero | `Some(LimitWrite::active(0.0))` | 0 W | 0 W | `true` |
 | Release the limit | `None` | 0 W | 0 W | `false` |
 
@@ -191,28 +191,23 @@ all use nonnegative wire values. The tester signal `lpp:limit` follows the activ
 wire sign. Application policies and audit records report the magnitude. When
 `isLimitActive` is false the peer ignores the numeric limit. See §2.8.1 and Tables 22–23 of the [LPP technical specification](https://www.eebus.org/specifications/).
 
-Use `ScaledNumber` to pass precise decimal magnitudes through the guard, the appliance's
-policy and its audit log. The nominal maximum is exact too: `CsConfig::with_nominal_max_scaled`
-and `with_contractual_max_scaled` publish the configured value digit for digit, and
-`NominalMax::scaled()` reads it back. Every use case's sign rule is on
+Every constructor takes `impl IntoScaled`: whole watts, an exact `ScaledNumber`, or an
+`f64` kept to three decimals. Values are held exactly through the guard, the appliance's
+policy and the audit log, and print exactly. Every use case's sign rule is on
 [one page](@/docs/sign-conventions.md).
 
 ```rust
-use eebus::model::ScaledNumber;
-
-let config = CsConfig::new_scaled(ScaledNumber::new(42_005, -1), failsafe_duration);
-guard.require(&device, Some(LimitWrite::active_scaled(ScaledNumber::whole(3_000))), now)?;
-let applied = pump.system().effective_limit().scaled();   // Some(3000 W), exactly
+let config = CsConfig::new(ScaledNumber::new(42_005, -1), failsafe_duration);
+guard.require(&device, Some(LimitWrite::active(3_000)), now)?;
+let applied = pump.system().effective_limit();   // prints "3000 W (active)"
 ```
-
-From `f64`, a value keeps three decimals; a whole number of watts goes out at scale 0.
 
 ## The other half: the Energy Guard
 
 The controlling side's rules live behind one call:
 
 ```rust
-guard.require(&device, Some(LimitWrite::active(4_200.0)), now)?;
+guard.require(&device, Some(LimitWrite::active(4_200)), now)?;
 ```
 
 The guard holds a requirement made before the peer is reachable. A successful

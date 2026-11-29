@@ -748,9 +748,9 @@ fn the_floor_policy_accepts_a_deactivation_and_a_limit_at_the_floor() {
 
 /// A limit that is not a quantity never reaches the wire ([LPC/LPP-001]).
 ///
-/// NaN used to become `0 × 10⁰` — a full curtailment — and a negative limit went out
-/// as asked, for the device to refuse. The guard refuses both itself, tells the
-/// application, and leaves the limit it was already holding in force.
+/// NaN as `0 × 10⁰` would be a full curtailment, and a negative limit would be left for
+/// the device to refuse. The guard refuses both itself, tells the application, and leaves
+/// the limit it was already holding in force.
 #[test]
 fn a_limit_that_is_not_a_quantity_is_refused_before_it_is_sent() {
     let mut pair = Pair::new();
@@ -762,12 +762,14 @@ fn a_limit_that_is_not_a_quantity_is_refused_before_it_is_sent() {
     pair.forget_history();
 
     let device = pair.device();
-    for watts in [f64::NAN, f64::INFINITY, -1.0] {
+    // 022-exact-by-default/SR-029: a float below half a negative milliwatt is refused too,
+    // never rounded to a 0 W limit.
+    for watts in [f64::NAN, f64::INFINITY, -1.0, -0.0004] {
         let refused = pair
             .guard
             .require(&device, Some(LimitWrite::active(watts)), pair.now)
             .expect_err("refused");
-        assert!(refused.watts.is_nan() || refused.watts == watts);
+        assert_eq!(refused.value, LimitWrite::active(watts).scaled());
         assert!(
             pair.guard
                 .require_all(Some(LimitWrite::active(watts)), pair.now)
@@ -808,7 +810,7 @@ fn a_fractional_limit_arrives_exactly_as_it_was_written() {
 
     let exact = ScaledNumber::new(42_005, -1);
     pair.guard
-        .require(&device, Some(LimitWrite::active_scaled(exact)), pair.now)
+        .require(&device, Some(LimitWrite::active(exact)), pair.now)
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 

@@ -811,7 +811,7 @@ fn a_failsafe_configured_exactly_is_published_and_applied_exactly() {
 
     let exact = ScaledNumber::new(42_005, -1);
     let cs = limitation::ControllableSystem::new(
-        CsConfig::new_scaled(exact, Duration::from_secs(2 * 3_600)),
+        CsConfig::new(exact, Duration::from_secs(2 * 3_600)),
         Duration::ZERO,
     );
     assert_eq!(cs.effective_limit(), EffectiveLimit::Failsafe(exact));

@@ -91,19 +91,18 @@ is on [one page](@/docs/sign-conventions.md).
 
 **Every power is exact.** The setpoint, default and failsafe values are stored as the
 `ScaledNumber` that was written or configured, and published back unchanged.
-`SetpointWrite::active_scaled` takes an exact value. `active(f64)` rounds to the nearest
-milliwatt. `ScaledNumber::to_i64()` returns whole watts without float arithmetic.
+`SetpointWrite::active` takes whole watts, a `ScaledNumber` or an `f64` (kept to a
+milliwatt). `ScaledNumber::to_i64()` returns whole watts without float arithmetic.
 
 **The manager uses the same types.** `cob::setpoint_write_data` builds the CEM's write, and
 `read_setpoint_write` recovers it unchanged. `configured_power_payload` and
 `read_configured_power` do the same for the default and failsafe keys.
 
 ```rust
-use eebus::model::ScaledNumber;
 use eebus::usecases::cob::{self, SetpointWrite};
 
 // The CEM: discharge at 2.5 kW for fifteen minutes, against the inverter's own setpoint id.
-let write = SetpointWrite::active_for_scaled(ScaledNumber::whole(-2_500), fifteen_minutes);
+let write = SetpointWrite::active_for(-2_500, fifteen_minutes);
 let payload = cob::setpoint_write_data(&write, inverter_setpoint_id);
 engine.write(&inverter_setpoint_feature, &cem_setpoint_client, payload, false, now);
 ```

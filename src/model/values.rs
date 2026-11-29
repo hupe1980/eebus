@@ -139,18 +139,20 @@ impl ScaledNumber {
         for decimals in 0..=max_decimals {
             let scaled = shift_decimal(value, decimals);
             let rounded = round_half_away(scaled);
-            // The tolerance is relative: an absolute 1e-9 is meaningless beside a
-            // megawatt and impossibly strict beside a microamp.
-            if abs_f64(scaled - rounded) <= abs_f64(scaled) * 1e-12 && fits_i64(rounded) {
+            // The fewest decimals whose decimal *is* this float — reads back as exactly
+            // `value` — which is the float's shortest spelling when it has that few. No
+            // tolerance: a relative one drops real digits of a large value, and float
+            // noise (`0.1 + 0.2`) has no short spelling, so the rounding at
+            // `max_decimals` below removes it.
+            if fits_i64(rounded) && scaled_to_f64(rounded as i64, -decimals) == Some(value) {
                 return Some(Self::new(rounded as i64, -decimals));
             }
         }
+        // No short spelling: round at `max_decimals`, and drop the zeros that leaves
+        // (`0.1 + 0.2` is `300 × 10⁻³` here, `3 × 10⁻¹` returned).
         let scaled = shift_decimal(value, max_decimals);
         let (scaled, extra) = fit_to_i64(scaled);
-        Some(Self::new(
-            round_half_away(scaled) as i64,
-            extra - max_decimals,
-        ))
+        Some(Self::new(round_half_away(scaled) as i64, extra - max_decimals).canonical())
     }
 
     /// The same value in its one canonical spelling: a whole value at scale 0
@@ -229,12 +231,368 @@ impl ScaledNumber {
 /// the `f64` it stands beside.
 impl Copy for ScaledNumber {}
 
+/// `4200.5`, `-0.25`, `1e30`, `1.5e-40`, `<unset>`: the decimal the value denotes, exactly.
+///
+/// Computed from `number` and `scale` with integer arithmetic only, so a value no `f64` can
+/// hold prints as itself rather than as a neighbour of it. The form is plain decimal when the
+/// leading digit's power of ten `e` satisfies `-7 < e < 21` — every watt, ampere and
+/// percentage a device sends — and Rust's `LowerExp` spelling outside that window, so no
+/// value prints longer than [`ScaledNumber::MAX_TEXT_LEN`] characters however large its
+/// scale. Width, fill and alignment are honoured; [`FromStr`](core::str::FromStr) reads the
+/// text back to the same quantity.
+///
+/// ```
+/// use eebus::model::ScaledNumber;
+///
+/// assert_eq!(ScaledNumber::new(42_005, -1).to_string(), "4200.5");
+/// assert_eq!(ScaledNumber::new(42, 2).to_string(), "4200");
+/// assert_eq!(ScaledNumber::new(123_456_789_123_456_789, -9).to_string(), "123456789.123456789");
+/// assert_eq!(ScaledNumber::new(1, -400).to_string(), "1e-400");
+/// assert_eq!(ScaledNumber::default().to_string(), "<unset>");
+/// assert_eq!(format!("[{:>8}]", ScaledNumber::new(-25, -2)), "[   -0.25]");
+/// ```
 impl core::fmt::Display for ScaledNumber {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self.to_f64() {
-            Some(v) => write!(f, "{v}"),
-            None => f.write_str("<unset>"),
+        let Some(number) = self.number else {
+            return f.pad("<unset>");
+        };
+        let mut text = Text::default();
+        write_exact(&mut text, number.get(), self.scale.map_or(0, Scale::get));
+        f.pad(text.as_str())
+    }
+}
+
+impl ScaledNumber {
+    /// The longest text [`Display`](core::fmt::Display) produces: a sign, nineteen digits,
+    /// a point and a five-digit negative exponent (`-9.223372036854775808e-32750`).
+    pub const MAX_TEXT_LEN: usize = 28;
+}
+
+/// A fixed buffer the printed form is assembled in, so printing allocates nothing.
+#[derive(Default)]
+struct Text {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl Text {
+    fn push(&mut self, byte: u8) {
+        // `MAX_TEXT_LEN` < 32, so this never fills; the guard keeps a mistake from panicking.
+        if let Some(slot) = self.bytes.get_mut(self.len) {
+            *slot = byte;
+            self.len += 1;
         }
+    }
+
+    fn push_all(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.push(b));
+    }
+
+    fn as_str(&self) -> &str {
+        // Only ASCII digits, `-`, `.` and `e` are ever pushed.
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+/// The decimal digits of `n`, most significant first, and how many there are.
+fn decimal_digits(mut n: u64) -> ([u8; 20], usize) {
+    let mut reversed = [0u8; 20];
+    let mut len = 0;
+    loop {
+        reversed[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut digits = [0u8; 20];
+    for i in 0..len {
+        digits[i] = reversed[len - 1 - i];
+    }
+    (digits, len)
+}
+
+/// `number × 10^scale` as exact text; see the `Display` impl for the form.
+fn write_exact(text: &mut Text, number: i64, scale: i16) {
+    let mut magnitude = number.unsigned_abs();
+    if magnitude == 0 {
+        text.push(b'0');
+        return;
+    }
+    let mut exponent = i32::from(scale);
+    while magnitude.is_multiple_of(10) {
+        magnitude /= 10;
+        exponent += 1;
+    }
+    let (digits, len) = decimal_digits(magnitude);
+    let digits = &digits[..len];
+    let len = len as i32;
+    // The power of ten of the leading digit.
+    let adjusted = exponent + len - 1;
+    if number < 0 {
+        text.push(b'-');
+    }
+    if -7 < adjusted && adjusted < 21 {
+        if exponent >= 0 {
+            text.push_all(digits);
+            (0..exponent).for_each(|_| text.push(b'0'));
+        } else {
+            let point = len + exponent;
+            if point > 0 {
+                let (whole, fraction) = digits.split_at(point as usize);
+                text.push_all(whole);
+                text.push(b'.');
+                text.push_all(fraction);
+            } else {
+                text.push_all(b"0.");
+                (0..-point).for_each(|_| text.push(b'0'));
+                text.push_all(digits);
+            }
+        }
+    } else {
+        text.push(digits[0]);
+        if digits.len() > 1 {
+            text.push(b'.');
+            text.push_all(&digits[1..]);
+        }
+        text.push(b'e');
+        if adjusted < 0 {
+            text.push(b'-');
+        }
+        let (exp_digits, exp_len) = decimal_digits(u64::from(adjusted.unsigned_abs()));
+        text.push_all(&exp_digits[..exp_len]);
+    }
+}
+
+/// Why a text is not an exact quantity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ParseScaledNumberError {
+    /// Not a decimal number: empty, a stray character, no digit, a lone sign, point or
+    /// exponent marker, or a word such as `inf` or `nan`.
+    #[error("not a decimal number")]
+    Malformed,
+    /// More significant digits than an `i64` mantissa holds. Refused, never rounded.
+    #[error("more significant digits than the mantissa holds")]
+    TooPrecise,
+    /// A power of ten outside the signed 16-bit `scale`.
+    #[error("the exponent is outside the scale's range")]
+    OutOfRange,
+}
+
+/// Reads a decimal text — `4200.5`, `-0.25`, `+7`, `1e30`, `1.5E-3`, `.5`, `5.` — exactly.
+///
+/// The inverse of [`Display`](core::fmt::Display): the result is in canonical form, and
+/// `x.to_string().parse()` is `x.canonical()` for every `x` with a number. Leading zeros
+/// and trailing zeros cost nothing; anything an `i64` mantissa and an `i16` scale cannot
+/// hold is refused rather than rounded. One pass, no allocation, and no input — however
+/// long — makes it panic.
+///
+/// ```
+/// use eebus::model::{ParseScaledNumberError, ScaledNumber};
+///
+/// assert_eq!("4200.5".parse(), Ok(ScaledNumber::new(42_005, -1)));
+/// assert_eq!("4200.000".parse(), Ok(ScaledNumber::whole(4_200)));
+/// assert_eq!("1.5E-3".parse(), Ok(ScaledNumber::new(15, -4)));
+/// assert_eq!("4200.00000000000000001".parse::<ScaledNumber>(), Err(ParseScaledNumberError::TooPrecise));
+/// assert_eq!("nan".parse::<ScaledNumber>(), Err(ParseScaledNumberError::Malformed));
+/// ```
+impl core::str::FromStr for ScaledNumber {
+    type Err = ParseScaledNumberError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        use ParseScaledNumberError::{Malformed, OutOfRange, TooPrecise};
+
+        let bytes = text.as_bytes();
+        let (negative, mut at) = match bytes.first() {
+            Some(b'-') => (true, 1),
+            Some(b'+') => (false, 1),
+            _ => (false, 0),
+        };
+
+        let mut magnitude: u64 = 0;
+        // Zeros after the last nonzero digit, not yet multiplied in: they either become
+        // digits, when another nonzero digit follows, or fold into the exponent.
+        let mut pending_zeros: i64 = 0;
+        let mut exponent: i64 = 0;
+        let mut any_digit = false;
+        let mut seen_point = false;
+        while let Some(&byte) = bytes.get(at) {
+            match byte {
+                b'.' if !seen_point => seen_point = true,
+                b'0'..=b'9' => {
+                    any_digit = true;
+                    if seen_point {
+                        exponent = exponent.saturating_sub(1);
+                    }
+                    let digit = u64::from(byte - b'0');
+                    if digit == 0 {
+                        if magnitude != 0 {
+                            pending_zeros = pending_zeros.saturating_add(1);
+                        }
+                    } else {
+                        // Bounded: the nineteenth multiplication overflows, so a long run
+                        // of zeros is refused after at most nineteen steps.
+                        for _ in 0..pending_zeros {
+                            magnitude = magnitude.checked_mul(10).ok_or(TooPrecise)?;
+                        }
+                        pending_zeros = 0;
+                        magnitude = magnitude
+                            .checked_mul(10)
+                            .and_then(|m| m.checked_add(digit))
+                            .ok_or(TooPrecise)?;
+                    }
+                }
+                _ => break,
+            }
+            at += 1;
+        }
+        if !any_digit {
+            return Err(Malformed);
+        }
+        exponent = exponent.saturating_add(pending_zeros);
+
+        if let Some(b'e' | b'E') = bytes.get(at) {
+            at += 1;
+            let exponent_negative = match bytes.get(at) {
+                Some(b'-') => {
+                    at += 1;
+                    true
+                }
+                Some(b'+') => {
+                    at += 1;
+                    false
+                }
+                _ => false,
+            };
+            let start = at;
+            let mut written: i64 = 0;
+            while let Some(&byte @ b'0'..=b'9') = bytes.get(at) {
+                written = written
+                    .saturating_mul(10)
+                    .saturating_add(i64::from(byte - b'0'));
+                at += 1;
+            }
+            if at == start {
+                return Err(Malformed);
+            }
+            exponent = if exponent_negative {
+                exponent.saturating_sub(written)
+            } else {
+                exponent.saturating_add(written)
+            };
+        }
+        if at != bytes.len() {
+            return Err(Malformed);
+        }
+
+        if magnitude == 0 {
+            return Ok(Self::whole(0));
+        }
+        // A negative mantissa reaches one further than a positive one: `i64::MIN`.
+        let limit = if negative {
+            1u64 << 63
+        } else {
+            i64::MAX.unsigned_abs()
+        };
+        if magnitude > limit {
+            return Err(TooPrecise);
+        }
+        // An exponent above the scale's range may still be held by widening the mantissa,
+        // as canonical form does: `1e32785` is `10¹⁸ × 10³²⁷⁶⁷`.
+        while exponent > i64::from(i16::MAX) {
+            magnitude = magnitude
+                .checked_mul(10)
+                .filter(|&m| m <= limit)
+                .ok_or(OutOfRange)?;
+            exponent -= 1;
+        }
+        let scale = i16::try_from(exponent).map_err(|_| OutOfRange)?;
+        let number = if negative {
+            0i64.checked_sub_unsigned(magnitude)
+        } else {
+            i64::try_from(magnitude).ok()
+        }
+        .ok_or(TooPrecise)?;
+        Ok(Self::new(number, scale).canonical())
+    }
+}
+
+/// The one way a caller's number becomes an exact quantity.
+///
+/// Every constructor and setter in this crate that takes a limit, setpoint, failsafe,
+/// maximum or factor takes `impl IntoScaled`, so a caller passes whatever it holds:
+///
+/// - a [`ScaledNumber`], as it is (the constructor stores its canonical form);
+/// - an integer (`i8` to `i64`, `u8` to `u32`), as a whole value;
+/// - an `f64` or `f32`, to three decimals — a milliwatt, a milliampere, a thousandth of a
+///   percent. NaN and ±∞ convert to an absent value, which every use case refuses, never to
+///   a zero. A negative value that is zero at three decimals converts to an absent value
+///   too: rounding it to `0` would turn a refusable negative limit into a full curtailment.
+///
+/// It is open: a crate with its own exact power type implements it once and passes that
+/// type straight in.
+///
+/// ```
+/// use eebus::model::{IntoScaled, ScaledNumber};
+/// use eebus::usecases::limitation::LimitWrite;
+///
+/// assert_eq!(LimitWrite::active(4_200), LimitWrite::active(4_200.0));
+/// assert_eq!(LimitWrite::active(4_200.5).scaled(), ScaledNumber::new(42_005, -1));
+/// assert_eq!((1.0_f64 / 3.0).into_scaled(), ScaledNumber::new(333, -3));
+/// assert_eq!(f64::NAN.into_scaled(), ScaledNumber::default());
+///
+/// /// A consumer's own exact type: decawatts, say.
+/// struct DecaWatts(i64);
+/// impl IntoScaled for DecaWatts {
+///     fn into_scaled(self) -> ScaledNumber {
+///         ScaledNumber::new(self.0, 1)
+///     }
+/// }
+/// assert_eq!(LimitWrite::active(DecaWatts(420)), LimitWrite::active(4_200));
+/// ```
+pub trait IntoScaled {
+    /// The exact quantity this value stands for.
+    fn into_scaled(self) -> ScaledNumber;
+}
+
+impl IntoScaled for ScaledNumber {
+    fn into_scaled(self) -> ScaledNumber {
+        self
+    }
+}
+
+macro_rules! whole_into_scaled {
+    ($($t:ty),*) => {$(
+        impl IntoScaled for $t {
+            fn into_scaled(self) -> ScaledNumber {
+                ScaledNumber::whole(i64::from(self))
+            }
+        }
+    )*};
+}
+whole_into_scaled!(i8, i16, i32, i64, u8, u16, u32);
+
+/// The decimals a float keeps on its way to an exact value (D110).
+const FLOAT_DECIMALS: u8 = 3;
+
+impl IntoScaled for f64 {
+    fn into_scaled(self) -> ScaledNumber {
+        let Some(value) = ScaledNumber::from_f64(self, FLOAT_DECIMALS) else {
+            return ScaledNumber::default();
+        };
+        let value = value.canonical();
+        if self < 0.0 && value.number.is_some_and(|number| number.get() == 0) {
+            return ScaledNumber::default();
+        }
+        value
+    }
+}
+
+impl IntoScaled for f32 {
+    fn into_scaled(self) -> ScaledNumber {
+        f64::from(self).into_scaled()
     }
 }
 
@@ -247,7 +605,7 @@ const I64_LIMIT: f64 = 9.223_372_036_854_775e18;
 /// **Multiplying by a negative power of ten is not the same as dividing by a positive
 /// one, and only the second is correct.** No negative power of ten is representable in
 /// binary, so `10^-4` is already wrong before the multiplication, and the product rounds
-/// a second time: `12345 × 10⁻⁴` came out as `1.2345000000000002` rather than `1.2345`.
+/// a second time: `12345 × 10⁻⁴` gives `1.2345000000000002` rather than `1.2345`.
 /// Dividing by the exact `1e4` rounds once, which is the correctly rounded answer.
 ///
 /// **A scale beyond the exact table is applied in steps, never through a built-up power
@@ -337,8 +695,8 @@ fn fit_to_i64(value: f64) -> (f64, i16) {
         return (value, 0);
     }
     // Each attempt divides the *original* by one exact power of ten, so the result
-    // rounds once. Dividing by ten repeatedly would round once per step, and thirty
-    // steps turned `1e30` into `1.0000000000000004e30`.
+    // rounds once. Dividing by ten repeatedly rounds once per step, and thirty steps
+    // make `1e30` into `1.0000000000000004e30`.
     let mut scale = 1i16;
     while scale < 300 {
         let shifted = value / pow10(u32::from(scale.unsigned_abs()));
@@ -359,10 +717,27 @@ fn abs_f64(v: f64) -> f64 {
 /// `f64::round` is a `std` method and this crate builds without it, so every rounding in
 /// the crate goes through here. Public because the use cases round too — a setpoint step
 /// size, say.
+///
+/// Exact for every input: a value of magnitude 2⁵² or more is already whole and comes back
+/// unchanged (adding ½ to it would round to even, and a cast would saturate above 2⁶³), and
+/// below that the fractional part is measured, not shifted (`0.49999999999999994 + 0.5` is
+/// `1.0` in binary). NaN and ±∞ come back as they are.
 pub fn round_half_away(v: f64) -> f64 {
-    let shifted = if v >= 0.0 { v + 0.5 } else { v - 0.5 };
-    // A cast to `i64` truncates toward zero, which is what turns the shift into a round.
-    (shifted as i64) as f64
+    /// 2⁵²: from here on every `f64` is a whole number.
+    const WHOLE_FROM: f64 = 4_503_599_627_370_496.0;
+    if !v.is_finite() || abs_f64(v) >= WHOLE_FROM {
+        return v;
+    }
+    // Below 2⁵² the cast is exact truncation toward zero, and `v - truncated` is exact.
+    let truncated = (v as i64) as f64;
+    let fraction = v - truncated;
+    if fraction >= 0.5 {
+        truncated + 1.0
+    } else if fraction <= -0.5 {
+        truncated - 1.0
+    } else {
+        truncated
+    }
 }
 
 #[cfg(test)]

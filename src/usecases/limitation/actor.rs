@@ -212,14 +212,15 @@ pub enum NominalMax {
 }
 
 impl NominalMax {
-    /// [`Device`](Self::Device), to a milliwatt.
-    pub fn device(watts: f64) -> Self {
-        Self::Device(super::state::exact_watts(watts))
+    /// [`Device`](Self::Device), in watts ([`IntoScaled`](crate::model::IntoScaled)).
+    pub fn device(watts: impl crate::model::IntoScaled) -> Self {
+        Self::Device(watts.into_scaled().canonical())
     }
 
-    /// [`Contractual`](Self::Contractual), to a milliwatt.
-    pub fn contractual(watts: f64) -> Self {
-        Self::Contractual(super::state::exact_watts(watts))
+    /// [`Contractual`](Self::Contractual), in watts
+    /// ([`IntoScaled`](crate::model::IntoScaled)).
+    pub fn contractual(watts: impl crate::model::IntoScaled) -> Self {
+        Self::Contractual(watts.into_scaled().canonical())
     }
 
     /// The value in watts, exactly, whichever kind it is.

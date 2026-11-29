@@ -43,7 +43,7 @@
 
 use core::time::Duration;
 
-use crate::model::{ErrorNumber, ScaledNumber};
+use crate::model::{ErrorNumber, IntoScaled, ScaledNumber};
 
 /// How often each side sends its heartbeat: "at least every 60 seconds"
 /// ([LPC/LPP-005], [LPC/LPP-006]).
@@ -141,14 +141,14 @@ pub enum EffectiveLimit {
 }
 
 impl EffectiveLimit {
-    /// [`Active`](Self::Active) at `watts`, to a milliwatt.
-    pub fn active(watts: f64) -> Self {
-        Self::Active(exact_watts(watts))
+    /// [`Active`](Self::Active) at `watts` ([`IntoScaled`]).
+    pub fn active(watts: impl IntoScaled) -> Self {
+        Self::Active(watts.into_scaled().canonical())
     }
 
-    /// [`Failsafe`](Self::Failsafe) at `watts`, to a milliwatt.
-    pub fn failsafe(watts: f64) -> Self {
-        Self::Failsafe(exact_watts(watts))
+    /// [`Failsafe`](Self::Failsafe) at `watts` ([`IntoScaled`]).
+    pub fn failsafe(watts: impl IntoScaled) -> Self {
+        Self::Failsafe(watts.into_scaled().canonical())
     }
 
     /// The limit in watts, or [`None`] when the device is unrestricted.
@@ -176,17 +176,6 @@ impl core::fmt::Display for EffectiveLimit {
     }
 }
 
-/// How many decimals of a watt an `f64` keeps on its way to an exact value: a milliwatt.
-const WATT_DECIMALS: u8 = 3;
-
-/// `watts` as the exact value it stands for, to a milliwatt; absent when it is not a
-/// number, which [`check_watts`] then refuses.
-pub(crate) fn exact_watts(watts: f64) -> ScaledNumber {
-    ScaledNumber::from_f64(watts, WATT_DECIMALS)
-        .map(ScaledNumber::canonical)
-        .unwrap_or_default()
-}
-
 /// A write on the Active Power Consumption or Production Limit.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LimitWrite {
@@ -203,24 +192,52 @@ pub struct LimitWrite {
     pub duration: Option<Duration>,
 }
 
-/// A limit the Energy Guard will not write: its watts are not a finite number at or above
-/// zero ([LPC/LPP-001]).
+/// `4200.5 W`, `4200.5 W for 900 s`, `deactivated`.
+impl core::fmt::Display for LimitWrite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        fmt_write(f, self.is_active, self.value, self.duration)
+    }
+}
+
+/// `{value} W`, `{value} W for 900 s`, or `deactivated`: the write as a status or audit line
+/// prints it, with the exact value ([`ScaledNumber`]'s `Display`).
+pub(crate) fn fmt_write(
+    f: &mut core::fmt::Formatter<'_>,
+    is_active: bool,
+    value: ScaledNumber,
+    duration: Option<Duration>,
+) -> core::fmt::Result {
+    if !is_active {
+        return f.write_str("deactivated");
+    }
+    write!(f, "{value} W")?;
+    match duration {
+        Some(d) if d.subsec_nanos() == 0 => write!(f, " for {} s", d.as_secs()),
+        Some(d) => write!(f, " for {d:?}"),
+        None => Ok(()),
+    }
+}
+
+/// A limit the Energy Guard will not write: its watts are absent, not representable, or
+/// below zero ([LPC/LPP-001]).
 ///
 /// Reported to the application before the guard schedules a write.
 #[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
-#[error("a limit is a finite number of watts at or above zero, not {watts}")]
+#[error("a limit is a finite number of watts at or above zero, not {value}")]
 #[non_exhaustive]
 pub struct InvalidLimit {
-    /// What was asked for.
-    pub watts: f64,
+    /// What was asked for, exactly.
+    pub value: ScaledNumber,
 }
 
-/// Whether `watts` is something a limit can be ([LPC/LPP-001]).
-pub(crate) fn check_watts(watts: f64) -> Result<(), InvalidLimit> {
-    if watts.is_finite() && watts >= 0.0 {
+/// Whether `value` is something a limit can be ([LPC/LPP-001]): present, representable, and
+/// at or above zero by its exact sign, so a value too small for an `f64` is judged correctly.
+pub(crate) fn check_value(value: ScaledNumber) -> Result<(), InvalidLimit> {
+    let nonnegative = value.number.is_some_and(|number| number.get() >= 0);
+    if nonnegative && value.to_f64().is_some() {
         Ok(())
     } else {
-        Err(InvalidLimit { watts })
+        Err(InvalidLimit { value })
     }
 }
 
@@ -228,12 +245,7 @@ impl LimitWrite {
     /// Whether this limit can be written: [`InvalidLimit`] unless its watts are a finite
     /// number at or above zero ([LPC/LPP-001]).
     pub fn check(&self) -> Result<(), InvalidLimit> {
-        let watts = self.watts();
-        if self.value.number.is_some_and(|number| number.get() < 0) {
-            // Even a scaled value tiny enough to round to zero still has an exact sign.
-            return Err(InvalidLimit { watts });
-        }
-        check_watts(watts)
+        check_value(self.value)
     }
 
     /// The limit in watts; NaN when the value is absent or not representable.
@@ -246,48 +258,35 @@ impl LimitWrite {
         self.value
     }
 
-    /// An activated limit without a duration, to a milliwatt.
-    pub fn active(watts: f64) -> Self {
-        let value = exact_watts(watts);
-        // A negative fraction of a milliwatt may round to zero. Preserve the
-        // validation failure instead of turning it into an active zero limit.
-        if watts < 0.0 && value.number.is_some_and(|number| number.get() == 0) {
-            return Self::active_scaled(ScaledNumber::default());
-        }
-        Self::active_scaled(value)
-    }
-
-    /// An activated limit without a duration, exactly.
+    /// An activated limit without a duration.
+    ///
+    /// Takes whatever the caller holds ([`IntoScaled`]): whole watts, an exact
+    /// [`ScaledNumber`], or an `f64` kept to a milliwatt. A negative or absent value is
+    /// refused by [`check`](Self::check) and by the Energy Guard before anything is sent.
     ///
     /// ```
     /// use eebus::model::ScaledNumber;
     /// use eebus::usecases::limitation::LimitWrite;
     ///
-    /// let limit = LimitWrite::active_scaled(ScaledNumber::new(42_005, -1));
-    /// assert_eq!(limit.watts(), 4_200.5);
+    /// let limit = LimitWrite::active(ScaledNumber::new(42_005, -1));
     /// assert_eq!(limit, LimitWrite::active(4_200.5));
+    /// assert_eq!(limit.to_string(), "4200.5 W");
+    /// assert_eq!(LimitWrite::active(4_200).scaled().to_i64(), Some(4_200));
+    /// assert!(LimitWrite::active(-1).check().is_err());
     /// ```
-    pub fn active_scaled(value: ScaledNumber) -> Self {
+    pub fn active(watts: impl IntoScaled) -> Self {
         Self {
             is_active: true,
-            value: value.canonical(),
+            value: watts.into_scaled().canonical(),
             duration: None,
         }
     }
 
-    /// An activated limit valid for `duration`, to a milliwatt.
-    pub fn active_for(watts: f64, duration: Duration) -> Self {
+    /// An activated limit valid for `duration`.
+    pub fn active_for(watts: impl IntoScaled, duration: Duration) -> Self {
         Self {
             duration: Some(duration),
             ..Self::active(watts)
-        }
-    }
-
-    /// An activated limit valid for `duration`, exactly.
-    pub fn active_for_scaled(value: ScaledNumber, duration: Duration) -> Self {
-        Self {
-            duration: Some(duration),
-            ..Self::active_scaled(value)
         }
     }
 
@@ -458,16 +457,10 @@ pub struct CsConfig {
 }
 
 impl CsConfig {
-    /// A configuration with the two mandatory failsafe values, the limit to a milliwatt.
-    pub fn new(failsafe_watts: f64, failsafe_duration: Duration) -> Self {
-        Self::new_scaled(exact_watts(failsafe_watts), failsafe_duration)
-    }
-
-    /// A configuration with the two mandatory failsafe values, the limit exactly as the
-    /// operator configured it.
-    pub fn new_scaled(failsafe: ScaledNumber, failsafe_duration: Duration) -> Self {
+    /// A configuration with the two mandatory failsafe values ([`IntoScaled`]).
+    pub fn new(failsafe: impl IntoScaled, failsafe_duration: Duration) -> Self {
         Self {
-            failsafe: failsafe.canonical(),
+            failsafe: failsafe.into_scaled().canonical(),
             failsafe_duration,
             failsafe_duration_max: *FAILSAFE_DURATION_RANGE.end(),
             nominal_max: None,
@@ -488,29 +481,18 @@ impl CsConfig {
         self
     }
 
-    /// Sets the device's nominal maximum ([LPC/LPP-041]), to a milliwatt.
+    /// Sets the device's nominal maximum ([LPC/LPP-041]), in watts ([`IntoScaled`]).
     #[must_use]
-    pub fn with_nominal_max(self, watts: f64) -> Self {
-        self.with_nominal_max_scaled(exact_watts(watts))
-    }
-
-    /// Sets the device's nominal maximum ([LPC/LPP-041]), exactly.
-    #[must_use]
-    pub fn with_nominal_max_scaled(mut self, value: ScaledNumber) -> Self {
-        self.nominal_max = Some(value.canonical());
+    pub fn with_nominal_max(mut self, watts: impl IntoScaled) -> Self {
+        self.nominal_max = Some(watts.into_scaled().canonical());
         self
     }
 
-    /// Sets the contractual maximum of an energy manager ([LPC/LPP-042]), to a milliwatt.
+    /// Sets the contractual maximum of an energy manager ([LPC/LPP-042]), in watts
+    /// ([`IntoScaled`]).
     #[must_use]
-    pub fn with_contractual_max(self, watts: f64) -> Self {
-        self.with_contractual_max_scaled(exact_watts(watts))
-    }
-
-    /// Sets the contractual maximum of an energy manager ([LPC/LPP-042]), exactly.
-    #[must_use]
-    pub fn with_contractual_max_scaled(mut self, value: ScaledNumber) -> Self {
-        self.contractual_max = Some(value.canonical());
+    pub fn with_contractual_max(mut self, watts: impl IntoScaled) -> Self {
+        self.contractual_max = Some(watts.into_scaled().canonical());
         self
     }
 }
