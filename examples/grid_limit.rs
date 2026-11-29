@@ -63,7 +63,7 @@ fn main() {
 
     println!("2. The heat pump starts in {:?}", pump.system().state());
     println!(
-        "   limited to {:?}\n   — a restart runs on the failsafe value, not unlimited\n",
+        "   limited to {}\n   — a restart runs on the failsafe value, not unlimited\n",
         pump.system().effective_limit()
     );
     assert_eq!(
@@ -144,7 +144,7 @@ fn main() {
         EffectiveLimit::active(3_000.0)
     );
     println!("6. The heat pump is now in {:?}", pump.system().state());
-    println!("   limited to {:?}", pump.system().effective_limit());
+    println!("   limited to {}", pump.system().effective_limit());
     println!(
         "   the guard recorded {:.0} W accepted — the §14a evidence\n",
         accepted.watts()
@@ -167,7 +167,7 @@ fn main() {
         "7. After two minutes of silence: {:?}",
         pump.system().state()
     );
-    println!("   limited to {:?}", pump.system().effective_limit());
+    println!("   limited to {}", pump.system().effective_limit());
 }
 
 /// The two actors, so the exchange helper can drive both sides.

@@ -699,7 +699,7 @@ fn atc_lpc_com_pt_csunlcntrl_002() {
     );
 
     let reported = limitation::nominal_max(&manager).expect("a CEM publishes its contract");
-    assert_eq!(reported, NominalMax::Contractual(30_000.0));
+    assert_eq!(reported, NominalMax::contractual(30_000.0));
     assert!(
         reported.watts() >= 0.0,
         "[LPC-TS-038]: the value is at or above zero"
@@ -708,7 +708,7 @@ fn atc_lpc_com_pt_csunlcntrl_002() {
     let published = limitation::constraints(&manager, lpc::DIRECTION);
     assert_eq!(
         limitation::read_constraints(&published, lpc::DIRECTION),
-        Some(NominalMax::Contractual(30_000.0))
+        Some(NominalMax::contractual(30_000.0))
     );
     let signals = manager.signals(lpc::DIRECTION);
     assert!(
@@ -728,12 +728,12 @@ fn atc_lpc_com_pt_csunlcntrl_003() {
 
     assert_eq!(
         limitation::nominal_max(&cs),
-        Some(NominalMax::Device(APCL_MAX))
+        Some(NominalMax::device(APCL_MAX))
     );
     let published = limitation::constraints(&cs, lpc::DIRECTION);
     assert_eq!(
         limitation::read_constraints(&published, lpc::DIRECTION),
-        Some(NominalMax::Device(APCL_MAX))
+        Some(NominalMax::device(APCL_MAX))
     );
     let signals = cs.signals(lpc::DIRECTION);
     assert!(

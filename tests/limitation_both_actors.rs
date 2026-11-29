@@ -494,7 +494,7 @@ fn lpc_041_the_guard_learns_the_nominal_maximum_before_it_writes() {
     let device = pair.device();
     assert_eq!(
         pair.guard.nominal_max(&device),
-        Some(NominalMax::Device(NOMINAL_MAX_WATTS)),
+        Some(NominalMax::device(NOMINAL_MAX_WATTS)),
         "an appliance publishes its nameplate, not a contract"
     );
     assert!(
@@ -521,7 +521,7 @@ fn lpc_042_an_energy_manager_publishes_its_contract_and_not_a_nameplate() {
     );
     assert_eq!(
         limitation::nominal_max(&device),
-        Some(NominalMax::Contractual(30_000.0)),
+        Some(NominalMax::contractual(30_000.0)),
         "on a CEM the contract wins, even with a nameplate configured"
     );
 
@@ -533,7 +533,7 @@ fn lpc_042_an_energy_manager_publishes_its_contract_and_not_a_nameplate() {
     );
     assert_eq!(
         limitation::nominal_max(&appliance),
-        Some(NominalMax::Device(11_000.0)),
+        Some(NominalMax::device(11_000.0)),
         "off a CEM the nameplate wins"
     );
 
@@ -541,12 +541,12 @@ fn lpc_042_an_energy_manager_publishes_its_contract_and_not_a_nameplate() {
     let published = limitation::constraints(&device, lpc::DIRECTION);
     assert_eq!(
         limitation::read_constraints(&published, lpc::DIRECTION),
-        Some(NominalMax::Contractual(30_000.0))
+        Some(NominalMax::contractual(30_000.0))
     );
     let produced = limitation::constraints(&appliance, eebus::usecases::lpp::DIRECTION);
     assert_eq!(
         limitation::read_constraints(&produced, eebus::usecases::lpp::DIRECTION),
-        Some(NominalMax::Device(11_000.0)),
+        Some(NominalMax::device(11_000.0)),
         "LPP names the same value powerProductionNominalMax"
     );
     assert_eq!(

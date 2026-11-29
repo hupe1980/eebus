@@ -413,7 +413,9 @@ fn drive_pairing(
                 &format!("{instance}#1"),
                 requester.announcement(),
                 ship_port.wrapping_add(1),
-                &[std::net::IpAddr::from([127, 0, 0, 1])],
+                // §5.3: the request is its TXT record; the host's own addresses, kept
+                // current, are what any DNS-SD record carries.
+                eebus::mdns::Addresses::auto(),
             )?;
             println!("[box]  announcing a shippairing request on _shippairing._tcp");
         }

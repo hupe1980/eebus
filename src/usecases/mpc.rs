@@ -15,7 +15,7 @@
 //! 5. **Monitor frequency** — of the grid.
 //!
 //! Throughout, the load convention applies ([MPC-001]): consumption is positive and
-//! production negative. The machinery is shared with [`crate::usecases::mgcp`] and lives
+//! production negative ([Sign conventions](crate#sign-conventions)). The machinery is shared with [`crate::usecases::mgcp`] and lives
 //! in [`crate::usecases::monitoring`]; this module carries the descriptors.
 
 use crate::model::{EntityType, FeatureType, Function};

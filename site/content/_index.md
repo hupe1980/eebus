@@ -43,6 +43,10 @@ title = "Application-controlled limits"
 body = "The Energy Guard commissions a writable limit. The appliance applies its local policy and acknowledges the result."
 
 [[extra.features]]
+title = "Exact power, one sign rule"
+body = "Limits and battery setpoints keep the exact value from the wire. One table states the sign convention for every use case."
+
+[[extra.features]]
 title = "Measured conformance"
 body = "Library tests exercise 189 of 203 abstract test cases for the grid use cases. A device harness covers procedures such as power cycling and factory reset."
 

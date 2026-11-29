@@ -4,6 +4,55 @@ Notable changes to `eebus`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/), with the usual pre-1.0 caveat that a minor bump may break.
 
+## [0.15.0] — 2026-11-29
+
+### Added
+
+- **Announce without computing addresses** (GitHub issue #17). `Mdns::announce` and
+  `announce_pairing` take `impl Into<Addresses>`. `Addresses::auto()` announces the host's
+  addresses and tracks DHCP and SLAAC changes. `Addresses::auto_on([Interface::name("eth0")])`
+  restricts announcements to the named interfaces, and `Addresses::fixed(…)` pins them.
+- **Exact COB** (requested by `flexibility`). Setpoints, effective control, and the default
+  and failsafe values hold the `ScaledNumber` as written. Use `watts()` for an `f64` view.
+  New: `SetpointWrite::active_scaled` and `active_for_scaled`, and
+  `CobConfig::with_default_scaled` and `with_failsafe_scaled`.
+- **COB's CEM side**: `cob::setpoint_write_data`, `configured_power_payload` and
+  `read_configured_power`.
+- **Exact nominal maximum**: `NominalMax::{Device, Contractual}` carry a `ScaledNumber`.
+  New: `NominalMax::device`, `contractual` and `scaled`, and
+  `CsConfig::with_nominal_max_scaled` and `with_contractual_max_scaled`.
+- `ScaledNumber::to_i64`: a whole number or `None`, using only integer arithmetic.
+- **Sign conventions** (requested by `flexibility`): one table in the crate docs and on the
+  site, cited per use case, enforced by `tests/sign_conventions.rs`.
+- `MonitoredUnit::direct_current`; `Display` for `EffectiveLimit` (`4200 W (failsafe)`) and
+  `EffectiveControl`.
+
+### Fixed
+
+- MOB and MPS published `powerSupplyType` and `voltageType` as `ac`. Their tables require
+  `dc`.
+- COB setpoints no longer round-trip through `f64`. An unrepresentable wire value is
+  rejected with a NACK.
+- Measurand docs cite the correct requirements ([MOI-051], [MOI-042a]) and state the
+  sign of each quantity. The MPS and MOI examples publish production as a negative value.
+
+### Changed
+
+- **Breaking:**
+
+  | | 0.14 | 0.15 |
+  |---|---|---|
+  | `announce(…, &[IpAddr])`, `announce_pairing(…, &[IpAddr])` | slice | `impl Into<Addresses>`; `&addresses` still means `fixed` |
+  | `announce(…, &[])` | `NoAddress` | `Addresses::fixed::<IpAddr>([])` or `auto_on([])` → `NoAddress` |
+  | `EffectiveControl::{Setpoint, Default, Failsafe}(f64)` | `f64` | `ScaledNumber`; `scaled()` |
+  | `SetpointWrite.watts` | `f64` field | `value: ScaledNumber`; `watts()`, `scaled()` |
+  | `CobConfig.failsafe_watts`, `.default_watts` | `f64` | `failsafe`, `default: ScaledNumber` |
+  | `BatteryControl::on_failsafe_setpoint` | `(f64, now)` | `(ScaledNumber, now)` |
+  | `NominalMax::Device(f64)`, `Contractual(f64)` | `f64` | `ScaledNumber`; `NominalMax::device(watts)` |
+  | `CsConfig.nominal_max_watts`, `.contractual_max_watts` | `Option<f64>` | `nominal_max`, `contractual_max: Option<ScaledNumber>` |
+  | ⚠️ silent: `with_nominal_max(f64)`, `with_contractual_max(f64)` | stored as given | kept to a milliwatt |
+  | ⚠️ silent: MOB, MPS `powerSupplyType` / `voltageType` | `ac` | `dc` |
+
 ## [0.14.0] — 2026-11-24
 
 ### Fixed

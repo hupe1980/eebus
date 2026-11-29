@@ -49,7 +49,6 @@
 
 #![cfg(all(feature = "interop", feature = "runtime"))]
 
-use std::net::IpAddr;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -260,27 +259,6 @@ fn announcement_is_visible(mdns: &eebus::mdns::Mdns, ours: &Ski) -> bool {
         }
     }
     false
-}
-
-/// The addresses to put in the `_ship._tcp` announcement.
-///
-/// DNS-SD resolves an instance to a host name and the host name to an address, so a
-/// service announced with none is one the peer finds and cannot dial — indistinguishable,
-/// from this side, from never having been found. `--network host` puts the container in
-/// this namespace, so loopback is genuinely reachable from it; the routable address goes
-/// in too, because `ship-go` picks from what it resolves and need not pick loopback.
-fn announced_addresses() -> Vec<IpAddr> {
-    let mut addresses = vec![IpAddr::from([127, 0, 0, 1])];
-    // Nothing is sent: connecting a UDP socket only selects a route, and the local
-    // address of that route is the one a peer on this network reaches us at.
-    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0")
-        && socket.connect("203.0.113.1:9").is_ok()
-        && let Ok(local) = socket.local_addr()
-        && !local.ip().is_loopback()
-    {
-        addresses.push(local.ip());
-    }
-    addresses
 }
 
 /// [`Hub::next`], bounded by what is left of a test's budget.
@@ -633,8 +611,17 @@ async fn eebus_go_dials_this_crate_listening() {
     // The announcement, without which `-remoteski` has nothing to resolve.
     let mut mdns = Mdns::new().expect("mDNS is available");
     let record = ShipTxtRecord::new(ship_id.parse::<ShipId>().expect("a SHIP ID"), ours);
-    mdns.announce(ship_id, &record, address.port(), &announced_addresses())
-        .expect("the announcement went out");
+    // The composition the documentation recommends: the host's own addresses, kept
+    // current. `--network host` puts the container in this namespace, so it sees the
+    // loopback record on `lo` and the routable one on the LAN interface — `ship-go` picks
+    // from what it resolves and need not pick loopback.
+    mdns.announce(
+        ship_id,
+        &record,
+        address.port(),
+        eebus::mdns::Addresses::auto(),
+    )
+    .expect("the announcement went out");
 
     let peer = start_peer_on_host_network("controlbox", &ours).expect("the control box started");
     println!("control box SKI {} dialling us on {address}", peer.ski);

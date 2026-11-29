@@ -159,7 +159,7 @@ let mut requester = Requester::new(request.sign(&secret)?);
 
 // after construction, and after every hub event
 match requester.poll_action() {
-    Some(RequesterAction::Announce) => mdns.announce_pairing(&instance, requester.announcement(), port, &addresses)?,
+    Some(RequesterAction::Announce) => mdns.announce_pairing(&instance, requester.announcement(), port, Addresses::auto())?,
     Some(RequesterAction::Withdraw) => mdns.withdraw_pairing()?,
     None => {}
 }
@@ -183,6 +183,33 @@ it paired — so a broken unit can be replaced without a factory reset, and a ca
 announcement cannot break a working pairing. The hub tracks this.
 
 ## Discovery
+
+### Announcing
+
+A node says where it can be dialled, and `Addresses` says how that is decided:
+
+```rust
+use eebus::mdns::{Addresses, Interface, Mdns};
+
+let mut mdns = Mdns::new()?;
+// The host's own addresses, kept current.
+mdns.announce(node.ship_id(), &record, port, Addresses::auto())?;
+// Only on the installation network.
+mdns.announce(node.ship_id(), &record, port, Addresses::auto_on([Interface::name("eth0")]))?;
+// Exactly these, for a container or a NAT where what the host sees is not what a peer dials.
+mdns.announce(node.ship_id(), &record, port, Addresses::fixed([public_ip]))?;
+```
+
+**Prefer automatic.** SHIP leaves addressing to DHCP or SLAAC (SHIP §6), so addresses
+change. The responder re-reads the interfaces every few seconds and updates the A and AAAA
+records. Each address goes out only on its own interface: loopback reaches same-host peers,
+never the LAN.
+
+**No address is an error.** `Addresses::fixed([])` and `Addresses::auto_on([])` return
+`MdnsError::NoAddress`. A peer would find such a service and have nowhere to dial. An empty
+list never means "automatic".
+
+### Browsing
 
 With the `mdns` feature the hub browses for you:
 

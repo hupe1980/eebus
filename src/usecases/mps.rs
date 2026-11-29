@@ -8,6 +8,10 @@
 //!    than a yield one.
 //! 6. **Internal data** — component temperature.
 //!
+//! Every power, current and energy here follows the load convention ([MPS-001]): a
+//! producing string reads negative. See [Sign conventions](crate#sign-conventions). The
+//! connection is a direct-current one, and is published as `dc`.
+//!
 //! A string lives on a `PVString` entity underneath an `Inverter`, and an installation with
 //! several strings has several of them: the point of this use case rather than
 //! [MGCP](crate::usecases::mgcp) is that a shaded or failing string is invisible in the
@@ -18,16 +22,17 @@
 //! use eebus::usecases::mps;
 //! use eebus::usecases::monitoring::{Measurand, Quantity, Readings};
 //!
-//! // Two strings on one inverter, each its own electrical connection.
+//! // Two strings on one inverter, each its own electrical connection. A string produces,
+//! // and the load convention makes production negative ([MPS-001]).
 //! let mut south = mps::monitored_unit(1).with(Measurand::unphased(Quantity::DcPower));
-//! south.set(&Measurand::unphased(Quantity::DcPower), 3_900.0);
+//! south.set(&Measurand::unphased(Quantity::DcPower), -3_900.0);
 //!
 //! let mut readings = Readings::new();
 //! readings.describe(&south.measurement_descriptions());
 //! readings.describe(&south.parameter_descriptions());
 //! readings.apply(&south.measurements());
 //!
-//! assert_eq!(readings.value(&Measurand::unphased(Quantity::DcPower)), Some(3_900.0));
+//! assert_eq!(readings.value(&Measurand::unphased(Quantity::DcPower)), Some(-3_900.0));
 //! ```
 
 use crate::model::EntityType;
@@ -49,7 +54,9 @@ pub const PV_STRING_ACTOR: &str = "PVString";
 /// `connection` is the `electricalConnectionId`, and an inverter with several strings gives
 /// each its own: the identifiers are how a client tells the south roof from the east one.
 pub fn monitored_unit(connection: u32) -> MonitoredUnit {
-    MonitoredUnit::new(connection).naming(Naming::Appliance)
+    MonitoredUnit::new(connection)
+        .naming(Naming::Appliance)
+        .direct_current()
 }
 
 const PV_STRING_ENTITIES: &[EntityType] = &[EntityType::PVString];

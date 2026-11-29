@@ -20,7 +20,8 @@ case you need:
 [E-mobility](@/docs/e-mobility.md) for wallboxes and cars,
 [inverters, PV and batteries](@/docs/storage.md) for the generation side, and
 [heat pumps](@/docs/hot-water.md) for the hot water, the building's temperature and
-the compressor that heats it.
+the compressor that heats it. [Sign conventions](@/docs/sign-conventions.md) says what a
+positive number means in each of them.
 
 Evaluating the crate: [Architecture](@/docs/architecture.md),
 [Conformance](@/docs/conformance.md) and [Certification](@/docs/certification.md).

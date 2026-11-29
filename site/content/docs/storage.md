@@ -45,7 +45,13 @@ let mut battery = mob::monitored_unit(1)
 
 `Measurand::unphased` is the DC counterpart of `total` and `on`. A direct-current
 measurement has no phases, and the parameter description **omits** `acMeasuredPhases`
-rather than defaulting it to `abc`.
+rather than defaulting it to `abc`. `mob::monitored_unit` and `mps::monitored_unit` are
+direct-current connections, and say so: `powerSupplyType` and every `voltageType` are `dc`,
+as the MOB and MPS tables require (`MonitoredUnit::direct_current`).
+
+Signs follow the load convention ([MOB-001], [MPS-001], [MOI-001]): a charging battery is
+positive, a discharging one negative, a producing PV string negative, and an inverter's
+yields negative. [Sign conventions](@/docs/sign-conventions.md) has every use case.
 
 Three of a battery's values are easy to confuse and are separate quantities:
 
@@ -80,7 +86,27 @@ connection in milliseconds, does the arithmetic.
 Two details:
 
 **The sign convention is passive** ([COB-001/1]): positive is consumption, negative is
-production. A setpoint of −3 000 W is discharging at three kilowatts.
+production. A setpoint of −3 000 W is discharging at three kilowatts. Every use case's rule
+is on [one page](@/docs/sign-conventions.md).
+
+**Every power is exact.** The setpoint, default and failsafe values are stored as the
+`ScaledNumber` that was written or configured, and published back unchanged.
+`SetpointWrite::active_scaled` takes an exact value. `active(f64)` rounds to the nearest
+milliwatt. `ScaledNumber::to_i64()` returns whole watts without float arithmetic.
+
+**The manager uses the same types.** `cob::setpoint_write_data` builds the CEM's write, and
+`read_setpoint_write` recovers it unchanged. `configured_power_payload` and
+`read_configured_power` do the same for the default and failsafe keys.
+
+```rust
+use eebus::model::ScaledNumber;
+use eebus::usecases::cob::{self, SetpointWrite};
+
+// The CEM: discharge at 2.5 kW for fifteen minutes, against the inverter's own setpoint id.
+let write = SetpointWrite::active_for_scaled(ScaledNumber::whole(-2_500), fifteen_minutes);
+let payload = cob::setpoint_write_data(&write, inverter_setpoint_id);
+engine.write(&inverter_setpoint_feature, &cem_setpoint_client, payload, false, now);
+```
 
 **Which setpoint `power` mode uses depends on the machine.** A *battery inverter* has only
 an AC side, so [COB-011] sets AC power. A *hybrid inverter* also has PV strings on its DC
@@ -93,10 +119,13 @@ bus, so [COB-012] sets DC power and the AC side is whatever the sun leaves over.
 the manager said. `EffectiveControl` names which of the four is driving the machine:
 
 ```rust
-EffectiveControl::Setpoint(3_000.0)   // the manager's number
-EffectiveControl::Default(-500.0)     // deactivated or expired  [COB-917]
-EffectiveControl::Failsafe(0.0)       // the manager went quiet  [COB-913]
-EffectiveControl::Autonomous          // the inverter's own logic
+EffectiveControl::Setpoint(value)   // the manager's number, exactly
+EffectiveControl::Default(value)    // deactivated or expired  [COB-917]
+EffectiveControl::Failsafe(value)   // the manager went quiet  [COB-913]
+EffectiveControl::Autonomous        // the inverter's own logic
+
+inverter.effective().scaled()       // Some(ScaledNumber), or None when autonomous
+inverter.effective().watts()        // the f64 view
 ```
 
 Which of the four applies is not visible on the wire.

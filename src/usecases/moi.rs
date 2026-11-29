@@ -18,7 +18,9 @@
 //! A photovoltaic or hybrid inverter usually also plays
 //! [MPS](crate::usecases::mps) for its strings and [MOB](crate::usecases::mob) for its
 //! battery, each on its own sub-entity. Everything here is built on
-//! [`monitoring`](crate::usecases::monitoring), the same machinery MPC and MGCP use.
+//! [`monitoring`](crate::usecases::monitoring), the same machinery MPC and MGCP use. Yields
+//! are production and read negative under the load convention ([MOI-001]); see
+//! [Sign conventions](crate#sign-conventions).
 //!
 //! ```
 //! use core::time::Duration;
@@ -29,14 +31,15 @@
 //!     .with(Measurand::total(Quantity::ApparentPower))
 //!     .with(Measurand::unphased(Quantity::YieldDay));
 //! inverter.set(&Measurand::total(Quantity::ApparentPower), 4_100.0);
-//! inverter.set(&Measurand::unphased(Quantity::YieldDay), 18_400.0);
+//! // Yields are production, and the load convention makes them negative ([MOI-001]).
+//! inverter.set(&Measurand::unphased(Quantity::YieldDay), -18_400.0);
 //!
 //! let mut readings = Readings::new();
 //! readings.describe(&inverter.measurement_descriptions());
 //! readings.describe(&inverter.parameter_descriptions());
 //! readings.apply(&inverter.measurements());
 //!
-//! assert_eq!(readings.value(&Measurand::unphased(Quantity::YieldDay)), Some(18_400.0));
+//! assert_eq!(readings.value(&Measurand::unphased(Quantity::YieldDay)), Some(-18_400.0));
 //! ```
 
 use crate::model::EntityType;

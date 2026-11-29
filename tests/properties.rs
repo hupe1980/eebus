@@ -635,8 +635,11 @@ proptest! {
             Duration::from_secs(2),
         );
 
+        // The contract as configured: `with_contractual_max` keeps it to a milliwatt, and
+        // that exact value is the bound the device publishes and honours.
+        let contract = cs.config().contractual_max.and_then(|c| c.to_f64()).expect("a contract");
         let ceiling = cs.power_ceiling().expect("a contract is always a ceiling");
-        prop_assert!(ceiling <= contract + f64::EPSILON, "{ceiling} above the contract");
+        prop_assert!(ceiling <= contract, "{ceiling} above the contract");
         if let Some(effective) = cs.effective_limit().watts() {
             prop_assert!(ceiling <= effective + f64::EPSILON, "{ceiling} above the limit");
         }
@@ -719,5 +722,53 @@ fn production_limit_sign_is_exact_at_the_numeric_boundaries() {
             decode(ScaledNumber::new(-number, scale)).unwrap().value,
             ScaledNumber::new(number, scale)
         );
+    }
+}
+
+// ---- exact power at the edges (021) ---------------------------------------------------
+
+proptest! {
+    /// `to_i64` is integer arithmetic: a whole number comes back as itself, at any spelling.
+    #[test]
+    fn to_i64_returns_every_whole_number_at_any_spelling(n in any::<i32>(), shift in 0i16..=6) {
+        let n = i64::from(n);
+        prop_assert_eq!(ScaledNumber::whole(n).to_i64(), Some(n));
+        // The same value with trailing zeros moved into the scale: n·10^shift / 10^shift.
+        let mantissa = n * 10i64.pow(u32::from(shift.unsigned_abs()));
+        prop_assert_eq!(ScaledNumber::new(mantissa, -shift).to_i64(), Some(n));
+    }
+
+    /// …and a value with a fractional part is never reported as a whole number.
+    #[test]
+    fn to_i64_refuses_every_fraction(n in any::<i32>(), shift in 1i16..=6) {
+        let n = i64::from(n);
+        let mantissa = n * 10i64.pow(u32::from(shift.unsigned_abs())) + 1;
+        prop_assert_eq!(ScaledNumber::new(mantissa, -shift).to_i64(), None);
+    }
+
+    /// 021-trustworthy-edges/SR-020 (SC-003): every representable setpoint survives the
+    /// whole trip — CEM payload, inverter reader, state machine, published data, reader —
+    /// with its canonical mantissa and scale unchanged.
+    #[test]
+    fn a_cob_setpoint_keeps_its_exact_value_end_to_end(value in scaled_number(), minutes in 0u64..1_000) {
+        use eebus::usecases::cob::{
+            self, BatteryControl, CobConfig, ControlMode, EffectiveControl, InverterKind, SetpointWrite,
+        };
+        let write = SetpointWrite::active_for_scaled(value, Duration::from_secs(60 * minutes + 60));
+        let mut inverter = BatteryControl::new(
+            CobConfig::new(InverterKind::Battery, Duration::from_secs(2 * 3_600)),
+            Duration::ZERO,
+        );
+        inverter.on_heartbeat(Duration::from_secs(1));
+        inverter.on_control_mode(ControlMode::Power, true, Duration::from_secs(2));
+
+        let received = cob::read_setpoint_write(&cob::setpoint_write_data(&write, cob::SETPOINT_ID))
+            .expect("a representable value is read");
+        prop_assert_eq!(received, write);
+        prop_assert!(inverter.on_setpoint(&received, true, Duration::from_secs(3)).is_accepted());
+        prop_assert_eq!(inverter.effective(), EffectiveControl::Setpoint(value.canonical()));
+
+        let published = cob::read_setpoint_write(&cob::setpoint_data(&inverter)).expect("published");
+        prop_assert_eq!(published.scaled(), value.canonical());
     }
 }
