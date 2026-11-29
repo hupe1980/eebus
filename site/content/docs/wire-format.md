@@ -78,6 +78,18 @@ so a limit round-trips exactly. The rules:
   different number by a factor of nine; `ScaledNumber::from_f64` answers `number = 1,
   scale = 30` instead, which is what the scale is for.
 
+### In and out of your code
+
+* **One way in.** Every limit, setpoint, failsafe, maximum and factor takes
+  `impl IntoScaled`: an integer is whole, a `ScaledNumber` is taken as it is, an `f64` keeps
+  three decimals, and NaN, ±∞ or a negative that rounds to zero become an absent value the
+  use case refuses. Implement `IntoScaled` for your own exact type to pass it straight in.
+* **Printed exactly.** `ScaledNumber`'s `Display` uses integer arithmetic: `4200.5`,
+  `123456789.123456789`, `1e-400`. Scientific form starts at `1e21` and `1e-7`, so no value
+  prints longer than 28 characters. `<unset>` means the number is absent.
+* **Parsed exactly.** `"4200.5".parse::<ScaledNumber>()` is `42005 × 10⁻¹`. Text with more
+  precision than an `i64` mantissa or a scale outside `i16` is refused, never rounded.
+
 ## Times
 
 `AbsoluteOrRelativeTimeType` is defined as `xs:union memberTypes="xs:duration xs:dateTime"`,

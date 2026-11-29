@@ -10,13 +10,13 @@ hero_code = """
 ```rust
 // Cap a 10 kW inverter at 40% of rated output.
 let mut guard = EnergyGuardActor::new(lpp::DIRECTION, client, diagnosis, now);
-guard.require(&inverter, Some(LimitWrite::active(4_000.0)), now)?;
+guard.require(&inverter, Some(LimitWrite::active(4_000)), now)?;
 
 // Once commissioned, the guard writes −4,000 W over SPINE.
 if let Some(GuardEvent::LimitAccepted { limit, request, .. }) =
     guard.handle_event(&mut engine, &event, now)
 {
-    println!("Write {} accepted: {} W", request.get(), limit.watts());
+    println!("Write {} accepted: {limit}", request.get()); // "4000 W"
 }
 ```
 """

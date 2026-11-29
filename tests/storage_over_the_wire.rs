@@ -220,7 +220,7 @@ fn a_setpoint_written_over_the_wire_reaches_the_state_machine() {
 
     // What the manager puts on the wire, and what the inverter reads back out of it.
     let sent = ScaledNumber::new(-25_005, -1);
-    let payload = cob::setpoint_write_data(&SetpointWrite::active_scaled(sent), cob::SETPOINT_ID);
+    let payload = cob::setpoint_write_data(&SetpointWrite::active(sent), cob::SETPOINT_ID);
     let write = cob::read_setpoint_write(&payload).expect("a setpoint");
     assert_eq!(write.scaled(), sent);
     assert_eq!(write.scaled().to_i64(), None, "half a watt is not whole");

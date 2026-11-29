@@ -106,10 +106,9 @@ fn events(engine: &mut Engine) -> Vec<SpineEvent> {
 
 /// Runs the SPINE IG §2.6.2 escalation path to its end, and returns everything it raised.
 ///
-/// A request no longer times out at its first response deadline: it is retried three
-/// times on a growing delay, and only the last silence gives up. A test about the giving
-/// up has to walk the whole ladder, and one that stopped at the first deadline would be
-/// asserting the behaviour this crate deliberately no longer has.
+/// A request does not time out at its first response deadline: it is retried three times
+/// on a growing delay, and only the last silence gives up. A test about the giving up has
+/// to walk the whole ladder.
 fn exhaust_retries(engine: &mut Engine) -> Vec<SpineEvent> {
     let mut raised = Vec::new();
     for _ in 0..=(2 * eebus::spine::RETRY_SCHEDULE.len()) {
@@ -2402,8 +2401,8 @@ fn a_peer_cannot_act_on_a_relation_in_another_peers_name() {
 
 /// A write that asks for nothing is not acknowledged as though it had.
 ///
-/// A `write` with `ackRequest` and no command used to be answered with `errorNumber` 0 —
-/// an acknowledgement, under §14a EnWG, of a limit that was never sent.
+/// Answering a `write` with `ackRequest` and no command with `errorNumber` 0 would be an
+/// acknowledgement, under §14a EnWG, of a limit that was never sent.
 #[test]
 fn an_empty_write_is_not_acknowledged_as_a_success() {
     let now = Duration::ZERO;

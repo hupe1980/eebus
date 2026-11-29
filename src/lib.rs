@@ -131,6 +131,23 @@
 //! the case where you want to be told about a new one — and a `match` on a stream of events
 //! is not.
 //!
+//! # Quantities
+//!
+//! Every power, current and factor a use case writes is a [`model::ScaledNumber`]: the
+//! wire's own mantissa and scale, held exactly. Constructors take
+//! [`impl IntoScaled`](model::IntoScaled), so whole watts, an exact value and an `f64` (kept to
+//! three decimals) all go through the same call, and the value prints exactly:
+//!
+//! ```
+//! use eebus::model::ScaledNumber;
+//! use eebus::usecases::limitation::LimitWrite;
+//!
+//! assert_eq!(LimitWrite::active(4_200), LimitWrite::active(4_200.0));
+//! assert_eq!(LimitWrite::active(ScaledNumber::new(42_005, -1)).to_string(), "4200.5 W");
+//! assert_eq!("4200.5".parse::<ScaledNumber>()?, ScaledNumber::new(42_005, -1));
+//! # Ok::<(), eebus::model::ParseScaledNumberError>(())
+//! ```
+//!
 //! # Sign conventions
 //!
 //! One rule underneath everything: the **passive sign convention** (the specifications also

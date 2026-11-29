@@ -10,6 +10,10 @@
 //! )?;
 //! let engine = Engine::new(device);
 //! # let _ = engine;
+//!
+//! let limit = LimitWrite::active(4_200);   // also 4_200.5, or a ScaledNumber
+//! assert_eq!(limit.scaled(), 4_200.into_scaled());
+//! assert_eq!(lpp::DIRECTION, Direction::Production);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -20,7 +24,7 @@
 
 pub use crate::model::{
     AddressDevice, CmdData, DeviceType, EntityType, ErrorNumber, FeatureAddress, FeatureType,
-    Function, Role, ScaledNumber,
+    Function, IntoScaled, Role, ScaledNumber,
 };
 pub use crate::ship::{OwnKeys, PeerKeys, Ski, Trust};
 pub use crate::spine::{
@@ -30,6 +34,9 @@ pub use crate::spine::{
 pub use crate::usecases::{ActorRole, Delivery, UseCaseDescriptor};
 
 pub use crate::usecases::{emobility, limitation, lpc, lpp, mgcp, monitoring, mpc};
+// The limitation types every LPC/LPP application maps to and from; their names collide with
+// nothing else here.
+pub use crate::usecases::limitation::{Direction, EffectiveLimit, LimitWrite};
 
 #[cfg(feature = "cert")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cert")))]

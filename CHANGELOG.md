@@ -4,6 +4,51 @@ Notable changes to `eebus`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/), with the usual pre-1.0 caveat that a minor bump may break.
 
+## [0.16.0] — 2026-11-29
+
+### Added
+
+- **One way in** (requested by `flexibility`). `model::IntoScaled` converts integers (whole),
+  `ScaledNumber` (as is) and `f64`/`f32` (three decimals) into an exact value. Every limit,
+  setpoint, failsafe, maximum and MGCP factor takes `impl IntoScaled`:
+  `LimitWrite::active(4_200)`, `active(4_200.5)` and `active(ScaledNumber::new(42_005, -1))`
+  all work. Consumer types can implement it.
+- **Exact text.** `ScaledNumber` prints the decimal it denotes using integer arithmetic only
+  (`123456789.123456789`, `1e-400`), at most `ScaledNumber::MAX_TEXT_LEN` (28) characters,
+  and honours width and alignment. `FromStr` parses it back exactly, or refuses with
+  `ParseScaledNumberError::{Malformed, TooPrecise, OutOfRange}`.
+- `Display` for `LimitWrite` and `SetpointWrite`: `4200.5 W for 900 s`, `deactivated`.
+- Prelude: `IntoScaled`, `Direction`, `LimitWrite`, `EffectiveLimit`.
+
+### Fixed
+
+- `ScaledNumber`'s `Display` went through `f64`: values above 2⁵³ significant printed as
+  `<unset>`, tiny ones as `0`. `EffectiveLimit` and `EffectiveControl` lines inherited it.
+- `ScaledNumber::from_f64` dropped real digits beyond about twelve significant ones
+  (`784143150827157.9` → `784143150827158`). It now keeps the float's shortest decimal
+  when that fits in `max_decimals`.
+- `model::round_half_away` saturated above 2⁶³ (`1e30` → `9.2e18`), rounded
+  `0.49999999999999994` to `1`, and could move whole numbers above 2⁵².
+- MGCP's factor was written at two decimals; every float input now keeps three.
+
+### Changed
+
+- **Breaking:**
+
+  | | 0.15 | 0.16 |
+  |---|---|---|
+  | `LimitWrite::active_scaled(v)`, `active_for_scaled(v, d)` | twins | `active(v)`, `active_for(v, d)` |
+  | `SetpointWrite::active_scaled`, `active_for_scaled` | twins | `active`, `active_for` |
+  | `CsConfig::new_scaled`, `with_nominal_max_scaled`, `with_contractual_max_scaled` | twins | `new`, `with_nominal_max`, `with_contractual_max` |
+  | `CobConfig::with_failsafe_scaled`, `with_default_scaled` | twins | `with_failsafe`, `with_default` |
+  | `mgcp::curtailment_value_scaled`, `Curtailment::limit_scaled`, `FeedInLimit::new_scaled` | twins | `curtailment_value`, `limit`, `new` |
+  | `f64` parameters of those constructors, `NominalMax::{device, contractual}`, `EffectiveLimit::{active, failsafe}`, `FeedInLimit::from_data`, `EnergyGuardActor::write_failsafe_limit` | `f64` | `impl IntoScaled` (every `f64` call still compiles) |
+  | `InvalidLimit.watts: f64` | `f64` | `value: ScaledNumber` |
+  | ⚠️ silent: `ScaledNumber` `Display` | via `f64` | exact; scientific outside `1e-7..1e21` |
+  | ⚠️ silent: a negative `f64` that is zero at three decimals | `0`, or refused for `LimitWrite` only | absent everywhere, so refused |
+  | ⚠️ silent: MGCP factor from `f64` | two decimals | three decimals |
+  | ⚠️ silent: `ScaledNumber::from_f64` | rounded within 10⁻¹² relative | shortest exact decimal, else rounded at `max_decimals` |
+
 ## [0.15.0] — 2026-11-29
 
 ### Added
@@ -1899,6 +1944,8 @@ that the code did not keep.
 First tagged version. SHIP transport, SPINE model and engine, the Tokio runtime, and six
 use cases: LPC, LPP, MPC, MGCP, EVSECC and OPEV.
 
+[0.16.0]: https://github.com/hupe1980/eebus/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/hupe1980/eebus/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hupe1980/eebus/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/hupe1980/eebus/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/hupe1980/eebus/compare/v0.12.0...v0.13.0

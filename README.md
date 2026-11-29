@@ -37,7 +37,7 @@ On an Energy Guard, request a limit as a nonnegative magnitude. This caps a 10 k
 at 40% of rated output. The commissioned guard writes −4,000 W over SPINE.
 
 ```rust
-guard.require(&inverter, Some(LimitWrite::active(4_000.0)), now)?;
+guard.require(&inverter, Some(LimitWrite::active(4_000)), now)?;
 ```
 
 A consumption guard writes +4,000 W for the same request. An active zero caps the selected

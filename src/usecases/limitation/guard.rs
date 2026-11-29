@@ -13,7 +13,7 @@ use core::time::Duration;
 use crate::model::{
     AddressDevice, CmdData, DeviceConfigurationKeyValueData, DeviceConfigurationKeyValueListData,
     DeviceConfigurationKeyValueValue, FeatureAddress, FeatureType, Filter, FilterElements,
-    FilterSelectors, Function, LoadControlLimitDataElements, LoadControlLimitId,
+    FilterSelectors, Function, IntoScaled, LoadControlLimitDataElements, LoadControlLimitId,
     LoadControlLimitListData, LoadControlLimitListDataSelectors, MsgCounter, Role,
     TimePeriodElements,
 };
@@ -26,7 +26,7 @@ use super::Direction;
 use super::actor::{LimitResolutionError, NominalMax, PeerIds, resolve_writable_limit};
 use super::audit::{AuditLog, LimitRecord};
 use super::state::{
-    FAILSAFE_DURATION_RANGE, InvalidLimit, LimitWrite, NackReason, WriteOutcome, check_watts,
+    FAILSAFE_DURATION_RANGE, InvalidLimit, LimitWrite, NackReason, WriteOutcome, check_value,
 };
 
 /// The first retry after a refusal, and the step each further retry adds (§2.5).
@@ -645,10 +645,11 @@ impl EnergyGuardActor {
         &mut self,
         engine: &mut Engine,
         device: &AddressDevice,
-        watts: f64,
+        watts: impl IntoScaled,
         now: Duration,
     ) -> Option<MsgCounter> {
-        check_watts(watts).ok()?;
+        let value = watts.into_scaled().canonical();
+        check_value(value).ok()?;
         let tracked = self.peers.iter().find(|t| &t.peer.device == device)?;
         if !tracked.bound_configuration {
             return None;
@@ -659,7 +660,7 @@ impl EnergyGuardActor {
                 device_configuration_key_value_data: Some(vec![DeviceConfigurationKeyValueData {
                     key_id: Some(key),
                     value: Some(DeviceConfigurationKeyValueValue {
-                        scaled_number: Some(super::state::exact_watts(watts)),
+                        scaled_number: Some(value),
                         ..Default::default()
                     }),
                     ..Default::default()
