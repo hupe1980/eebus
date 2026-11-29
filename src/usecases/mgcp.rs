@@ -6,6 +6,9 @@
 //! use cases certifiable since July 2026, and it is what tells an energy manager whether
 //! the building as a whole is importing or exporting.
 //!
+//! The load convention applies ([MGCP-001]): positive total power is import, negative is
+//! feed-in. See [Sign conventions](crate#sign-conventions).
+//!
 //! Seven scenarios make it up:
 //!
 //! 1. **Monitor PV feed-in power limitation factor** — the percentage of the installed

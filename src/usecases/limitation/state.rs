@@ -165,6 +165,17 @@ impl EffectiveLimit {
     }
 }
 
+/// `4200 W (active)`, `4200 W (failsafe)`, `unlimited`.
+impl core::fmt::Display for EffectiveLimit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::None => f.write_str("unlimited"),
+            Self::Active(value) => write!(f, "{value} W (active)"),
+            Self::Failsafe(value) => write!(f, "{value} W (failsafe)"),
+        }
+    }
+}
+
 /// How many decimals of a watt an `f64` keeps on its way to an exact value: a milliwatt.
 const WATT_DECIMALS: u8 = 3;
 
@@ -430,11 +441,13 @@ pub struct CsConfig {
     pub failsafe_duration: Duration,
     /// The largest Failsafe Duration Minimum this device accepts ([LPC/LPP-022/4]).
     pub failsafe_duration_max: Duration,
-    /// The nominal maximum power the device can draw or feed in ([LPC/LPP-041]), if it is a device
-    /// rather than an energy manager.
-    pub nominal_max_watts: Option<f64>,
-    /// The contractual maximum an energy manager is allowed to draw or feed in ([LPC/LPP-042]).
-    pub contractual_max_watts: Option<f64>,
+    /// The nominal maximum power the device can draw or feed in, in watts, exactly
+    /// ([LPC/LPP-041]), if it is a device rather than an energy manager. A magnitude: ≥ 0 in
+    /// both directions ([LPC-010], [LPP-010]).
+    pub nominal_max: Option<ScaledNumber>,
+    /// The contractual maximum an energy manager is allowed to draw or feed in, in watts,
+    /// exactly ([LPC/LPP-042]).
+    pub contractual_max: Option<ScaledNumber>,
     /// Whether this Controllable System runs inside a Customer Energy Manager.
     ///
     /// The specification treats the two differently in one place: an energy manager may
@@ -457,8 +470,8 @@ impl CsConfig {
             failsafe: failsafe.canonical(),
             failsafe_duration,
             failsafe_duration_max: *FAILSAFE_DURATION_RANGE.end(),
-            nominal_max_watts: None,
-            contractual_max_watts: None,
+            nominal_max: None,
+            contractual_max: None,
             on_cem: false,
         }
     }
@@ -475,17 +488,29 @@ impl CsConfig {
         self
     }
 
-    /// Sets the device's nominal maximum ([LPC/LPP-041]).
+    /// Sets the device's nominal maximum ([LPC/LPP-041]), to a milliwatt.
     #[must_use]
-    pub fn with_nominal_max(mut self, watts: f64) -> Self {
-        self.nominal_max_watts = Some(watts);
+    pub fn with_nominal_max(self, watts: f64) -> Self {
+        self.with_nominal_max_scaled(exact_watts(watts))
+    }
+
+    /// Sets the device's nominal maximum ([LPC/LPP-041]), exactly.
+    #[must_use]
+    pub fn with_nominal_max_scaled(mut self, value: ScaledNumber) -> Self {
+        self.nominal_max = Some(value.canonical());
         self
     }
 
-    /// Sets the contractual maximum of an energy manager ([LPC/LPP-042]).
+    /// Sets the contractual maximum of an energy manager ([LPC/LPP-042]), to a milliwatt.
     #[must_use]
-    pub fn with_contractual_max(mut self, watts: f64) -> Self {
-        self.contractual_max_watts = Some(watts);
+    pub fn with_contractual_max(self, watts: f64) -> Self {
+        self.with_contractual_max_scaled(exact_watts(watts))
+    }
+
+    /// Sets the contractual maximum of an energy manager ([LPC/LPP-042]), exactly.
+    #[must_use]
+    pub fn with_contractual_max_scaled(mut self, value: ScaledNumber) -> Self {
+        self.contractual_max = Some(value.canonical());
         self
     }
 }
@@ -559,7 +584,7 @@ impl ControllableSystem {
     pub fn power_ceiling(&self) -> Option<f64> {
         match (
             self.effective_limit().watts(),
-            self.config.contractual_max_watts,
+            self.config.contractual_max.and_then(|max| max.to_f64()),
         ) {
             (Some(limit), Some(contract)) => Some(limit.min(contract)),
             (Some(limit), None) => Some(limit),
@@ -1079,14 +1104,24 @@ impl crate::usecases::signals::Signals<super::Direction> for ControllableSystem 
             .with(
                 Signal::new(
                     name("nominalMax"),
-                    SignalValue::number(config.nominal_max_watts.filter(|_| !config.on_cem)),
+                    SignalValue::number(
+                        config
+                            .nominal_max
+                            .filter(|_| !config.on_cem)
+                            .and_then(|max| max.to_f64()),
+                    ),
                 )
                 .in_unit("W"),
             )
             .with(
                 Signal::new(
                     name("contractualMax"),
-                    SignalValue::number(config.contractual_max_watts.filter(|_| config.on_cem)),
+                    SignalValue::number(
+                        config
+                            .contractual_max
+                            .filter(|_| config.on_cem)
+                            .and_then(|max| max.to_f64()),
+                    ),
                 )
                 .in_unit("W"),
             )

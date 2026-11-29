@@ -82,6 +82,29 @@ impl ScaledNumber {
         scaled_to_f64(number, scale)
     }
 
+    /// The value as a whole number, or [`None`] unless it is exactly one that fits `i64`.
+    ///
+    /// Integer arithmetic only, so a consumer that refuses binary floats for power can ask
+    /// "is this a whole number of watts, and which?" without going through `f64`:
+    ///
+    /// ```
+    /// use eebus::model::ScaledNumber;
+    ///
+    /// assert_eq!(ScaledNumber::new(4, 3).to_i64(), Some(4_000));
+    /// assert_eq!(ScaledNumber::new(-30_000, -1).to_i64(), Some(-3_000));
+    /// assert_eq!(ScaledNumber::new(25_005, -1).to_i64(), None, "2 500.5 W is not whole");
+    /// assert_eq!(ScaledNumber::new(1, 19).to_i64(), None, "10¹⁹ does not fit i64");
+    /// ```
+    pub fn to_i64(&self) -> Option<i64> {
+        let canonical = self.canonical();
+        match (canonical.number, canonical.scale) {
+            // `canonical` takes every whole value that fits to scale 0, so any other scale
+            // is a fraction or a magnitude beyond `i64`.
+            (Some(number), Some(Scale(0))) => Some(number.get()),
+            _ => None,
+        }
+    }
+
     /// Approximates `value` with at most `max_decimals` decimal places.
     ///
     /// The scale is chosen as the smallest that represents `value` without loss up to

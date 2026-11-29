@@ -43,7 +43,8 @@ pub use state::*;
 /// Which of the two limitation use cases an actor is playing.
 ///
 /// Both state machines use nonnegative magnitudes. The direction determines the active
-/// limit’s wire sign (§2.8.1), its description, and the failsafe configuration key.
+/// limit’s wire sign (§2.8.1: ≥ 0 for LPC, ≤ 0 for LPP), its description, and the failsafe
+/// configuration key. See [Sign conventions](crate#sign-conventions).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
     /// Limitation of Power Consumption: how much the device may draw.

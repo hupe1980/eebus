@@ -92,6 +92,7 @@ struct Slot {
 pub struct MonitoredUnit {
     connection: ElectricalConnectionId,
     naming: Naming,
+    supply: ElectricalConnectionVoltageType,
     slots: Vec<Slot>,
 }
 
@@ -101,8 +102,21 @@ impl MonitoredUnit {
         Self {
             connection: ElectricalConnectionId(connection),
             naming: Naming::Appliance,
+            supply: ElectricalConnectionVoltageType::Ac,
             slots: Vec::new(),
         }
+    }
+
+    /// Says the connection is a direct-current one: a battery (MOB) or a PV string (MPS).
+    ///
+    /// Both specifications fix `powerSupplyType` and every parameter's `voltageType` to
+    /// `dc` (MOB TS §3, MPS TS §3); everything else this crate monitors is `ac`.
+    /// [`mob::monitored_unit`](crate::usecases::mob::monitored_unit) and
+    /// [`mps::monitored_unit`](crate::usecases::mps::monitored_unit) set it already.
+    #[must_use]
+    pub fn direct_current(mut self) -> Self {
+        self.supply = ElectricalConnectionVoltageType::Dc;
+        self
     }
 
     /// Names the energies from the grid's side, as MGCP scenarios 3 and 4 require.
@@ -263,15 +277,18 @@ impl MonitoredUnit {
 
     /// The connection description (MPC/MGCP §3.2.2.2).
     ///
-    /// `positiveEnergyDirection` is `consume` because both use cases apply the load
-    /// convention ([MPC-001]): consumption is positive, production negative, and a client
-    /// reading a negative total power is being told the unit is feeding in.
+    /// `positiveEnergyDirection` is `consume` because every monitoring use case applies the
+    /// load convention ([MPC-001], [MGCP-001], [MOB-001], [MOI-001], [MPS-001]):
+    /// consumption is positive, production negative, and a client reading a negative total
+    /// power is being told the unit is feeding in. See
+    /// [Sign conventions](crate#sign-conventions). `powerSupplyType` is `ac` unless the
+    /// unit is [`direct_current`](Self::direct_current).
     pub fn connection_description(&self) -> CmdData {
         CmdData::ElectricalConnectionDescriptionListData(ElectricalConnectionDescriptionListData {
             electrical_connection_description_data: Some(vec![
                 ElectricalConnectionDescriptionData {
                     electrical_connection_id: Some(self.connection),
-                    power_supply_type: Some(ElectricalConnectionVoltageType::Ac),
+                    power_supply_type: Some(self.supply.clone()),
                     positive_energy_direction: Some(EnergyDirection::Consume),
                     ..Default::default()
                 },
@@ -290,7 +307,7 @@ impl MonitoredUnit {
                             electrical_connection_id: Some(self.connection),
                             parameter_id: Some(slot.parameter_id),
                             measurement_id: Some(slot.measurement_id),
-                            voltage_type: Some(ElectricalConnectionVoltageType::Ac),
+                            voltage_type: Some(self.supply.clone()),
                             // Omitted, not defaulted, for a direct-current measurement:
                             // there are no phases to name.
                             ac_measured_phases: slot.measurand.phases.clone(),

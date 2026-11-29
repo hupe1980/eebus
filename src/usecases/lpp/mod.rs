@@ -11,6 +11,10 @@
 //! module carries what is specific to LPP — the use-case descriptors a device announces
 //! and the [`DIRECTION`] the actor is built with.
 //!
+//! Both sides take the limit as a **nonnegative magnitude**; the active production limit
+//! goes on the wire negative ([LPP-001]) and the failsafe and nominal maximum stay positive
+//! ([LPP-010]). See [Sign conventions](crate#sign-conventions).
+//!
 //! ```
 //! use core::time::Duration;
 //! use eebus::usecases::{limitation::{ControllableSystem, CsConfig}, lpp};

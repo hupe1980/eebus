@@ -131,6 +131,34 @@
 //! the case where you want to be told about a new one — and a `match` on a stream of events
 //! is not.
 //!
+//! # Sign conventions
+//!
+//! One rule underneath everything: the **passive sign convention** (the specifications also
+//! call it the *load convention*). Positive is consumption, negative is production — SPINE
+//! Resource Specification §3.10.1.14.1: "Positive values SHALL be interpreted as
+//! consumption; negative values SHALL be interpreted as production." What differs per use
+//! case is whether the API takes a signed value or a magnitude:
+//!
+//! | Use case | In this crate's API | On the wire | Source |
+//! |---|---|---|---|
+//! | [LPC](usecases::lpc) | nonnegative magnitude | active limit **≥ 0**; failsafe and nominal max ≥ 0 | [LPC-001], [LPC-010] |
+//! | [LPP](usecases::lpp) | nonnegative magnitude | active limit **≤ 0** (negated at the boundary); failsafe and nominal max ≥ 0 | [LPP-001], [LPP-010] |
+//! | [COB](usecases::cob) | signed: + charges / draws from the grid, − discharges / feeds in | as given | [COB-001/1], PCC §2.1.2.1 |
+//! | [MPC](usecases::mpc), [MGCP](usecases::mgcp) | signed: power, current, energy | as given, `positiveEnergyDirection: consume`; voltage unsigned | [MPC-001], [MGCP-001] |
+//! | [MOB](usecases::mob) | signed: + charging, − discharging | as given, `dc` | [MOB-001] |
+//! | [MOI](usecases::moi) | signed: yields are production, so − | as given; apparent power ≥ 0, cos φ ≤ 0 producing | [MOI-001], [MOI-002/1..3] |
+//! | [MPS](usecases::mps) | signed: a producing string is − | as given, `dc`; voltage unsigned | [MPS-001], [MPS-002] |
+//! | [EVCEM](usecases::emobility::evcem) | signed, charging + | as given, `positiveEnergyDirection: consume` | EVCEM TS §3 |
+//! | [OPEV, OSCEV](usecases::emobility::charging) | current limits are magnitudes | ≥ 0 (`maxValueLimit`) | OPEV/OSCEV TS §3 |
+//! | [OHPCF](usecases::ohpcf) | power slots are consumption, + | as given | SPINE Resource §4.3.24.3.7.1 |
+//!
+//! Cumulative counters of production — MPC's produced energy, MGCP's grid feed-in, MOI's
+//! yields, MOB's discharge energy — grow in magnitude ([MGCP-007]) and are listed under the
+//! load convention, so a publisher following the text literally sends them negative. This
+//! crate passes measured values through unchanged: it neither negates nor refuses one.
+//! `tests/sign_conventions.rs` encodes a known consumption and a known production through
+//! every use case that writes power, and asserts the wire sign.
+//!
 //! # Certification
 //!
 //! [`conformance`] carries the 203 abstract test cases of the LPC, LPP, MPC and MGCP

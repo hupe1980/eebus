@@ -8,7 +8,7 @@
 
 use core::time::Duration;
 
-use eebus::model::{CmdData, DeviceType, EntityType, Function};
+use eebus::model::{CmdData, DeviceType, EntityType, Function, ScaledNumber};
 use eebus::spine::{Engine, LocalDevice, LocalEntity, SpineEvent, node_management};
 use eebus::usecases::cob::{
     self, BatteryControl, CobConfig, CobState, ControlMode, EffectiveControl, InverterKind,
@@ -201,13 +201,13 @@ fn a_batterys_measurements_arrive_without_phases() {
     }
 }
 
-/// A setpoint written over the wire reaches the state machine, and the acknowledgement is
-/// the inverter's own answer.
+/// A setpoint written over the wire reaches the state machine exactly, and the inverter
+/// publishes back the very mantissa and scale the manager sent.
+///
+/// 021-trustworthy-edges/SR-020, 021-trustworthy-edges/SR-021: −2 500.5 W goes out as
+/// `−25 005 × 10⁻¹` from the CEM's own builder and is never rounded through an `f64`.
 #[test]
 fn a_setpoint_written_over_the_wire_reaches_the_state_machine() {
-    let mut site = Site::new();
-    site.discover();
-
     let mut control = BatteryControl::new(
         CobConfig::new(InverterKind::Hybrid, Duration::from_secs(2 * 3_600))
             .with_failsafe(0.0)
@@ -219,30 +219,21 @@ fn a_setpoint_written_over_the_wire_reaches_the_state_machine() {
     assert_eq!(control.state(), CobState::PowerControl);
 
     // What the manager puts on the wire, and what the inverter reads back out of it.
-    let payload = CmdData::SetpointListData(eebus::model::SetpointListData {
-        setpoint_data: Some(alloc_vec(-2_500.0)),
-    });
+    let sent = ScaledNumber::new(-25_005, -1);
+    let payload = cob::setpoint_write_data(&SetpointWrite::active_scaled(sent), cob::SETPOINT_ID);
     let write = cob::read_setpoint_write(&payload).expect("a setpoint");
-    assert_eq!(write.watts, -2_500.0);
+    assert_eq!(write.scaled(), sent);
+    assert_eq!(write.scaled().to_i64(), None, "half a watt is not whole");
 
     let outcome = control.on_setpoint(&write, true, Duration::from_secs(12));
     assert!(outcome.is_accepted());
-    assert_eq!(control.effective(), EffectiveControl::Setpoint(-2_500.0));
+    assert_eq!(control.effective(), EffectiveControl::Setpoint(sent));
 
     // And what the inverter publishes back, which is what the manager reads to confirm.
     let published = cob::setpoint_data(&control);
     let read_back = cob::read_setpoint_write(&published).expect("a setpoint");
-    assert_eq!(read_back.watts, -2_500.0);
+    assert_eq!(read_back.scaled(), sent);
     assert!(read_back.is_active);
-}
-
-fn alloc_vec(watts: f64) -> Vec<eebus::model::SetpointData> {
-    vec![eebus::model::SetpointData {
-        setpoint_id: Some(cob::SETPOINT_ID),
-        is_setpoint_active: Some(true),
-        value: eebus::model::ScaledNumber::from_f64(watts, 0),
-        ..Default::default()
-    }]
 }
 
 /// The whole §COB day, against a virtual clock: control established, a setpoint applied,
@@ -261,11 +252,17 @@ fn the_whole_cob_day_runs_against_a_virtual_clock() {
     inverter.on_heartbeat(now);
     now += Duration::from_secs(1);
     inverter.on_control_mode(ControlMode::Power, true, now);
-    assert_eq!(inverter.effective(), EffectiveControl::Default(-500.0));
+    assert_eq!(
+        inverter.effective(),
+        EffectiveControl::Default(ScaledNumber::whole(-500))
+    );
 
     now += Duration::from_secs(1);
     inverter.on_setpoint(&SetpointWrite::active(4_000.0), true, now);
-    assert_eq!(inverter.effective(), EffectiveControl::Setpoint(4_000.0));
+    assert_eq!(
+        inverter.effective(),
+        EffectiveControl::Setpoint(ScaledNumber::whole(4_000))
+    );
 
     // The manager keeps beating for a while.
     for _ in 0..5 {
@@ -278,7 +275,10 @@ fn the_whole_cob_day_runs_against_a_virtual_clock() {
     // Then it stops. Two minutes later the failsafe applies.
     inverter.handle_timeout(now + cob::HEARTBEAT_TIMEOUT);
     assert_eq!(inverter.state(), CobState::Failsafe);
-    assert_eq!(inverter.effective(), EffectiveControl::Failsafe(0.0));
+    assert_eq!(
+        inverter.effective(),
+        EffectiveControl::Failsafe(ScaledNumber::whole(0))
+    );
 
     // And two hours after that, the inverter gives up on it.
     let entered = now + cob::HEARTBEAT_TIMEOUT;

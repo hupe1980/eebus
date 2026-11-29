@@ -5,7 +5,8 @@
 //!
 //! 1. **Identification** — manufacturer, model, firmware.
 //! 2. **State** — working, standing by, or broken.
-//! 3. **DC power** — positive charging, negative discharging.
+//! 3. **DC power** — positive charging, negative discharging ([MOB-001]; see
+//!    [Sign conventions](crate#sign-conventions)). The connection is published as `dc`.
 //! 4. **DC current**, 5. **DC voltage**.
 //! 6. **DC energy** — how much has gone in, and how much has come out, as two separate
 //!    running totals.
@@ -64,7 +65,9 @@ pub const BATTERY_ACTOR: &str = "Battery";
 
 /// A [`MonitoredUnit`] set up to publish a battery's measurements.
 pub fn monitored_unit(connection: u32) -> MonitoredUnit {
-    MonitoredUnit::new(connection).naming(Naming::Appliance)
+    MonitoredUnit::new(connection)
+        .naming(Naming::Appliance)
+        .direct_current()
 }
 
 const BATTERY_ENTITIES: &[EntityType] = &[EntityType::Battery];

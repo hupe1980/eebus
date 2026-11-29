@@ -192,7 +192,10 @@ wire sign. Application policies and audit records report the magnitude. When
 `isLimitActive` is false the peer ignores the numeric limit. See §2.8.1 and Tables 22–23 of the [LPP technical specification](https://www.eebus.org/specifications/).
 
 Use `ScaledNumber` to pass precise decimal magnitudes through the guard, the appliance's
-policy and its audit log.
+policy and its audit log. The nominal maximum is exact too: `CsConfig::with_nominal_max_scaled`
+and `with_contractual_max_scaled` publish the configured value digit for digit, and
+`NominalMax::scaled()` reads it back. Every use case's sign rule is on
+[one page](@/docs/sign-conventions.md).
 
 ```rust
 use eebus::model::ScaledNumber;

@@ -48,7 +48,8 @@ through `GuardEvent::LimitAccepted`. [LPC and LPP guide](https://hupe1980.github
 
 | Task | Guide |
 |---|---|
-| Pair devices, discover peers and run a network loop | [Networking](https://hupe1980.github.io/eebus/docs/networking/) |
+| Pair devices, announce with `Addresses::auto()`, discover peers and run a network loop | [Networking](https://hupe1980.github.io/eebus/docs/networking/) |
+| Know what a positive number means in every use case | [Sign conventions](https://hupe1980.github.io/eebus/docs/sign-conventions/) |
 | Embed SHIP and SPINE in your own event loop | [Architecture](https://hupe1980.github.io/eebus/docs/architecture/) · [Embedded targets](https://hupe1980.github.io/eebus/docs/embedded/) |
 | Discover features and apply partial updates | [SPINE engine](https://hupe1980.github.io/eebus/docs/spine/) |
 | Regenerate the model from the EEBUS schemas | [Code generation](https://hupe1980.github.io/eebus/docs/codegen/) |

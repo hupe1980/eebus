@@ -47,3 +47,7 @@ site/public
 # Real key material, even a simulator's: it does not belong in the repository.
 /.eebus-heatpump/
 /.eebus-steuerbox/
+
+# Bug reports and feature requests for crates this one depends on, drafted while working
+# and filed upstream by hand. Not this repository's to publish.
+/FEEDBACK_*.md

@@ -12,6 +12,32 @@
 //! read, is dropped rather than reported with the missing pieces guessed at, because a
 //! SKI is the one thing a trust decision rests on.
 //!
+//! # Which addresses are announced
+//!
+//! Every announcement says where the node can be dialled, and [`Addresses`] says how that
+//! is decided — explicitly, because the two answers fail differently:
+//!
+//! * [`Addresses::auto()`] — the host's own addresses, **kept current**. SHIP leaves address
+//!   assignment to DHCP, SLAAC "or any other appropriate means" (SHIP TS 1.1.0 §6), so a
+//!   lease renewal or a new IPv6 prefix changes what a peer must dial. The responder
+//!   re-reads the interfaces every few seconds and updates the A and AAAA records
+//!   (§7.3.1) on its own; each address is announced only on the interface it belongs to,
+//!   so a loopback address reaches peers on the same host and never the LAN.
+//!   [`Addresses::auto_on`] restricts this to the interfaces the device is installed on.
+//! * [`Addresses::fixed`] — exactly the addresses given, and they never change on their
+//!   own. For a node behind address translation, a container, or a test.
+//!
+//! ```no_run
+//! # fn demo(record: &eebus::ship::ShipTxtRecord) -> Result<(), eebus::mdns::MdnsError> {
+//! use eebus::mdns::{Addresses, Interface, Mdns};
+//!
+//! let mut mdns = Mdns::new()?;
+//! mdns.announce("i:46925_u:HeatPump-1", record, 4712, Addresses::auto())?;
+//! // or only on the installation network:
+//! mdns.announce("i:46925_u:HeatPump-1", record, 4712, Addresses::auto_on([Interface::name("eth0")]))?;
+//! # Ok(()) }
+//! ```
+//!
 //! Requires the `mdns` feature.
 
 use alloc::string::{String, ToString};
@@ -44,6 +70,113 @@ pub enum PairingEvent {
     },
 }
 
+/// Where an announced node can be dialled. See [the module documentation](self#which-addresses-are-announced).
+///
+/// A bare address, slice, `Vec` or array converts into [`Addresses::fixed`], so
+/// `announce(…, &addresses[..])` keeps meaning what it says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Addresses(Mode);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mode {
+    Auto(Vec<Interface>),
+    Fixed(Vec<IpAddr>),
+}
+
+impl Addresses {
+    /// The host's own addresses on every interface, kept current as they change.
+    pub fn auto() -> Self {
+        Self(Mode::Auto(Vec::new()))
+    }
+
+    /// The host's own addresses on the named interfaces only, kept current.
+    ///
+    /// An empty selection is refused at the announcement with [`MdnsError::NoAddress`]: it
+    /// could announce nothing.
+    pub fn auto_on(interfaces: impl IntoIterator<Item = Interface>) -> Self {
+        let interfaces: Vec<Interface> = interfaces.into_iter().collect();
+        if interfaces.is_empty() {
+            return Self(Mode::Fixed(Vec::new()));
+        }
+        Self(Mode::Auto(interfaces))
+    }
+
+    /// Exactly these addresses, which never change on their own.
+    ///
+    /// An empty list is refused at the announcement with [`MdnsError::NoAddress`].
+    pub fn fixed<A: Into<IpAddr>>(addresses: impl IntoIterator<Item = A>) -> Self {
+        Self(Mode::Fixed(addresses.into_iter().map(Into::into).collect()))
+    }
+
+    /// Whether the addresses follow the host.
+    pub fn is_auto(&self) -> bool {
+        matches!(self.0, Mode::Auto(_))
+    }
+}
+
+impl From<IpAddr> for Addresses {
+    fn from(address: IpAddr) -> Self {
+        Self::fixed([address])
+    }
+}
+
+impl From<&[IpAddr]> for Addresses {
+    fn from(addresses: &[IpAddr]) -> Self {
+        Self::fixed(addresses.iter().copied())
+    }
+}
+
+impl From<&Vec<IpAddr>> for Addresses {
+    fn from(addresses: &Vec<IpAddr>) -> Self {
+        Self::fixed(addresses.iter().copied())
+    }
+}
+
+impl From<Vec<IpAddr>> for Addresses {
+    fn from(addresses: Vec<IpAddr>) -> Self {
+        Self(Mode::Fixed(addresses))
+    }
+}
+
+impl<const N: usize> From<&[IpAddr; N]> for Addresses {
+    fn from(addresses: &[IpAddr; N]) -> Self {
+        Self::fixed(addresses.iter().copied())
+    }
+}
+
+impl<const N: usize> From<[IpAddr; N]> for Addresses {
+    fn from(addresses: [IpAddr; N]) -> Self {
+        Self::fixed(addresses)
+    }
+}
+
+/// An interface [`Addresses::auto_on`] announces on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Interface {
+    /// By name, as the operating system reports it: `eth0`, `en0`, `wlan0`.
+    Name(String),
+    /// Every interface's IPv4 addresses.
+    Ipv4,
+    /// Every interface's IPv6 addresses.
+    Ipv6,
+}
+
+impl Interface {
+    /// [`Interface::Name`].
+    pub fn name(name: impl Into<String>) -> Self {
+        Self::Name(name.into())
+    }
+
+    fn if_kind(&self) -> mdns_sd::IfKind {
+        match self {
+            Self::Name(name) => mdns_sd::IfKind::Name(name.clone()),
+            Self::Ipv4 => mdns_sd::IfKind::IPv4,
+            Self::Ipv6 => mdns_sd::IfKind::IPv6,
+        }
+    }
+}
+
 /// The domain mDNS-SD service types live in.
 const LOCAL: &str = ".local.";
 
@@ -57,7 +190,8 @@ pub enum MdnsError {
     /// The TXT record could not be built.
     #[error("the TXT record is invalid: {0}")]
     Record(#[from] DiscoveryError),
-    /// The announcement named no address to reach the node at.
+    /// The announcement can name no address to reach the node at: an empty
+    /// [`Addresses::fixed`] list, or an [`Addresses::auto_on`] with no interface.
     ///
     /// DNS-SD resolves an instance to a host name and a port, and the host name to an
     /// address. With no address there is no last step: a peer finds the service, reads
@@ -151,14 +285,15 @@ impl Mdns {
     ///
     /// `instance` is the service instance name, which SHIP leaves to the implementation;
     /// the SHIP ID makes a good one, being unique and meaningful to a person reading a
-    /// packet capture. `addresses` are the ones the node accepts connections on, and at
-    /// least one is required — see [`MdnsError::NoAddress`].
+    /// packet capture. `addresses` says where the node accepts connections:
+    /// [`Addresses::auto()`] unless there is a reason to pin them — see
+    /// [`MdnsError::NoAddress`] for the one way to get it wrong.
     pub fn announce(
         &mut self,
         instance: &str,
         record: &ShipTxtRecord,
         port: u16,
-        addresses: &[IpAddr],
+        addresses: impl Into<Addresses>,
     ) -> Result<(), MdnsError> {
         self.register(SERVICE_TYPE, instance, record.to_pairs()?, port, addresses)
     }
@@ -178,7 +313,7 @@ impl Mdns {
         instance: &str,
         announcement: &crate::ship::pairing::PairingAnnouncement,
         port: u16,
-        addresses: &[IpAddr],
+        addresses: impl Into<Addresses>,
     ) -> Result<(), MdnsError> {
         self.register(
             PAIRING_SERVICE_TYPE,
@@ -195,20 +330,9 @@ impl Mdns {
         instance: &str,
         properties: Vec<(String, String)>,
         port: u16,
-        addresses: &[IpAddr],
+        addresses: impl Into<Addresses>,
     ) -> Result<(), MdnsError> {
-        if addresses.is_empty() {
-            return Err(MdnsError::NoAddress);
-        }
-        let host = alloc::format!("{}.local.", sanitise(instance));
-        let service = mdns_sd::ServiceInfo::new(
-            &alloc::format!("{service_type}{LOCAL}"),
-            instance,
-            &host,
-            addresses,
-            port,
-            &properties[..],
-        )?;
+        let service = service_info(service_type, instance, &properties, port, &addresses.into())?;
         let full = service.get_fullname().to_string();
         self.daemon.register(service)?;
         self.announced.push((service_type, full));
@@ -433,6 +557,38 @@ fn read(service: &mdns_sd::ResolvedService) -> Option<Discovered> {
     })
 }
 
+/// The registration for one announcement, before it is handed to the responder.
+fn service_info(
+    service_type: &str,
+    instance: &str,
+    properties: &[(String, String)],
+    port: u16,
+    addresses: &Addresses,
+) -> Result<mdns_sd::ServiceInfo, MdnsError> {
+    let host = alloc::format!("{}.local.", sanitise(instance));
+    let fixed: &[IpAddr] = match &addresses.0 {
+        Mode::Fixed(list) if list.is_empty() => return Err(MdnsError::NoAddress),
+        Mode::Fixed(list) => list,
+        Mode::Auto(_) => &[],
+    };
+    let mut service = mdns_sd::ServiceInfo::new(
+        &alloc::format!("{service_type}{LOCAL}"),
+        instance,
+        &host,
+        fixed,
+        port,
+        properties,
+    )?;
+    if let Mode::Auto(interfaces) = &addresses.0 {
+        // An empty selection means every interface, which is the responder's default.
+        if !interfaces.is_empty() {
+            service.set_interfaces(interfaces.iter().map(Interface::if_kind).collect());
+        }
+        service = service.enable_addr_auto();
+    }
+    Ok(service)
+}
+
 /// Makes an instance name usable as a host name.
 ///
 /// A SHIP ID contains colons and underscores, and a host label may contain neither.
@@ -455,6 +611,58 @@ mod tests {
         .with_brand("ExampleBrand")
         .with_model("HP-3000")
         .with_categories([DeviceCategory::Hvac])
+    }
+
+    /// 021-trustworthy-edges/SR-024: the mode is explicit, and the two ways to name no
+    /// address at all are refused.
+    #[test]
+    fn an_announcement_that_names_no_address_is_refused() {
+        let pairs = a_record().to_pairs().unwrap();
+        for nothing in [
+            Addresses::fixed::<IpAddr>([]),
+            Addresses::auto_on([]),
+            Vec::new().into(),
+        ] {
+            assert!(matches!(
+                service_info(SERVICE_TYPE, "i:1_u:A", &pairs, 4712, &nothing),
+                Err(MdnsError::NoAddress)
+            ));
+        }
+    }
+
+    /// 021-trustworthy-edges/SR-023: automatic mode tracks the host, restricted to the
+    /// selected interfaces; fixed mode announces exactly what it was given.
+    #[test]
+    fn automatic_mode_follows_the_host_and_fixed_mode_does_not() {
+        let pairs = a_record().to_pairs().unwrap();
+        let auto = service_info(SERVICE_TYPE, "i:1_u:A", &pairs, 4712, &Addresses::auto()).unwrap();
+        assert!(auto.is_addr_auto());
+        assert!(
+            auto.get_addresses().is_empty(),
+            "filled in by the responder"
+        );
+
+        let on = Addresses::auto_on([Interface::name("eth0"), Interface::Ipv6]);
+        assert!(on.is_auto());
+        let Mode::Auto(selected) = &on.0 else {
+            panic!("automatic")
+        };
+        let kinds: Vec<_> = selected.iter().map(Interface::if_kind).collect();
+        assert!(matches!(
+            kinds.as_slice(),
+            [mdns_sd::IfKind::Name(name), mdns_sd::IfKind::IPv6] if name == "eth0"
+        ));
+        assert!(
+            service_info(SERVICE_TYPE, "i:1_u:A", &pairs, 4712, &on)
+                .unwrap()
+                .is_addr_auto()
+        );
+
+        let pinned: IpAddr = [192, 0, 2, 7].into();
+        let fixed = service_info(SERVICE_TYPE, "i:1_u:A", &pairs, 4712, &pinned.into()).unwrap();
+        assert!(!fixed.is_addr_auto());
+        assert_eq!(fixed.get_addresses().len(), 1);
+        assert!(fixed.get_addresses().iter().any(|a| *a == pinned));
     }
 
     #[test]

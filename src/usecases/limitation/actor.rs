@@ -200,20 +200,38 @@ pub(super) fn limit_entry(
 /// energy manager … not a single device". A heat pump has a nameplate; an energy manager
 /// has a contract. Publishing the wrong one tells the Energy Guard it is limiting
 /// something other than what it is.
+///
+/// Each carries the exact magnitude in watts — positive in both directions ([LPC-010],
+/// [LPP-010]); only the *active* production limit is negative on the wire.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NominalMax {
     /// [LPC/LPP-041]: the most this appliance can physically draw or feed in.
-    Device(f64),
+    Device(ScaledNumber),
     /// [LPC/LPP-042]: the most this energy manager's customer contract allows.
-    Contractual(f64),
+    Contractual(ScaledNumber),
 }
 
 impl NominalMax {
-    /// The value in watts, whichever kind it is.
-    pub fn watts(self) -> f64 {
+    /// [`Device`](Self::Device), to a milliwatt.
+    pub fn device(watts: f64) -> Self {
+        Self::Device(super::state::exact_watts(watts))
+    }
+
+    /// [`Contractual`](Self::Contractual), to a milliwatt.
+    pub fn contractual(watts: f64) -> Self {
+        Self::Contractual(super::state::exact_watts(watts))
+    }
+
+    /// The value in watts, exactly, whichever kind it is.
+    pub fn scaled(self) -> ScaledNumber {
         match self {
-            NominalMax::Device(watts) | NominalMax::Contractual(watts) => watts,
+            NominalMax::Device(value) | NominalMax::Contractual(value) => value,
         }
+    }
+
+    /// The value in watts, whichever kind it is; NaN when not representable.
+    pub fn watts(self) -> f64 {
+        self.scaled().to_f64().unwrap_or(f64::NAN)
     }
 
     /// The `characteristicType` this value is published under.
@@ -233,9 +251,9 @@ impl NominalMax {
 pub fn nominal_max(system: &ControllableSystem) -> Option<NominalMax> {
     let config = system.config();
     if config.on_cem {
-        config.contractual_max_watts.map(NominalMax::Contractual)
+        config.contractual_max.map(NominalMax::Contractual)
     } else {
-        config.nominal_max_watts.map(NominalMax::Device)
+        config.nominal_max.map(NominalMax::Device)
     }
 }
 
@@ -254,7 +272,7 @@ pub fn constraints(system: &ControllableSystem, direction: Direction) -> CmdData
                 characteristic_id: Some(CHARACTERISTIC_ID),
                 characteristic_context: Some(ElectricalConnectionCharacteristicContext::Entity),
                 characteristic_type: Some(max.characteristic(direction)),
-                value: ScaledNumber::from_f64(max.watts(), 3),
+                value: Some(max.scaled()),
                 unit: Some(UnitOfMeasurement::W),
             }]
         })
@@ -279,13 +297,14 @@ pub fn read_constraints(data: &CmdData, direction: Direction) -> Option<NominalM
         .iter()
         .flatten()
         .find_map(|entry| {
-            let watts = entry.value.as_ref().and_then(ScaledNumber::to_f64)?;
+            // Exactly as published; an unrepresentable value is no maximum at all.
+            let value = entry.value.filter(|v| v.to_f64().is_some())?.canonical();
             match entry.characteristic_type.as_ref() {
                 Some(kind) if *kind == direction.nominal_max_characteristic() => {
-                    Some(NominalMax::Device(watts))
+                    Some(NominalMax::Device(value))
                 }
                 Some(kind) if *kind == direction.contractual_max_characteristic() => {
-                    Some(NominalMax::Contractual(watts))
+                    Some(NominalMax::Contractual(value))
                 }
                 _ => None,
             }

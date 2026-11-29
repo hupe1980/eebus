@@ -16,16 +16,24 @@ use crate::model::{
 /// A quantity, without the phases it applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Quantity {
-    /// Momentary active power, in watts.
+    /// Momentary active power, in watts: positive while consuming, negative while
+    /// producing ([MPC-001], [MGCP-001]) — at the grid connection point, negative is feed-in.
     ///
     /// The total is scenario 1 of MPC ([MPC-011]) and scenario 2 of MGCP ([MGCP-021]);
     /// a per-phase value is [MPC-012].
     Power,
-    /// Energy drawn from the grid, in watt-hours ([MPC-021], [MGCP-041]).
+    /// Energy consumed, in watt-hours: by the monitored unit ([MPC-021]) or, at the grid
+    /// connection point, drawn from the grid ([MGCP-041]). A cumulative counter that only
+    /// grows ([MGCP-008]); positive under the load convention.
     EnergyConsumed,
-    /// Energy fed into the grid, in watt-hours ([MPC-022], [MGCP-031]).
+    /// Energy produced, in watt-hours: by the monitored unit ([MPC-022]) or, at the grid
+    /// connection point, fed into the grid ([MGCP-031]). A cumulative counter whose
+    /// magnitude only grows ([MGCP-007]); the load convention lists it as production
+    /// ([MPC-001], [MGCP-001]), so a publisher following the text literally sends it
+    /// negative. Values pass through unchanged — see
+    /// [Sign conventions](crate#sign-conventions).
     EnergyProduced,
-    /// Momentary current, in amperes ([MPC-031], [MGCP-051]).
+    /// Momentary current, in amperes, positive while consuming ([MPC-031], [MGCP-051]).
     Current,
     /// Voltage, in volts ([MPC-041], [MGCP-061]).
     Voltage,
@@ -50,19 +58,23 @@ pub enum Quantity {
     TravelRange,
 
     // ---- what an inverter adds on top of MPC (MOI) -----------------------------
-    /// Apparent power, in volt-amperes ([MOI-031], [MOI-032]).
+    /// Apparent power, in volt-amperes ([MOI-031], [MOI-032]); always nonnegative
+    /// ([MOI-002/1]).
     ApparentPower,
-    /// Reactive power, in volt-amperes reactive ([MOI-033], [MOI-034]).
+    /// Reactive power, in volt-amperes reactive ([MOI-033], [MOI-034]): ≥ 0 while inductive
+    /// power is consumed, ≤ 0 while it is produced ([MOI-002/2]).
     ReactivePower,
-    /// The power factor, dimensionless ([MOI-035]).
+    /// The power factor cos φ, dimensionless ([MOI-051]): ≥ 0 while active power is
+    /// consumed, ≤ 0 while it is produced ([MOI-002/3]).
     PowerFactor,
-    /// Energy produced today, in watt-hours ([MOI-041]).
+    /// Energy produced today, in watt-hours ([MOI-042a]); negative under the load
+    /// convention ([MOI-001]).
     YieldDay,
-    /// Energy produced this month.
+    /// Energy produced this month ([MOI-043a]); negative ([MOI-001]).
     YieldMonth,
-    /// Energy produced this year.
+    /// Energy produced this year ([MOI-044a]); negative ([MOI-001]).
     YieldYear,
-    /// Energy produced since the device was installed.
+    /// Energy produced since the device was installed ([MOI-041]); negative ([MOI-001]).
     YieldTotal,
     /// A component's temperature, in degrees Celsius.
     ///
@@ -94,17 +106,21 @@ pub enum Quantity {
     OutdoorTemperature,
 
     // ---- the direct-current side (MOB, MPS, MOI) --------------------------------
-    /// Direct-current power, in watts.
+    /// Direct-current power, in watts ([MOB-031], [MPS-011]): positive while a battery
+    /// charges, negative while it discharges or a string produces ([MOB-001], [MPS-001]).
     DcPower,
-    /// Direct current, in amperes.
+    /// Direct current, in amperes ([MOB-041], [MPS-021]), with the sign of
+    /// [`DcPower`](Self::DcPower).
     DcCurrent,
-    /// Direct-current voltage, in volts.
+    /// Direct-current voltage, in volts ([MPS-031]); unsigned ([MPS-002]).
     DcVoltage,
-    /// Energy on the direct-current side, in watt-hours ([MPS-041]).
+    /// Energy on the direct-current side, in watt-hours ([MPS-041]); a producing string's
+    /// is negative ([MPS-001]).
     DcEnergy,
-    /// Energy that has gone *into* a battery, in watt-hours ([MOB-061]).
+    /// Energy that has gone *into* a battery, in watt-hours ([MOB-061]); positive.
     DcChargeEnergy,
-    /// Energy that has come *out of* a battery, in watt-hours ([MOB-062]).
+    /// Energy that has come *out of* a battery, in watt-hours ([MOB-062]); production
+    /// under the load convention ([MOB-001]), so negative read literally.
     DcDischargeEnergy,
     /// The energy currently stored, in watt-hours ([MOB-072]).
     ///

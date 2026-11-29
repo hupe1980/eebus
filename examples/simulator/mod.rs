@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use eebus::cert::{self, CertParams, Identity};
-use eebus::mdns::Mdns;
+use eebus::mdns::{Addresses, Mdns};
 use eebus::runtime::{TrustStore, TrustedPeer};
 use eebus::ship::pairing::PairingSecret;
 use eebus::ship::{ShipId, ShipQr, ShipTxtRecord, Ski};
@@ -233,20 +233,19 @@ pub fn announce(
     port: u16,
 ) -> Result<Mdns, Box<dyn std::error::Error>> {
     let mut mdns = Mdns::new()?;
-    let addresses = local_addresses();
-    mdns.announce(instance, record, port, &addresses)?;
-    println!("announcing {instance} on {SERVICE} at {addresses:?}:{port}\n");
+    let addresses = announced_addresses();
+    let shown = if addresses.is_auto() {
+        "this host's addresses"
+    } else {
+        "EEBUS_ADDRESS"
+    };
+    mdns.announce(instance, record, port, addresses)?;
+    println!("announcing {instance} on {SERVICE} at {shown}, port {port}\n");
     Ok(mdns)
 }
 
 const SERVICE: &str = eebus::ship::SERVICE_TYPE;
 
-/// The addresses to announce.
-///
-/// A real device announces the address of the interface it is reachable on. These
-/// simulators are usually run on one machine or two on the same subnet, so loopback plus
-/// whatever the host resolves to covers both; `--address` overrides it when neither is
-/// what you meant.
 /// One socket address from whatever a person typed: `127.0.0.1:4712`, `heatpump.local:4712`.
 ///
 /// A host name is resolved here rather than handed to the hub, because `Hub::dial` takes a
@@ -260,14 +259,16 @@ pub fn resolve(address: &str) -> Result<std::net::SocketAddr, Box<dyn std::error
         .ok_or_else(|| format!("`{address}` resolved to no address").into())
 }
 
-fn local_addresses() -> Vec<std::net::IpAddr> {
-    let mut addresses = vec![std::net::IpAddr::from([127, 0, 0, 1])];
-    if let Some(extra) = std::env::var_os("EEBUS_ADDRESS")
-        && let Some(parsed) = extra.to_str().and_then(|text| text.parse().ok())
-    {
-        addresses.push(parsed);
+/// The addresses to announce: the host's own, kept current, unless `EEBUS_ADDRESS` pins
+/// one — for a container or a NAT where what the host sees is not what a peer dials.
+fn announced_addresses() -> Addresses {
+    match std::env::var_os("EEBUS_ADDRESS").and_then(|text| {
+        text.to_str()
+            .and_then(|text| text.parse::<std::net::IpAddr>().ok())
+    }) {
+        Some(pinned) => Addresses::fixed([pinned]),
+        None => Addresses::auto(),
     }
-    addresses
 }
 
 /// A peer approved on the command line, or by a user pressing a button.

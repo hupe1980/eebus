@@ -9,7 +9,7 @@
 
 use core::time::Duration;
 
-use eebus::mdns::{BrowseEvent, Mdns, MdnsError};
+use eebus::mdns::{Addresses, BrowseEvent, Mdns, MdnsError};
 use eebus::ship::{DeviceCategory, ShipId, ShipTxtRecord, Ski};
 
 fn record(ski: Ski) -> ShipTxtRecord {
@@ -19,6 +19,8 @@ fn record(ski: Ski) -> ShipTxtRecord {
         .with_categories([DeviceCategory::Hvac])
 }
 
+/// 021-trustworthy-edges/SR-023: announced with [`Addresses::auto`], no address computed by
+/// the caller, and still found with somewhere to dial.
 #[test]
 fn a_node_announces_itself_and_is_found() {
     let ski: Ski = "5555AAAAFFFF1111CCCC3333EEEEDDDD99992222".parse().unwrap();
@@ -34,12 +36,7 @@ fn a_node_announces_itself_and_is_found() {
 
     let browse = browser.browse().expect("a browse");
     responder
-        .announce(
-            "eebus-test-heatpump",
-            &record(ski),
-            4712,
-            &[core::net::IpAddr::from([127, 0, 0, 1])],
-        )
+        .announce("eebus-test-heatpump", &record(ski), 4712, Addresses::auto())
         .expect("the announcement");
 
     // `_ship._tcp` is a shared namespace, and what answers a browse is whatever is on the
@@ -98,6 +95,8 @@ fn a_node_announces_itself_and_is_found() {
 
 /// An announcement with no address is refused rather than published.
 ///
+/// 021-trustworthy-edges/SR-024.
+///
 /// DNS-SD resolves an instance to a host name and the host name to an address; with no
 /// address the last step has no answer, so a peer finds the service, reads the SKI it
 /// carries, and has nowhere to dial. The daemon accepts such a registration happily and
@@ -111,7 +110,22 @@ fn an_announcement_with_no_address_is_refused() {
         return;
     };
     assert!(matches!(
-        responder.announce("eebus-test-unreachable", &record(ski), 4712, &[]),
+        responder.announce(
+            "eebus-test-unreachable",
+            &record(ski),
+            4712,
+            Addresses::fixed::<core::net::IpAddr>([])
+        ),
+        Err(MdnsError::NoAddress)
+    ));
+    // Asking for the host's addresses on no interface at all is the same mistake.
+    assert!(matches!(
+        responder.announce(
+            "eebus-test-unreachable",
+            &record(ski),
+            4712,
+            Addresses::auto_on([])
+        ),
         Err(MdnsError::NoAddress)
     ));
 }
@@ -163,7 +177,8 @@ async fn a_node_that_announces_and_browses_does_not_find_itself() {
             "eebus-test-selfy",
             &record(ski),
             bound.port(),
-            &[core::net::IpAddr::from([127, 0, 0, 1])],
+            // Loopback, pinned: the subject is the node meeting itself on this host.
+            Addresses::fixed([core::net::IpAddr::from([127, 0, 0, 1])]),
         )
         .is_err()
     {

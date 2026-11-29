@@ -28,6 +28,12 @@
 //! Everything here follows the **passive sign convention** ([COB-001/1]): positive is
 //! consumption, negative is production. A setpoint of −3 000 W is discharging at three
 //! kilowatts, and a caller that gets the sign wrong charges when it meant to discharge.
+//! The crate-wide table is [Sign conventions](crate#sign-conventions).
+//!
+//! Every power here is the exact [`ScaledNumber`] that was written or configured — the
+//! value an inverter applies is the value the manager sent, digit for digit, and
+//! [`ScaledNumber::to_i64`] says whether it is a whole number of watts without a float in
+//! sight. `watts()` is the `f64` view, for arithmetic that can afford one.
 //!
 //! # The safety story
 //!
@@ -39,6 +45,7 @@
 //!
 //! ```
 //! use core::time::Duration;
+//! use eebus::model::ScaledNumber;
 //! use eebus::usecases::cob::{
 //!     BatteryControl, CobConfig, CobState, ControlMode, EffectiveControl, InverterKind,
 //!     SetpointWrite,
@@ -63,12 +70,12 @@
 //! // …and then charges the battery at 3 kW. Positive is consumption.
 //! now += Duration::from_secs(1);
 //! assert!(inverter.on_setpoint(&SetpointWrite::active(3_000.0), true, now).is_accepted());
-//! assert_eq!(inverter.effective(), EffectiveControl::Setpoint(3_000.0));
+//! assert_eq!(inverter.effective().watts(), Some(3_000.0));
 //!
 //! // Two minutes of silence and the failsafe applies. [COB-913]
 //! inverter.handle_timeout(now + Duration::from_secs(121));
 //! assert_eq!(inverter.state(), CobState::Failsafe);
-//! assert_eq!(inverter.effective(), EffectiveControl::Failsafe(0.0));
+//! assert_eq!(inverter.effective(), EffectiveControl::Failsafe(ScaledNumber::whole(0)));
 //! ```
 
 use alloc::string::ToString;
@@ -252,23 +259,28 @@ impl core::fmt::Display for CobState {
 /// it, is the whole question.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EffectiveControl {
-    /// The manager's setpoint, in watts, passive sign convention.
-    Setpoint(f64),
+    /// The manager's setpoint, in watts, passive sign convention, exactly as written.
+    Setpoint(ScaledNumber),
     /// The default setpoint, because the manager's is deactivated or expired ([COB-917]).
-    Default(f64),
+    Default(ScaledNumber),
     /// The failsafe setpoint, because the manager has gone quiet ([COB-913]).
-    Failsafe(f64),
+    Failsafe(ScaledNumber),
     /// Nothing: the inverter is running its own logic.
     Autonomous,
 }
 
 impl EffectiveControl {
-    /// The setpoint in watts, or [`None`] when the inverter is on its own.
-    pub fn watts(self) -> Option<f64> {
+    /// The setpoint in watts, exactly, or [`None`] when the inverter is on its own.
+    pub fn scaled(self) -> Option<ScaledNumber> {
         match self {
-            Self::Setpoint(w) | Self::Default(w) | Self::Failsafe(w) => Some(w),
+            Self::Setpoint(value) | Self::Default(value) | Self::Failsafe(value) => Some(value),
             Self::Autonomous => None,
         }
+    }
+
+    /// The setpoint in watts, or [`None`] when the inverter is on its own.
+    pub fn watts(self) -> Option<f64> {
+        self.scaled().and_then(|value| value.to_f64())
     }
 
     /// Whether the manager is the one deciding.
@@ -277,14 +289,26 @@ impl EffectiveControl {
     }
 }
 
+/// `3000 W (setpoint)`, `-500 W (default)`, `0 W (failsafe)`, `autonomous`.
+impl core::fmt::Display for EffectiveControl {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Setpoint(value) => write!(f, "{value} W (setpoint)"),
+            Self::Default(value) => write!(f, "{value} W (default)"),
+            Self::Failsafe(value) => write!(f, "{value} W (failsafe)"),
+            Self::Autonomous => f.write_str("autonomous"),
+        }
+    }
+}
+
 /// A write on a control-mode setpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SetpointWrite {
     /// Whether the setpoint is in force ([COB-004/1]).
     pub is_active: bool,
-    /// The setpoint in watts, passive sign convention: positive charges, negative
-    /// discharges.
-    pub watts: f64,
+    /// The setpoint in watts, exactly and in canonical form ([`ScaledNumber::canonical`]),
+    /// passive sign convention: positive charges, negative discharges.
+    pub value: ScaledNumber,
     /// How long the setpoint is valid ([COB-005/1]).
     ///
     /// The duration starts running when the write arrives, **whether or not the setpoint
@@ -294,32 +318,77 @@ pub struct SetpointWrite {
 }
 
 impl SetpointWrite {
-    /// An activated setpoint without a duration.
-    pub fn active(watts: f64) -> Self {
+    /// An activated setpoint without a duration, exactly.
+    ///
+    /// ```
+    /// use eebus::model::ScaledNumber;
+    /// use eebus::usecases::cob::SetpointWrite;
+    ///
+    /// let discharge = SetpointWrite::active_scaled(ScaledNumber::new(-25_005, -1));
+    /// assert_eq!(discharge.watts(), -2_500.5);
+    /// assert_eq!(discharge, SetpointWrite::active(-2_500.5));
+    /// assert_eq!(SetpointWrite::active(4_000.0).scaled().to_i64(), Some(4_000));
+    /// ```
+    pub fn active_scaled(value: ScaledNumber) -> Self {
         Self {
             is_active: true,
-            watts,
+            value: value.canonical(),
             duration: None,
         }
     }
 
-    /// An activated setpoint valid for `duration`.
-    pub fn active_for(watts: f64, duration: Duration) -> Self {
+    /// An activated setpoint valid for `duration`, exactly.
+    pub fn active_for_scaled(value: ScaledNumber, duration: Duration) -> Self {
         Self {
-            is_active: true,
-            watts,
             duration: Some(duration),
+            ..Self::active_scaled(value)
         }
+    }
+
+    /// An activated setpoint without a duration, to a milliwatt.
+    ///
+    /// NaN and ±∞ become an absent value, which the inverter refuses as
+    /// [`NackReason::NotFinite`].
+    pub fn active(watts: f64) -> Self {
+        Self::active_scaled(exact_watts(watts))
+    }
+
+    /// An activated setpoint valid for `duration`, to a milliwatt.
+    pub fn active_for(watts: f64, duration: Duration) -> Self {
+        Self::active_for_scaled(exact_watts(watts), duration)
     }
 
     /// A deactivated setpoint, which hands the inverter back to its default.
     pub fn deactivated() -> Self {
         Self {
             is_active: false,
-            watts: 0.0,
+            value: ScaledNumber::whole(0),
             duration: None,
         }
     }
+
+    /// The setpoint in watts; NaN when the value is absent or not representable.
+    pub fn watts(&self) -> f64 {
+        self.value.to_f64().unwrap_or(f64::NAN)
+    }
+
+    /// The setpoint in watts, exactly.
+    pub fn scaled(&self) -> ScaledNumber {
+        self.value
+    }
+}
+
+/// `watts` to a milliwatt, canonical; absent when it is not a number, which the inverter
+/// then refuses as [`NackReason::NotFinite`].
+fn exact_watts(watts: f64) -> ScaledNumber {
+    ScaledNumber::from_f64(watts, 3)
+        .map(ScaledNumber::canonical)
+        .unwrap_or_default()
+}
+
+/// Whether `value` is a quantity at all: present and representable.
+fn is_quantity(value: &ScaledNumber) -> bool {
+    value.to_f64().is_some()
 }
 
 /// What a write was answered with.
@@ -354,7 +423,7 @@ pub enum NackReason {
     /// The inverter cannot apply the value.
     #[error("the inverter cannot apply this setpoint")]
     CannotApply,
-    /// The value is not a finite number.
+    /// The value is absent, or not a representable number.
     #[error("the setpoint is not a finite value")]
     NotFinite,
     /// A failsafe duration outside the two-to-twenty-four-hour range ([COB-044/3]).
@@ -379,11 +448,11 @@ pub struct CobConfig {
     pub kind: InverterKind,
     /// The Failsafe Duration Minimum ([COB-044]), between two and twenty-four hours.
     pub failsafe_duration: Duration,
-    /// The failsafe setpoint, in watts ([COB-041], [COB-042], [COB-043]).
-    pub failsafe_watts: f64,
-    /// The default setpoint, applied when the manager's is deactivated ([COB-032] to
-    /// [COB-034]).
-    pub default_watts: f64,
+    /// The failsafe setpoint, in watts, exactly ([COB-041], [COB-042], [COB-043]).
+    pub failsafe: ScaledNumber,
+    /// The default setpoint, in watts, exactly, applied when the manager's is deactivated
+    /// ([COB-032] to [COB-034]).
+    pub default: ScaledNumber,
 }
 
 impl CobConfig {
@@ -396,22 +465,34 @@ impl CobConfig {
         Self {
             kind,
             failsafe_duration,
-            failsafe_watts: 0.0,
-            default_watts: 0.0,
+            failsafe: ScaledNumber::whole(0),
+            default: ScaledNumber::whole(0),
         }
     }
 
-    /// Sets the failsafe setpoint, in watts.
+    /// Sets the failsafe setpoint, in watts, to a milliwatt.
     #[must_use]
-    pub fn with_failsafe(mut self, watts: f64) -> Self {
-        self.failsafe_watts = watts;
+    pub fn with_failsafe(self, watts: f64) -> Self {
+        self.with_failsafe_scaled(exact_watts(watts))
+    }
+
+    /// Sets the failsafe setpoint, in watts, exactly.
+    #[must_use]
+    pub fn with_failsafe_scaled(mut self, value: ScaledNumber) -> Self {
+        self.failsafe = value.canonical();
         self
     }
 
-    /// Sets the default setpoint, in watts.
+    /// Sets the default setpoint, in watts, to a milliwatt.
     #[must_use]
-    pub fn with_default(mut self, watts: f64) -> Self {
-        self.default_watts = watts;
+    pub fn with_default(self, watts: f64) -> Self {
+        self.with_default_scaled(exact_watts(watts))
+    }
+
+    /// Sets the default setpoint, in watts, exactly.
+    #[must_use]
+    pub fn with_default_scaled(mut self, value: ScaledNumber) -> Self {
+        self.default = value.canonical();
         self
     }
 
@@ -493,15 +574,13 @@ impl BatteryControl {
     /// What is actually driving the inverter right now.
     pub fn effective(&self) -> EffectiveControl {
         match self.state {
-            CobState::Init | CobState::Failsafe => {
-                EffectiveControl::Failsafe(self.config.failsafe_watts)
-            }
+            CobState::Init | CobState::Failsafe => EffectiveControl::Failsafe(self.config.failsafe),
             CobState::AutoControl | CobState::AutoUncontrolled => EffectiveControl::Autonomous,
             CobState::PowerControl | CobState::PccControl => match self.setpoint {
                 // [COB-917]: a deactivated setpoint hands the inverter to its default,
                 // which is a number and not "do nothing".
-                Some(setpoint) if setpoint.is_active => EffectiveControl::Setpoint(setpoint.watts),
-                _ => EffectiveControl::Default(self.config.default_watts),
+                Some(setpoint) if setpoint.is_active => EffectiveControl::Setpoint(setpoint.value),
+                _ => EffectiveControl::Default(self.config.default),
             },
         }
     }
@@ -587,22 +666,24 @@ impl BatteryControl {
         if !matches!(self.state, CobState::PowerControl | CobState::PccControl) {
             return WriteOutcome::Rejected(NackReason::ModeNotEstablished);
         }
-        if !write.watts.is_finite() {
+        if !is_quantity(&write.value) {
             return WriteOutcome::Rejected(NackReason::NotFinite);
         }
         if !accepted {
             return WriteOutcome::Rejected(NackReason::CannotApply);
         }
 
-        self.setpoint = Some(*write);
+        self.setpoint = Some(SetpointWrite {
+            value: write.value.canonical(),
+            ..*write
+        });
         // [COB-005/1]: the duration starts running on receipt, whether or not the setpoint
         // is activated.
         self.setpoint_expiry = write.duration.map(|d| now + d);
-        if write.duration == Some(Duration::ZERO) {
-            self.setpoint = Some(SetpointWrite {
-                is_active: false,
-                ..*write
-            });
+        if write.duration == Some(Duration::ZERO)
+            && let Some(setpoint) = self.setpoint.as_mut()
+        {
+            setpoint.is_active = false;
         }
         WriteOutcome::Accepted
     }
@@ -620,16 +701,17 @@ impl BatteryControl {
         WriteOutcome::Accepted
     }
 
-    /// Applies a write on the failsafe setpoint ([COB-041] to [COB-043]).
-    pub fn on_failsafe_setpoint(&mut self, watts: f64, now: Duration) -> WriteOutcome {
+    /// Applies a write on the failsafe setpoint ([COB-041] to [COB-043]), exactly as
+    /// written — read it with [`read_configured_power`].
+    pub fn on_failsafe_setpoint(&mut self, value: ScaledNumber, now: Duration) -> WriteOutcome {
         self.handle_timeout(now);
         if self.needs_recent_heartbeat() && !self.heartbeat_is_recent(now) {
             return WriteOutcome::Rejected(NackReason::NoRecentHeartbeat);
         }
-        if !watts.is_finite() {
+        if !is_quantity(&value) {
             return WriteOutcome::Rejected(NackReason::NotFinite);
         }
-        self.config.failsafe_watts = watts;
+        self.config.failsafe = value.canonical();
         WriteOutcome::Accepted
     }
 
@@ -758,7 +840,11 @@ impl crate::usecases::signals::Signals for BatteryControl {
             .with(
                 Signal::new(
                     "cob:setpoint",
-                    SignalValue::number(self.setpoint.filter(|s| s.is_active).map(|s| s.watts)),
+                    SignalValue::number(
+                        self.setpoint
+                            .filter(|s| s.is_active)
+                            .and_then(|s| s.value.to_f64()),
+                    ),
                 )
                 .in_unit("W"),
             )
@@ -776,7 +862,7 @@ impl crate::usecases::signals::Signals for BatteryControl {
             .with(
                 Signal::new(
                     "cob:failsafeSetpoint",
-                    SignalValue::Number(self.config.failsafe_watts),
+                    SignalValue::number(self.config.failsafe.to_f64()),
                 )
                 .in_unit("W"),
             )
@@ -853,7 +939,11 @@ pub fn setpoint_data(control: &BatteryControl) -> CmdData {
             setpoint_id: Some(SETPOINT_ID),
             is_setpoint_changeable: Some(true),
             is_setpoint_active: Some(control.is_setpoint_active()),
-            value: ScaledNumber::from_f64(control.setpoint().map(|s| s.watts).unwrap_or(0.0), 3),
+            value: Some(
+                control
+                    .setpoint()
+                    .map_or(ScaledNumber::whole(0), |s| s.value),
+            ),
             ..Default::default()
         }]),
     })
@@ -874,9 +964,13 @@ pub fn read_setpoint_write(data: &CmdData) -> Option<SetpointWrite> {
         .iter()
         .find(|e| e.setpoint_id == Some(SETPOINT_ID))?;
 
-    let watts = match entry.value.as_ref() {
-        Some(value) => value.to_f64()?,
-        None => 0.0,
+    // Exactly as written: a value that is not a representable number is a broken write
+    // (NACK), never a substituted zero. Only an absent value — a deactivation carries
+    // none — reads as zero.
+    let value = match entry.value {
+        Some(value) if is_quantity(&value) => value.canonical(),
+        Some(_) => return None,
+        None => ScaledNumber::whole(0),
     };
     // §3.1.8.2, in the same words LPC uses: "Durations used within this Use Case SHALL be
     // presented as relative times. The same holds for the `endTime` Element used for the
@@ -890,8 +984,40 @@ pub fn read_setpoint_write(data: &CmdData) -> Option<SetpointWrite> {
 
     Some(SetpointWrite {
         is_active: entry.is_setpoint_active.unwrap_or(false),
-        watts,
+        value,
         duration,
+    })
+}
+
+/// The `setpointListData` write an energy manager sends ([COB-011], [COB-012], [COB-021]).
+///
+/// The CEM side of [`read_setpoint_write`], and its inverse: whatever goes in comes out of
+/// the inverter's reader unchanged. `id` is the **inverter's** `setpointId`, resolved from
+/// its `setpointDescriptionListData`; it is [`SETPOINT_ID`] only when the inverter numbers
+/// its setpoints the way this crate does. The duration goes out as a relative `endTime`
+/// ([COB-005/1]).
+///
+/// ```
+/// use core::time::Duration;
+/// use eebus::model::ScaledNumber;
+/// use eebus::usecases::cob::{self, SetpointWrite};
+///
+/// let write = SetpointWrite::active_for_scaled(ScaledNumber::whole(-3_000), Duration::from_secs(900));
+/// let payload = cob::setpoint_write_data(&write, cob::SETPOINT_ID);
+/// assert_eq!(cob::read_setpoint_write(&payload), Some(write));
+/// ```
+pub fn setpoint_write_data(write: &SetpointWrite, id: SetpointId) -> CmdData {
+    CmdData::SetpointListData(SetpointListData {
+        setpoint_data: Some(vec![SetpointData {
+            setpoint_id: Some(id),
+            is_setpoint_active: Some(write.is_active),
+            value: Some(write.value),
+            time_period: write.duration.map(|duration| crate::model::TimePeriod {
+                end_time: Some(crate::model::format_iso8601_duration(duration).into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]),
     })
 }
 
@@ -948,7 +1074,7 @@ pub fn configuration_values(control: &BatteryControl) -> CmdData {
             DeviceConfigurationKeyValueData {
                 key_id: Some(DEFAULT_KEY),
                 value: Some(DeviceConfigurationKeyValueValue {
-                    scaled_number: ScaledNumber::from_f64(config.default_watts, 3),
+                    scaled_number: Some(config.default),
                     ..Default::default()
                 }),
                 is_value_changeable: Some(true),
@@ -956,7 +1082,7 @@ pub fn configuration_values(control: &BatteryControl) -> CmdData {
             DeviceConfigurationKeyValueData {
                 key_id: Some(FAILSAFE_KEY),
                 value: Some(DeviceConfigurationKeyValueValue {
-                    scaled_number: ScaledNumber::from_f64(config.failsafe_watts, 3),
+                    scaled_number: Some(config.failsafe),
                     ..Default::default()
                 }),
                 is_value_changeable: Some(true),
@@ -992,6 +1118,47 @@ pub fn read_control_mode(data: &CmdData, key: DeviceConfigurationKeyId) -> Optio
         .and_then(|entry| entry.value.as_ref())
         .and_then(|value| value.string.as_ref())
         .and_then(|value| ControlMode::read(value.as_str()))
+}
+
+/// Reads a power configuration value — the default or failsafe setpoint — exactly.
+///
+/// `key` is the identifier on the device the payload came from: [`DEFAULT_KEY`] or
+/// [`FAILSAFE_KEY`] on an inverter built with this crate, a resolved `keyId` otherwise.
+/// [`None`] when the key is absent or its value is not a representable number, which the
+/// inverter answers with a NACK rather than a substituted zero.
+pub fn read_configured_power(
+    data: &CmdData,
+    key: DeviceConfigurationKeyId,
+) -> Option<ScaledNumber> {
+    let CmdData::DeviceConfigurationKeyValueListData(list) = data else {
+        return None;
+    };
+    list.device_configuration_key_value_data
+        .iter()
+        .flatten()
+        .find(|entry| entry.key_id == Some(key))
+        .and_then(|entry| entry.value.as_ref())
+        .and_then(|value| value.scaled_number)
+        .filter(is_quantity)
+        .map(ScaledNumber::canonical)
+}
+
+/// A default- or failsafe-setpoint write an energy manager sends, the inverse of
+/// [`read_configured_power`].
+///
+/// `key` is the **inverter's** `keyId`, resolved from its descriptions with
+/// [`CobConfig::default_key`] or [`CobConfig::failsafe_key`] as the `keyName`.
+pub fn configured_power_payload(value: ScaledNumber, key: DeviceConfigurationKeyId) -> CmdData {
+    CmdData::DeviceConfigurationKeyValueListData(DeviceConfigurationKeyValueListData {
+        device_configuration_key_value_data: Some(vec![DeviceConfigurationKeyValueData {
+            key_id: Some(key),
+            value: Some(DeviceConfigurationKeyValueValue {
+                scaled_number: Some(value),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]),
+    })
 }
 
 /// A control-mode write an energy manager sends.
@@ -1202,7 +1369,10 @@ mod tests {
     fn cob_901_a_restart_starts_on_the_failsafe_setpoint() {
         let inverter = hybrid();
         assert_eq!(inverter.state(), CobState::Init);
-        assert_eq!(inverter.effective(), EffectiveControl::Failsafe(0.0));
+        assert_eq!(
+            inverter.effective(),
+            EffectiveControl::Failsafe(ScaledNumber::whole(0))
+        );
         assert!(!inverter.is_setpoint_active());
     }
 
@@ -1251,14 +1421,20 @@ mod tests {
         let mut inverter = hybrid();
         inverter.on_heartbeat(secs(10));
         inverter.on_control_mode(ControlMode::Power, true, secs(11));
-        assert_eq!(inverter.effective(), EffectiveControl::Default(-500.0));
+        assert_eq!(
+            inverter.effective(),
+            EffectiveControl::Default(ScaledNumber::whole(-500))
+        );
 
         assert!(
             inverter
                 .on_setpoint(&SetpointWrite::active(3_000.0), true, secs(12))
                 .is_accepted()
         );
-        assert_eq!(inverter.effective(), EffectiveControl::Setpoint(3_000.0));
+        assert_eq!(
+            inverter.effective(),
+            EffectiveControl::Setpoint(ScaledNumber::whole(3_000))
+        );
 
         assert!(
             inverter
@@ -1267,7 +1443,7 @@ mod tests {
         );
         assert_eq!(
             inverter.effective(),
-            EffectiveControl::Default(-500.0),
+            EffectiveControl::Default(ScaledNumber::whole(-500)),
             "the default, not nought and not the old setpoint"
         );
     }
@@ -1284,13 +1460,19 @@ mod tests {
             true,
             secs(12),
         );
-        assert_eq!(inverter.effective(), EffectiveControl::Setpoint(3_000.0));
+        assert_eq!(
+            inverter.effective(),
+            EffectiveControl::Setpoint(ScaledNumber::whole(3_000))
+        );
 
         // Keep the heartbeat alive, or the failsafe would fire first.
         inverter.on_heartbeat(secs(70));
         inverter.handle_timeout(secs(72));
         assert_eq!(inverter.state(), CobState::PowerControl, "still controlled");
-        assert_eq!(inverter.effective(), EffectiveControl::Default(-500.0));
+        assert_eq!(
+            inverter.effective(),
+            EffectiveControl::Default(ScaledNumber::whole(-500))
+        );
         assert!(!inverter.is_setpoint_active());
     }
 
@@ -1307,7 +1489,10 @@ mod tests {
 
             inverter.handle_timeout(secs(10) + HEARTBEAT_TIMEOUT);
             assert_eq!(inverter.state(), CobState::Failsafe, "{mode:?}");
-            assert_eq!(inverter.effective(), EffectiveControl::Failsafe(0.0));
+            assert_eq!(
+                inverter.effective(),
+                EffectiveControl::Failsafe(ScaledNumber::whole(0))
+            );
             assert!(
                 inverter.setpoint().is_none(),
                 "[COB-009/2]: every setpoint is deactivated on the way in"
@@ -1464,7 +1649,7 @@ mod tests {
 
         let published = setpoint_data(&inverter);
         let read = read_setpoint_write(&published).expect("a setpoint");
-        assert_eq!(read.watts, -2_500.0);
+        assert_eq!(read.scaled(), ScaledNumber::whole(-2_500));
         assert!(read.is_active);
 
         // The inverter's own key, resolved from what it published rather than assumed.
@@ -1475,6 +1660,81 @@ mod tests {
         .expect("the inverter describes its control-mode key");
         let mode = control_mode_payload(ControlMode::Pcc, key);
         assert_eq!(read_control_mode(&mode, key), Some(ControlMode::Pcc));
+    }
+
+    /// 021-trustworthy-edges/SR-020: an unrepresentable value is a broken write, never a
+    /// zero, and the previous setpoint stands.
+    #[test]
+    fn an_unrepresentable_setpoint_is_refused_and_the_old_one_stands() {
+        let mut inverter = hybrid();
+        inverter.on_heartbeat(secs(10));
+        inverter.on_control_mode(ControlMode::Power, true, secs(11));
+        inverter.on_setpoint(&SetpointWrite::active(-1_000.0), true, secs(12));
+
+        let overflowing = CmdData::SetpointListData(SetpointListData {
+            setpoint_data: Some(vec![SetpointData {
+                setpoint_id: Some(SETPOINT_ID),
+                is_setpoint_active: Some(true),
+                value: Some(ScaledNumber::new(i64::MAX, i16::MAX)),
+                ..Default::default()
+            }]),
+        });
+        assert_eq!(read_setpoint_write(&overflowing), None, "NACK, not zero");
+
+        let outcome = inverter.on_setpoint(
+            &SetpointWrite::active_scaled(ScaledNumber::new(i64::MAX, i16::MAX)),
+            true,
+            secs(13),
+        );
+        assert_eq!(outcome, WriteOutcome::Rejected(NackReason::NotFinite));
+        assert_eq!(
+            inverter.effective(),
+            EffectiveControl::Setpoint(ScaledNumber::whole(-1_000))
+        );
+        assert_eq!(
+            SetpointWrite::active(f64::NAN).scaled().to_f64(),
+            None,
+            "a NaN is no quantity"
+        );
+    }
+
+    /// 021-trustworthy-edges/SR-021: the default and failsafe setpoints go out exactly as
+    /// configured, and a CEM's write on either key reads back exactly.
+    #[test]
+    fn configured_power_is_published_and_read_exactly() {
+        let config = CobConfig::new(InverterKind::Hybrid, secs(2 * 3_600))
+            .with_default_scaled(ScaledNumber::new(1_234_567, -3))
+            .with_failsafe(-500.0);
+        let inverter = BatteryControl::new(config, secs(0));
+        let published = configuration_values(&inverter);
+        assert_eq!(
+            read_configured_power(&published, DEFAULT_KEY),
+            Some(ScaledNumber::new(1_234_567, -3))
+        );
+        assert_eq!(
+            read_configured_power(&published, FAILSAFE_KEY),
+            Some(ScaledNumber::whole(-500))
+        );
+
+        let write = configured_power_payload(ScaledNumber::new(-15, 2), FAILSAFE_KEY);
+        let value = read_configured_power(&write, FAILSAFE_KEY).expect("a value");
+        assert_eq!(value, ScaledNumber::whole(-1_500));
+        let unrepresentable =
+            configured_power_payload(ScaledNumber::new(1, i16::MAX), FAILSAFE_KEY);
+        assert_eq!(read_configured_power(&unrepresentable, FAILSAFE_KEY), None);
+    }
+
+    /// 021-trustworthy-edges/SR-021: what the CEM builds is what the inverter reads.
+    #[test]
+    fn the_cem_write_round_trips_through_the_inverter_reader() {
+        for write in [
+            SetpointWrite::active_for_scaled(ScaledNumber::whole(4_000), secs(900)),
+            SetpointWrite::active_scaled(ScaledNumber::new(-25_005, -1)),
+            SetpointWrite::deactivated(),
+        ] {
+            let payload = setpoint_write_data(&write, SETPOINT_ID);
+            assert_eq!(read_setpoint_write(&payload), Some(write));
+        }
     }
 
     /// [COB-044/3]: two to twenty-four hours, and nothing else.
