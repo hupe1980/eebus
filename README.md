@@ -37,12 +37,13 @@ On an Energy Guard, request a limit as a nonnegative magnitude. This caps a 10 k
 at 40% of rated output. The commissioned guard writes −4,000 W over SPINE.
 
 ```rust
-guard.require(&inverter, Some(LimitWrite::active(4_000)), now)?;
+guard.require(&inverter, Some(LimitWrite::active(4_000)))?;
 ```
 
 A consumption guard writes +4,000 W for the same request. An active zero caps the selected
 direction at zero. Passing `None` releases it. The guard reports the peer's acknowledgment
-through `GuardEvent::LimitAccepted`. [LPC and LPP guide](https://hupe1980.github.io/eebus/docs/limitation/)
+through `GuardEvent::LimitAccepted`. State the failsafe values once with `require_failsafe`;
+`next_limit_write` says when a held limit goes out, and why. [LPC and LPP guide](https://hupe1980.github.io/eebus/docs/limitation/)
 
 ## Integrate
 

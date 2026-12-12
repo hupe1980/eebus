@@ -149,9 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // as soon as the bindings settle, and waiting to be told would leave a
                 // conformant appliance in `init`.
                 if let Some(limit) = required.take() {
-                    guard
-                        .require(&device, Some(limit), now)
-                        .expect("a valid limit");
+                    guard.require(&device, Some(limit)).expect("a valid limit");
                 }
             }
             HubEvent::Spine(event) => {

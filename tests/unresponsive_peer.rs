@@ -34,7 +34,7 @@ fn a_limit_write_that_is_never_answered_is_retried() {
     let device = pair.device();
     pair.pump_is_deaf = true;
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)), pair.now)
+        .require(&device, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
@@ -72,7 +72,7 @@ fn a_peer_that_never_answers_is_reported() {
     let device = pair.device();
     pair.pump_is_deaf = true;
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)), pair.now)
+        .require(&device, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
 
     for _ in 0..40 {
@@ -102,7 +102,7 @@ fn nothing_stays_outstanding_after_the_escalation_path() {
     let device = pair.device();
     pair.pump_is_deaf = true;
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)), pair.now)
+        .require(&device, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
 
     for _ in 0..60 {
@@ -164,5 +164,53 @@ fn the_pending_table_is_bounded() {
         given_up,
         asked - eebus::spine::MAX_PENDING_REQUESTS,
         "the overflow is reported rather than dropped"
+    );
+}
+
+/// A failsafe write that is never answered is reported as such, and written again once the
+/// peer answers. 023-guard-owns-failsafe/SR-032
+#[test]
+fn a_failsafe_write_that_is_never_answered_is_reported_and_retried() {
+    use eebus::usecases::limitation::{Failsafe, Unanswered};
+
+    let mut pair = Pair::new();
+    pair.commission();
+    pair.forget_history();
+
+    let device = pair.device();
+    pair.pump_is_deaf = true;
+    pair.guard
+        .require_failsafe(
+            &device,
+            Failsafe::new(2_000, Duration::from_secs(3 * 3_600)),
+        )
+        .expect("valid failsafe values");
+    for _ in 0..40 {
+        pair.advance(Duration::from_secs(60));
+    }
+    assert!(
+        pair.reports.iter().any(|r| matches!(
+            r,
+            GuardEvent::PeerUnresponsive {
+                outstanding: Unanswered::Failsafe,
+                ..
+            }
+        )),
+        "the silence is named, got {:?}",
+        pair.reports
+    );
+    assert_eq!(pair.guard.applied_failsafe(&device), None);
+
+    pair.pump_is_deaf = false;
+    for _ in 0..40 {
+        pair.advance(Duration::from_secs(60));
+        if pair.guard.applied_failsafe(&device).is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        pair.guard.applied_failsafe(&device),
+        Some(Failsafe::new(2_000, Duration::from_secs(3 * 3_600))),
+        "written again once the peer answers"
     );
 }

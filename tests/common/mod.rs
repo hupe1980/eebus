@@ -60,6 +60,11 @@ impl Pair {
     }
 
     pub fn with_direction(direction: Direction) -> Self {
+        Self::configured(direction, |config| config)
+    }
+
+    /// A pair whose Controllable System's configuration `adjust` changes.
+    pub fn configured(direction: Direction, adjust: fn(CsConfig) -> CsConfig) -> Self {
         let (guard_role, cs_role, name, device_type, entity) = match direction {
             Direction::Consumption => (
                 &lpc::ENERGY_GUARD,
@@ -117,8 +122,10 @@ impl Pair {
         pump_engine.add_use_case([1], 1, cs_role);
         let pump = ControllableSystemActor::builder(
             ControllableSystem::new(
-                CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
-                    .with_nominal_max(NOMINAL_MAX_WATTS),
+                adjust(
+                    CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
+                        .with_nominal_max(NOMINAL_MAX_WATTS),
+                ),
                 now,
             ),
             direction,

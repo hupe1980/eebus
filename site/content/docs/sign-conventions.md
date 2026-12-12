@@ -50,7 +50,7 @@ the wire as well; only the *active* production limit carries the minus sign.
 use eebus::usecases::limitation::LimitWrite;
 
 // The same request, whichever direction the guard was built for.
-guard.require(&inverter, Some(LimitWrite::active(4_000)), now)?;
+guard.require(&inverter, Some(LimitWrite::active(4_000)))?;
 ```
 
 ## Counters of production

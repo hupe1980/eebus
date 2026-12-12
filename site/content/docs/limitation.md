@@ -1,6 +1,6 @@
 +++
 title = "LPC and LPP"
-description = "Limitation of Power Consumption and Production: the §14a EnWG use case, its four scenarios, the failsafe state machine, and both actors including the Energy Guard's write rules."
+description = "LPC and LPP in Rust: the §14a EnWG and §9 EEG power limits, their four scenarios and failsafe state machine, and both actors, including the Energy Guard's write schedule and failsafe values."
 weight = 80
 [extra]
 group = "Use cases"
@@ -50,6 +50,10 @@ sequenceDiagram
   Note left of CS: the appliance decides:<br>can it follow this?
   CS-->>EG: result errorNumber 0
   Note over EG,CS: under §14a EnWG that acknowledgement<br>*is* the record the operator must produce
+  EG->>CS: write deviceConfigurationKeyValueListData key 5 · 4200 W
+  EG->>CS: write deviceConfigurationKeyValueListData key 6 · PT2H
+  CS-->>EG: result errorNumber 0, for each
+  Note left of EG: the failsafe values follow the<br>first acknowledged limit (§2.11)
 ```
 
 ## The four scenarios
@@ -198,27 +202,54 @@ policy and the audit log, and print exactly. Every use case's sign rule is on
 
 ```rust
 let config = CsConfig::new(ScaledNumber::new(42_005, -1), failsafe_duration);
-guard.require(&device, Some(LimitWrite::active(3_000)), now)?;
+guard.require(&device, Some(LimitWrite::active(3_000)))?;
 let applied = pump.system().effective_limit();   // prints "3000 W (active)"
 ```
 
 ## The other half: the Energy Guard
 
-The controlling side's rules live behind one call:
+The application states what the grid requires; the guard decides when each write goes out.
 
 ```rust
-guard.require(&device, Some(LimitWrite::active(4_200)), now)?;
+guard.require(&device, Some(LimitWrite::active(4_200)))?;
+guard.require_failsafe(&device, Failsafe::new(4_200, Duration::from_secs(2 * 3_600)))?;
 ```
 
-The guard holds a requirement made before the peer is reachable. A successful
-`require` schedules the requirement. `GuardEvent::LimitAccepted` reports the
-acknowledgment from the peer. An invalid magnitude returns `InvalidLimit` before
-scheduling and preserves the existing requirement.
+Both are held for a peer that is not reachable yet, and kept across a reconnection.
+`GuardEvent::LimitAccepted` reports the acknowledgment. An invalid value returns
+`InvalidLimit` or `InvalidFailsafe` and keeps the existing requirement.
 
-After commissioning, the guard sends a heartbeat before the opening write (§2.11).
-On reconnect it reapplies the current requirement (§2.13). An active write carries
-a positive duration or no expiry (§2.2). Ordinary writes are spaced five minutes
-apart (§2.10). After a refusal the retry delay increases by one minute per refusal (§2.5).
+After commissioning, the guard sends a heartbeat before the opening write (§2.11). On
+reconnect it reapplies the current requirement (§2.13). An active write carries a positive
+duration or no expiry (§2.2). Ordinary writes are spaced five minutes apart (§2.10). After a
+refusal the retry delay grows by one minute per refusal (§2.5).
+
+### When the limit goes out
+
+`next_limit_write` answers from the same decision the write path makes:
+
+```rust
+match guard.next_limit_write(&device, now) {
+    NextWrite::Held { until, by } => println!("goes out at {until:?}, held by {by:?}"),
+    NextWrite::Due => println!("goes out at the next handle_timeout"),
+    other => println!("{other:?}"), // Idle, NotReady or AwaitingAnswer
+}
+```
+
+`Hold` names the rule: `SubscriptionGrace` (the peer has not subscribed to the heartbeat
+yet; ten seconds at most), `RefusalBackoff` (§2.5) or `RateLimit` (§2.10). `poll_timeout`
+is the earliest such instant over all peers, and never earlier than the last `now` passed in.
+
+### Failsafe values
+
+The guard writes each failsafe value to the peer's own key ID, once per session, and only
+after a limit write has been acknowledged: §2.11 lets the device refuse any other data point
+before that. Each value is answered on its own, as `GuardEvent::FailsafeAccepted` or
+`FailsafeRefused` (§2.16). A refused value is retried only after the next acknowledged limit
+write, a different value, or a reconnection. A value the device later reports differently
+(it can be changed at the appliance, [LPC-024]) is written again, at most once every five
+minutes. `applied_failsafe` reads what is in force. A device whose key description lacks a
+failsafe key is reported once, as `GuardEvent::FailsafeUnavailable`.
 
 ### Commissioning a writable limit
 
@@ -237,9 +268,9 @@ List order has no effect. Commissioning starts from a complete snapshot of each 
 Later partial updates are merged into those snapshots. If the engine has evicted a
 snapshot, the guard reads the missing list again before accepting a partial update as
 evidence of writability. The guard waits for both bindings
-before the opening write. It learns the two failsafe key IDs separately from the peer's
-`DeviceConfiguration` descriptions. `is_ready` reports readiness for the limit and
-`peer_ids` exposes the discovered identifiers.
+before the opening write. It learns the two failsafe key IDs separately, from the complete
+`DeviceConfiguration` description, so a fragment never erases them. `is_ready` reports
+readiness for the limit and `peer_ids` exposes the discovered identifiers.
 
 A controller that already has both resolved lists for one feature can call the resolver
 directly.
@@ -259,7 +290,7 @@ When the engine removes a peer, forward `SpineEvent::PeerRemoved` to the guard w
 `handle_event`. The guard retains the grid requirement and repeats commissioning on
 reconnection. To stop controlling a peer and discard the requirement, call
 `guard.detach(&mut engine, &device)`. To lift the limit on a connected appliance, call
-`guard.require(&device, None, now)` and wait for its acknowledgment.
+`guard.require(&device, None)` and wait for its acknowledgment.
 
 ### The duration is a relative time, and an unreadable one is refused
 

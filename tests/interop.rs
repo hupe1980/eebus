@@ -524,9 +524,8 @@ async fn this_crate_writes_a_limit_and_eebus_go_applies_it() {
         // guard attaches itself to a peer that announces the Controllable System, and
         // everything §2.11 requires before a limit reaches the wire is its problem.
         if !asked && let Some(device) = peer_device.clone() {
-            let now = hub.now();
             guard
-                .require(&device, Some(LimitWrite::active(4_200.0)), now)
+                .require(&device, Some(LimitWrite::active(4_200.0)))
                 .expect("a valid limit");
             asked = true;
         }

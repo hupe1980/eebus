@@ -6,11 +6,11 @@ exclude = ["fuzz"]
 
 [package]
 name = "eebus"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Unofficial EEBUS (SHIP + SPINE + Use Cases) protocol implementation in Rust"
+description = "Unofficial EEBUS in Rust: SHIP, SPINE and both actors of 28 use cases, including LPC/LPP for §14a EnWG. Sans-IO, no_std ready."
 repository = "https://github.com/hupe1980/eebus"
 homepage = "https://hupe1980.github.io/eebus"
 documentation = "https://docs.rs/eebus"
@@ -55,7 +55,7 @@ full = ["std", "pairing", "conformance", "cert", "tls", "runtime", "mdns", "ring
 
 [dependencies]
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
 thiserror = { version = "2", default-features = false }
 hmac = { version = "0.12", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
@@ -70,7 +70,7 @@ tokio = { version = "1.53.3", default-features = false, features = ["net", "rt",
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"], optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
-mdns-sd = { version = "0.21", default-features = false, optional = true }
+mdns-sd = { version = "0.22.1", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }

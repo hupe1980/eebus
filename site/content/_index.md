@@ -10,7 +10,7 @@ hero_code = """
 ```rust
 // Cap a 10 kW inverter at 40% of rated output.
 let mut guard = EnergyGuardActor::new(lpp::DIRECTION, client, diagnosis, now);
-guard.require(&inverter, Some(LimitWrite::active(4_000)), now)?;
+guard.require(&inverter, Some(LimitWrite::active(4_000)))?;
 
 // Once commissioned, the guard writes −4,000 W over SPINE.
 if let Some(GuardEvent::LimitAccepted { limit, request, .. }) =
@@ -40,7 +40,7 @@ body = "Drive SHIP and SPINE with your own clock and transport, or use the Tokio
 
 [[extra.features]]
 title = "Application-controlled limits"
-body = "The Energy Guard commissions a writable limit. The appliance applies its local policy and acknowledges the result."
+body = "State the limit and the failsafe values. The Energy Guard writes them in the order the implementation guide requires and says when each goes out. The appliance applies its local policy and acknowledges."
 
 [[extra.features]]
 title = "Exact power, one sign rule"

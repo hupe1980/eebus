@@ -43,12 +43,17 @@ use eebus::ship::pairing::{Nonce, PairingRequest, PairingSecret, Requester, Requ
 use eebus::ship::{ShipId, ShipQr, ShipTxtRecord};
 use eebus::spine::{Engine, LocalDevice, LocalEntity};
 use eebus::tls::ShipTls;
-use eebus::usecases::limitation::{self, EnergyGuardActor, GuardEvent, LimitWrite};
+use eebus::usecases::limitation::{self, EnergyGuardActor, Failsafe, GuardEvent, LimitWrite};
 use eebus::usecases::lpc;
 
 use simulator::{Args, DeviceStore};
 
 const IANA_PEN: &str = "46925";
+
+/// What the appliance falls back to if this box goes silent: the §14a minimum, for at least
+/// two hours. The guard writes it once a limit has been acknowledged (§2.11).
+const FAILSAFE_WATTS: u32 = 4_200;
+const FAILSAFE_DURATION: Duration = Duration::from_secs(2 * 3_600);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -248,10 +253,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(_) => {
                         println!("[box]  {} plays the Controllable System", device.as_str());
                         if let Some(limit) = required {
-                            guard
-                                .require(&device, Some(limit), now)
-                                .expect("a valid limit");
+                            guard.require(&device, Some(limit)).expect("a valid limit");
                         }
+                        guard
+                            .require_failsafe(
+                                &device,
+                                Failsafe::new(FAILSAFE_WATTS, FAILSAFE_DURATION),
+                            )
+                            .expect("valid failsafe values");
+                        println!(
+                            "[box]  next limit write: {:?}",
+                            guard.next_limit_write(&device, now)
+                        );
                     }
                     None => println!("[box]  no unique LPC target on {}", device.as_str()),
                 }
@@ -322,6 +335,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         device.as_str()
                     );
                 }
+                GuardEvent::FailsafeAccepted { value, .. } => println!("[box]  {value} accepted"),
+                GuardEvent::FailsafeRefused { value, error, .. } => {
+                    println!("[box]  {value} refused: {error}");
+                }
+                GuardEvent::FailsafeUnavailable { device } => println!(
+                    "[box]  {} describes no failsafe keys — its fallback cannot be set",
+                    device.as_str()
+                ),
                 GuardEvent::PeerUnresponsive {
                     device,
                     outstanding,

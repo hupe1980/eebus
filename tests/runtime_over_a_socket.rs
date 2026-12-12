@@ -1107,7 +1107,7 @@ async fn a_limit_arrives_over_a_socket_and_is_accepted() {
                     "it plays the use case"
                 );
                 guard
-                    .require(&device, Some(LimitWrite::active(3_000.0)), now)
+                    .require(&device, Some(LimitWrite::active(3_000.0)))
                     .expect("a valid limit");
             }
             HubEvent::Spine(event) => {
