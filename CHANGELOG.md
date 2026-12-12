@@ -4,6 +4,50 @@ Notable changes to `eebus`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/), with the usual pre-1.0 caveat that a minor bump may break.
 
+## [0.17.0] — 2026-12-12
+
+### Added
+
+- **The Energy Guard owns the failsafe values** (requested by `ems`). State them once with
+  `require_failsafe(&device, Failsafe::new(4_200, two_hours))`, before or after the peer
+  connects. The guard writes them after the first acknowledged limit write (IG §2.11), at the
+  peer's own keyIds, again after every reconnection, and puts back a value changed at the
+  appliance at most once per five minutes (§2.10). Outcomes: `GuardEvent::FailsafeAccepted`,
+  `FailsafeRefused`, `FailsafeUnavailable`, and `PeerUnresponsive` with
+  `Unanswered::Failsafe`. `applied_failsafe(&device)` returns the values in force on the peer.
+- **`next_limit_write(&device, now)`** (requested by `ems`) says when this peer's limit goes
+  out: `NextWrite::{Due, Held { until, by }, AwaitingAnswer, NotReady, Idle}`, with
+  `Hold::{SubscriptionGrace, RefusalBackoff, RateLimit}`. The write path uses the same rule.
+- `Failsafe` (with `check` and `Display`), `InvalidFailsafe`, `FailsafeValue`. Prelude:
+  `Failsafe`, `NextWrite`.
+
+### Fixed
+
+- `poll_timeout` could keep reporting a refusal-backoff instant already in the past, so a
+  loop that sleeps until it spun.
+- Failsafe writes were fire-and-forget: no outcome event, no retry when unanswered, no
+  rewrite after reconnection, and a write sent right after `Ready` could reach the device
+  before the limit it requires first, and be rejected.
+- A key description that arrived before its complete baseline (or after eviction) erased the
+  learned failsafe keyIds. They now come from the complete merged description.
+- mDNS reported an instance name with a dot cut at the dot (`L.A.R.A Hub` as `L`).
+- `serde_json` ≥ 1.0.157 (RUSTSEC-2026-0649, -0650, -0659). `mdns-sd` 0.22.1: it ignores
+  unicast queries from off-link sources (RFC 6762 §5.5) and no longer drops another
+  interface's IPv4 membership on macOS.
+
+### Changed
+
+- **Breaking:**
+
+  | | 0.16 | 0.17 |
+  |---|---|---|
+  | `EnergyGuardActor::require(&d, limit, now)`, `require_all(limit, now)` | take `now` | `require(&d, limit)`, `require_all(limit)` |
+  | `write_failsafe_limit`, `write_failsafe_duration` | write once, return the counter | removed: `require_failsafe` |
+  | `Unanswered` | exhaustive | `#[non_exhaustive]`, new `Failsafe` variant |
+  | ⚠️ silent: `poll_timeout` | could be earlier than the last `now` | never earlier than the last `now` |
+  | ⚠️ silent: a refused failsafe value | the caller's to retry | rewritten only after the next acknowledged limit write, a different value, or a reconnection |
+  | ⚠️ silent: an mDNS `instance` with a dot (`Discovered`, `BrowseEvent`, `PairingEvent`) | cut at the first dot | whole |
+
 ## [0.16.0] — 2026-11-29
 
 ### Added
@@ -1944,6 +1988,7 @@ that the code did not keep.
 First tagged version. SHIP transport, SPINE model and engine, the Tokio runtime, and six
 use cases: LPC, LPP, MPC, MGCP, EVSECC and OPEV.
 
+[0.17.0]: https://github.com/hupe1980/eebus/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/hupe1980/eebus/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/hupe1980/eebus/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hupe1980/eebus/compare/v0.13.1...v0.14.0

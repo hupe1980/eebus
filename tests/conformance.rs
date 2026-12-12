@@ -52,8 +52,8 @@ use eebus::model::{
 use eebus::usecases::descriptor::UseCaseDescriptor;
 use eebus::usecases::descriptor::{actors, names};
 use eebus::usecases::limitation::{
-    self, ControllableSystem, CsConfig, EffectiveLimit, LimitWrite, LimitationState, LocalDecision,
-    NackReason, NominalMax, RejectReason, WriteOutcome,
+    self, ControllableSystem, CsConfig, EffectiveLimit, Failsafe, LimitWrite, LimitationState,
+    LocalDecision, NackReason, NominalMax, RejectReason, WriteOutcome,
 };
 use eebus::usecases::monitoring::{Measurand, MonitoredUnit, Naming, Quantity, ReadingState};
 use eebus::usecases::signals::Signals;
@@ -311,7 +311,7 @@ fn atc_lpc_com_pt_egmessages_001() {
         // The external stimulus: the grid needs the house held to 5 kW.
         pair.advance(limitation::MIN_WRITE_INTERVAL);
         pair.guard
-            .require(&device, Some(LimitWrite::active(APCL_03)), pair.now)
+            .require(&device, Some(LimitWrite::active(APCL_03)))
             .expect("a valid limit");
         pair.advance(secs(1));
 
@@ -338,14 +338,12 @@ fn atc_lpc_com_pt_egmessages_003() {
         let mut pair = Pair::with_direction(direction);
         pair.commission();
         let device = pair.device();
-        pair.guard
-            .require(&device, None, pair.now)
-            .expect("a valid limit");
+        pair.guard.require(&device, None).expect("a valid limit");
         pair.advance(secs(1));
 
         for (round, limit) in [APCL_02, APCL_03, APCL_04, APCL_05].iter().enumerate() {
             pair.guard
-                .require(&device, Some(LimitWrite::active(*limit)), pair.now)
+                .require(&device, Some(LimitWrite::active(*limit)))
                 .expect("a valid limit");
             // §2.10 holds a guard to one write every five minutes.
             pair.advance(limitation::MIN_WRITE_INTERVAL + secs(1));
@@ -373,21 +371,14 @@ fn atc_lpc_com_pt_egmessages_004() {
         pair.commission();
         let device = pair.device();
 
-        // The failsafe values may only be written once the opening sequence has completed
-        // ([LPC-TS-037]), which is the deactivation the guard sends first.
+        // The guard writes the failsafe values once the opening sequence has completed
+        // ([LPC-TS-037]): the deactivation it sends first, acknowledged.
         pair.guard
-            .require(&device, None, pair.now)
-            .expect("a valid limit");
+            .require_failsafe(&device, Failsafe::new(3_500, FCAPL_DUR_02))
+            .expect("valid failsafe values");
         pair.advance(secs(1));
 
-        pair.guard
-            .write_failsafe_limit(&mut pair.guard_engine, &device, 3_500.0, pair.now);
-        pair.settle();
         assert_eq!(pair.pump.system().config().failsafe_watts(), 3_500.0);
-
-        pair.guard
-            .write_failsafe_duration(&mut pair.guard_engine, &device, FCAPL_DUR_02, pair.now);
-        pair.settle();
         assert_eq!(pair.pump.system().config().failsafe_duration, FCAPL_DUR_02);
     }
 }

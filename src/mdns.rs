@@ -531,12 +531,10 @@ fn interpret(event: mdns_sd::ServiceEvent) -> Option<Option<BrowseEvent>> {
     }
 }
 
-/// The instance part of a DNS-SD full name, which is what identifies one service.
+/// The instance part of a DNS-SD full name, which is what identifies one service. An
+/// instance name may hold dots (`L.A.R.A Hub`); on the wire they are escaped.
 fn instance_of(fullname: &str) -> String {
-    fullname
-        .split_once('.')
-        .map(|(instance, _)| instance.to_string())
-        .unwrap_or_else(|| fullname.to_string())
+    mdns_sd::instance_name_unescaped(fullname)
 }
 
 /// Turns a resolved service into a [`Discovered`], or nothing if it is not usable.
@@ -611,6 +609,18 @@ mod tests {
         .with_brand("ExampleBrand")
         .with_model("HP-3000")
         .with_categories([DeviceCategory::Hvac])
+    }
+
+    #[test]
+    fn an_instance_name_keeps_its_dots() {
+        assert_eq!(
+            instance_of(r"L\.A\.R\.A Hub._ship._tcp.local."),
+            "L.A.R.A Hub"
+        );
+        assert_eq!(
+            instance_of("Wolf-HP-1234._ship._tcp.local."),
+            "Wolf-HP-1234"
+        );
     }
 
     /// 021-trustworthy-edges/SR-024: the mode is explicit, and the two ways to name no
