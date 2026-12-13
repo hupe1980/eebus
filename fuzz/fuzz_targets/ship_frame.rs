@@ -13,5 +13,10 @@ fuzz_target!(|data: &[u8]| {
         // What decodes must re-encode; a message that cannot be written back is one the
         // state machine would answer with something it cannot send.
         let _ = message.encode();
+        // And a data frame's payload, held as text, on into the datagram it carries: the
+        // whole path a peer's frame takes before the engine sees it.
+        if let eebus::ship::ShipMessage::Data(carried) = &message {
+            let _ = eebus::ship::spine_datagram(carried);
+        }
     }
 });

@@ -29,14 +29,14 @@ value = "28"
 label = "use cases, both actors"
 [[extra.stats]]
 value = "no_std"
-label = "below the runtime"
+label = "core, run on Cortex-M4F in CI"
 [[extra.stats]]
 value = "TLS 1.2"
 label = "mutual auth, SKI-pinned"
 
 [[extra.features]]
 title = "Embedded or networked"
-body = "Drive SHIP and SPINE with your own clock and transport, or use the Tokio runtime for TLS, WebSocket and mDNS."
+body = "Drive SHIP and SPINE with your own clock and transport, or use the Tokio runtime for TLS, WebSocket and mDNS. CI runs the core on a Cortex-M4F."
 
 [[extra.features]]
 title = "Application-controlled limits"

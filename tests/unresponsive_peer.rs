@@ -171,7 +171,7 @@ fn the_pending_table_is_bounded() {
 /// peer answers. 023-guard-owns-failsafe/SR-032
 #[test]
 fn a_failsafe_write_that_is_never_answered_is_reported_and_retried() {
-    use eebus::usecases::limitation::{Failsafe, Unanswered};
+    use eebus::usecases::limitation::{Failsafe, NextFailsafeWrite, NextWrite, Unanswered};
 
     let mut pair = Pair::new();
     pair.commission();
@@ -185,20 +185,40 @@ fn a_failsafe_write_that_is_never_answered_is_reported_and_retried() {
             Failsafe::new(2_000, Duration::from_secs(3 * 3_600)),
         )
         .expect("valid failsafe values");
-    for _ in 0..40 {
-        pair.advance(Duration::from_secs(60));
+    let gave_up = |pair: &Pair| {
+        pair.reports.iter().any(|r| {
+            matches!(
+                r,
+                GuardEvent::PeerUnresponsive {
+                    outstanding: Unanswered::Failsafe,
+                    ..
+                }
+            )
+        })
+    };
+    for _ in 0..40 * 60 {
+        pair.advance(Duration::from_secs(1));
+        if gave_up(&pair) {
+            break;
+        }
     }
     assert!(
-        pair.reports.iter().any(|r| matches!(
-            r,
-            GuardEvent::PeerUnresponsive {
-                outstanding: Unanswered::Failsafe,
-                ..
-            }
-        )),
+        gave_up(&pair),
         "the silence is named, got {:?}",
         pair.reports
     );
+    // A retry after silence is exempt from §2.10: due at once, not held.
+    // 024-failsafe-schedule/SR-038
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        NextFailsafeWrite {
+            limit: NextWrite::Due,
+            duration_minimum: NextWrite::Due,
+        }
+    );
+    for _ in 0..40 {
+        pair.advance(Duration::from_secs(60));
+    }
     assert_eq!(pair.guard.applied_failsafe(&device), None);
 
     pair.pump_is_deaf = false;

@@ -665,7 +665,7 @@ fn builtin(ty: &str) -> Option<&'static str> {
         "xs:double" | "xs:decimal" => "f64",
         // SHIP's `data.payload` is `xs:anyType`: an opaque document belonging to the
         // protocol named by `data.header.protocolId`, which SHIP itself never inspects.
-        "xs:anyType" => "serde_json::Value",
+        "xs:anyType" => "crate::codec::RawJson",
         _ => return None,
     })
 }

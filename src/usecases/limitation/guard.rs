@@ -346,15 +346,26 @@ impl fmt::Display for FailsafeValue {
     }
 }
 
-/// When a peer's required limit goes out ([`EnergyGuardActor::next_limit_write`]).
+/// When a write goes out: the limit's ([`EnergyGuardActor::next_limit_write`]) or a failsafe
+/// value's ([`EnergyGuardActor::next_failsafe_write`]).
+///
+/// One vocabulary for all three, so one status line or test helper serves them. Each answer
+/// is the decision the guard's own write path makes: a [`Due`](Self::Due) or
+/// [`Held`](Self::Held) write leaves at that instant, given a
+/// [`handle_timeout`](EnergyGuardActor::handle_timeout) at it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NextWrite {
-    /// Nothing is pending: the peer has acknowledged what the grid requires.
+    /// Nothing is pending: the peer has acknowledged what is required, or nothing is.
     Idle,
     /// The peer is not commissioned yet — or not attached, with a requirement held for it.
+    /// For a failsafe value: the configuration binding or that value's key is missing.
     NotReady,
-    /// A limit write is in flight; its answer comes first, even if the requirement changed.
+    /// A failsafe value waits for a limit write to be acknowledged in this session
+    /// (implementation guide §2.11: until then the peer may refuse any other data point).
+    /// Ends by itself once the opening limit write is answered; never a limit's answer.
+    AwaitingLimit,
+    /// A write is in flight; its answer comes first, even if the requirement changed.
     AwaitingAnswer,
     /// The write goes out at the next [`handle_timeout`](EnergyGuardActor::handle_timeout).
     Due,
@@ -365,18 +376,36 @@ pub enum NextWrite {
         /// What is holding it.
         by: Hold,
     },
+    /// The peer refused this failsafe value ([`GuardEvent::FailsafeRefused`]). It is written
+    /// again after the next acknowledged limit write, when a different value is stated, or
+    /// after a reconnection. Never a limit's answer: a refused limit is
+    /// [`Held`](Self::Held) by [`Hold::RefusalBackoff`].
+    Refused,
 }
 
-/// What holds a wanted limit write back ([`NextWrite::Held`]).
+/// When each failsafe value goes out ([`EnergyGuardActor::next_failsafe_write`]), named as
+/// [`Failsafe`] names the values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextFailsafeWrite {
+    /// The failsafe limit.
+    pub limit: NextWrite,
+    /// The Failsafe Duration Minimum.
+    pub duration_minimum: NextWrite,
+}
+
+/// What holds a wanted write back ([`NextWrite::Held`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Hold {
     /// The peer has not subscribed to the heartbeat yet, and a limit it cannot hear a
-    /// heartbeat before is refused (§2.11). Ends after ten seconds regardless.
+    /// heartbeat before is refused (§2.11). Ends after ten seconds regardless. The limit
+    /// only.
     SubscriptionGrace,
-    /// The peer refused the last write; each refusal adds a minute (§2.5).
+    /// The peer refused the last write; each refusal adds a minute (§2.5). The limit only:
+    /// a refused failsafe value is [`NextWrite::Refused`].
     RefusalBackoff,
-    /// No more than one write every five minutes (§2.10).
+    /// No more than one write every five minutes (§2.10), per data point: the limit and
+    /// each failsafe value keep their own five minutes.
     RateLimit,
 }
 
@@ -402,7 +431,11 @@ impl fmt::Display for Seconds {
 enum Schedule {
     Idle,
     NotReady,
+    /// A failsafe value, waiting for this session's acknowledged limit (§2.11).
+    AwaitingLimit,
     AwaitingAnswer,
+    /// A failsafe value the peer refused, not written again until something changes.
+    Refused,
     /// Wanted, and allowed from `at` (zero when nothing holds it).
     At {
         at: Duration,
@@ -411,10 +444,26 @@ enum Schedule {
 }
 
 impl Schedule {
+    /// The instant the write leaves, for a write that is wanted and unblocked. Only these
+    /// enter [`EnergyGuardActor::poll_timeout`]: every other state ends with an event, not
+    /// an instant, so none of them can leave a deadline that never advances.
     fn due_at(self) -> Option<Duration> {
         match self {
             Self::At { at, .. } => Some(at),
             _ => None,
+        }
+    }
+
+    /// The public answer, as of `now`.
+    fn answer(self, now: Duration) -> NextWrite {
+        match self {
+            Self::Idle => NextWrite::Idle,
+            Self::NotReady => NextWrite::NotReady,
+            Self::AwaitingLimit => NextWrite::AwaitingLimit,
+            Self::AwaitingAnswer => NextWrite::AwaitingAnswer,
+            Self::Refused => NextWrite::Refused,
+            Self::At { at, by: Some(by) } if at > now => NextWrite::Held { until: at, by },
+            Self::At { .. } => NextWrite::Due,
         }
     }
 }
@@ -435,18 +484,32 @@ struct Slot<T> {
 }
 
 impl<T: Copy + PartialEq> Slot<T> {
-    fn schedule(&self, stated: Option<T>, open: bool) -> Schedule {
+    /// The next write of `stated`. `commissioned`: the configuration binding and this
+    /// value's key are in place. `limit_acknowledged`: §2.11's sequence has completed in
+    /// this session.
+    fn schedule(
+        &self,
+        stated: Option<T>,
+        commissioned: bool,
+        limit_acknowledged: bool,
+    ) -> Schedule {
         let Some(stated) = stated else {
             return Schedule::Idle;
         };
         if self.outstanding.is_some() {
             return Schedule::AwaitingAnswer;
         }
-        if self.held == Some(stated) || self.refused == Some(stated) {
+        if self.held == Some(stated) {
             return Schedule::Idle;
         }
-        if !open {
+        if self.refused == Some(stated) {
+            return Schedule::Refused;
+        }
+        if !commissioned {
             return Schedule::NotReady;
+        }
+        if !limit_acknowledged {
+            return Schedule::AwaitingLimit;
         }
         match self.last_write {
             Some(last) if !self.retry => Schedule::At {
@@ -660,15 +723,17 @@ impl Tracked {
 
     /// The next write of each failsafe value, limit first.
     fn failsafe_schedules(&self) -> [Schedule; 2] {
-        let open = self.bound_configuration && self.limit_acknowledged;
+        let bound = self.bound_configuration;
         [
             self.failsafe_limit.schedule(
                 self.failsafe.map(|f| f.limit),
-                open && self.ids.failsafe_limit.is_some(),
+                bound && self.ids.failsafe_limit.is_some(),
+                self.limit_acknowledged,
             ),
             self.failsafe_duration.schedule(
                 self.failsafe.map(|f| f.duration_minimum),
-                open && self.ids.failsafe_duration.is_some(),
+                bound && self.ids.failsafe_duration.is_some(),
+                self.limit_acknowledged,
             ),
         ]
     }
@@ -1008,7 +1073,10 @@ impl EnergyGuardActor {
     /// other data point until it has evaluated the heartbeat-then-limit sequence. Each
     /// answer is a [`GuardEvent::FailsafeAccepted`] or [`GuardEvent::FailsafeRefused`]; a
     /// value the peer later reports differently (it is writable at the appliance too,
-    /// [LPC/LPP-024]) is written again, at most once every five minutes (§2.10).
+    /// [LPC/LPP-024]) is written again, at most once every five minutes (§2.10). A refused
+    /// value is written again after the next acknowledged limit write, a different value or
+    /// a reconnection. [`next_failsafe_write`](Self::next_failsafe_write) says, per value,
+    /// which of these the guard is waiting for.
     ///
     /// # Errors
     ///
@@ -1070,12 +1138,46 @@ impl EnergyGuardActor {
                 NextWrite::Idle
             };
         };
-        match tracked.limit_schedule() {
-            Schedule::Idle => NextWrite::Idle,
-            Schedule::NotReady => NextWrite::NotReady,
-            Schedule::AwaitingAnswer => NextWrite::AwaitingAnswer,
-            Schedule::At { at, by: Some(by) } if at > now => NextWrite::Held { until: at, by },
-            Schedule::At { .. } => NextWrite::Due,
+        tracked.limit_schedule().answer(now)
+    }
+
+    /// When each failsafe value stated for a peer goes out, and what is holding it.
+    ///
+    /// The failsafe counterpart of [`next_limit_write`](Self::next_limit_write), in the same
+    /// vocabulary and by the decision the write path makes. Two answers are particular to
+    /// the failsafe values: [`NextWrite::AwaitingLimit`] — no limit write has been
+    /// acknowledged in this session yet, and §2.11 lets the peer refuse any other data point
+    /// until one is — and [`NextWrite::Refused`]. The only hold is §2.10's five minutes per
+    /// value.
+    ///
+    /// ```
+    /// # use core::time::Duration;
+    /// # use eebus::model::AddressDevice;
+    /// # use eebus::usecases::limitation::{EnergyGuardActor, NextWrite};
+    /// fn failsafe_in_force(guard: &EnergyGuardActor, device: &AddressDevice, now: Duration) -> bool {
+    ///     let next = guard.next_failsafe_write(device, now);
+    ///     next.limit == NextWrite::Idle
+    ///         && next.duration_minimum == NextWrite::Idle
+    ///         && guard.applied_failsafe(device).is_some()
+    /// }
+    /// ```
+    pub fn next_failsafe_write(&self, device: &AddressDevice, now: Duration) -> NextFailsafeWrite {
+        let Some(tracked) = self.tracked(device) else {
+            let held = self.deferred_failsafe.iter().any(|(d, _)| d == device);
+            let answer = if held {
+                NextWrite::NotReady
+            } else {
+                NextWrite::Idle
+            };
+            return NextFailsafeWrite {
+                limit: answer,
+                duration_minimum: answer,
+            };
+        };
+        let [limit, duration_minimum] = tracked.failsafe_schedules().map(|s| s.answer(now));
+        NextFailsafeWrite {
+            limit,
+            duration_minimum,
         }
     }
 

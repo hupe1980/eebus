@@ -157,7 +157,7 @@ crate::eebus_struct! {
         /// `header`.
         "header" => header: Header,
         /// `payload`.
-        "payload" => payload: serde_json::Value,
+        "payload" => payload: crate::codec::RawJson,
         /// `extension`.
         "extension" => extension: Extension,
     }

@@ -4,6 +4,41 @@ Notable changes to `eebus`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/), with the usual pre-1.0 caveat that a minor bump may break.
 
+## [0.18.0] — 2026-12-13
+
+### Added
+
+- **`next_failsafe_write(&device, now)`** (requested by `ems`): when each failsafe value goes
+  out, as `NextFailsafeWrite { limit, duration_minimum }`, from the same decision the write
+  path makes. A changed value is held by `Hold::RateLimit` for five minutes after its own
+  last write (IG §2.10).
+- `NextWrite::AwaitingLimit`: a failsafe value waits for this session's first acknowledged
+  limit write (IG §2.11), again after every reconnection. `NotReady` now means only a missing
+  configuration binding or key.
+- `NextWrite::Refused`: the device refused this failsafe value; it is retried after the next
+  acknowledged limit write, a different value, or a reconnection.
+- **The core runs on a Cortex-M4F in CI.** `embedded/` runs under QEMU: the specification's
+  example datagrams round-trip and reach an engine, a SHIP frame round-trips, unknown content
+  10,000 levels deep decodes, and flash, static RAM, heap and stack are held to budgets.
+- `codec::RawJson`: an `xs:anyType` value kept as the JSON text it arrived in.
+
+### Changed
+
+- **Breaking:**
+
+  | | 0.17 | 0.18 |
+  |---|---|---|
+  | `ship::Data::payload` | `Option<serde_json::Value>` | `Option<codec::RawJson>` |
+  | `model::to_json_value`, `model::from_json_value` | Datagram ↔ `serde_json::Value` | removed: use `ship::spine_message` / `spine_datagram` |
+
+- A SHIP data frame no longer builds a JSON tree for its payload. On the Cortex-M4F: flash
+  −35 %, peak stack −80 %, peak heap −21 %.
+
+### Fixed
+
+- The fuzz workspace resolved `serde_json` 1.0.151 (RUSTSEC-2026-0649, -0650, -0659); it now
+  resolves 1.0.157.
+
 ## [0.17.0] — 2026-12-12
 
 ### Added
@@ -1988,6 +2023,7 @@ that the code did not keep.
 First tagged version. SHIP transport, SPINE model and engine, the Tokio runtime, and six
 use cases: LPC, LPP, MPC, MGCP, EVSECC and OPEV.
 
+[0.18.0]: https://github.com/hupe1980/eebus/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/hupe1980/eebus/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/hupe1980/eebus/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/hupe1980/eebus/compare/v0.14.0...v0.15.0

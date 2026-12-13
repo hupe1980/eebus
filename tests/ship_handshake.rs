@@ -639,7 +639,7 @@ fn tc_ship_amdata_001_access_methods_do_not_block_data() {
         header: Some(eebus::ship::Header {
             protocol_id: Some(eebus::ship::ProtocolId("ee1.0".into())),
         }),
-        payload: Some(serde_json::json!({"datagram": []})),
+        payload: Some(r#"{"datagram": []}"#.parse().unwrap()),
         extension: None,
     }));
     link.b.handle_message(data, link.now).unwrap();

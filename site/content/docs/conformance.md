@@ -263,7 +263,7 @@ changed.
 | Documented counts | the generated model's size, held to the number the docs quote |
 | Wire arithmetic | `cargo xtask check-floats` — no hand-rolled powers of ten or float casts where the wire meets a number |
 | Minimum Rust version | `cargo +1.88.0 check` |
-| Embedded | `cargo build --no-default-features --target thumbv7em-none-eabihf` |
+| Embedded | `cargo build --no-default-features --target thumbv7em-none-eabihf`, then `cargo run --release` in `embedded/`: the core on a Cortex-M4F under QEMU, with flash, RAM, heap and stack budgets |
 
 `--workspace` covers the code generator in `xtask/`; the fuzz targets are a separate
 workspace. `--all-features` is not used: the two cryptography providers are mutually

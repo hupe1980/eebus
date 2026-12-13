@@ -95,9 +95,11 @@ jobs:
           git diff --exit-code -- site/content/docs/functions.md
       # `fuzz/` is a workspace of its own, so nothing above compiles it — and a change to
       # a public type breaks the fuzz targets silently until the nightly job runs. This
-      # catches that in seconds; the fuzzing itself still happens below.
+      # catches that in seconds; the fuzzing itself still happens below. `--locked`, because
+      # its lockfile is committed and is not the crate's: without it the check rewrites a
+      # stale one on the runner, and a dependency the crate moved off stays pinned here.
       - run: cargo fmt --manifest-path fuzz/Cargo.toml --all --check
-      - run: cargo check --manifest-path fuzz/Cargo.toml --all-targets
+      - run: cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
 
   supply-chain:
     name: Supply chain
@@ -182,12 +184,30 @@ jobs:
   # The protocol core carries no dependency on an operating system, so it has to keep
   # building for a bare-metal target.
   no_std:
-    name: no_std build
+    name: no_std build, and a run on the target
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabihf
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            embedded
       - run: cargo build --no-default-features --target thumbv7em-none-eabihf
+      # Built is not run. `embedded/` is a firmware image of the protocol core for a
+      # Cortex-M4F, executed under QEMU: the specification's example datagrams round-trip
+      # and reach an engine on the target, unknown content 10,000 levels deep is skipped
+      # without recursion, and flash, static RAM, heap and stack are held to the budgets in
+      # embedded/src/main.rs. Its own workspace, so its runtime crates never reach a
+      # consumer; `--locked`, because its lockfile is committed.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm
+      - run: cargo fmt --check
+        working-directory: embedded
+      - run: cargo clippy --release --locked -- -D warnings
+        working-directory: embedded
+      - run: cargo run --release --locked
+        working-directory: embedded

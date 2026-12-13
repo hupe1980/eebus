@@ -251,6 +251,28 @@ write, a different value, or a reconnection. A value the device later reports di
 minutes. `applied_failsafe` reads what is in force. A device whose key description lacks a
 failsafe key is reported once, as `GuardEvent::FailsafeUnavailable`.
 
+`next_failsafe_write` says when each value goes out, in the same `NextWrite` vocabulary as
+the limit and from the same decision the write path makes:
+
+```rust
+let next = guard.next_failsafe_write(&device, now);
+for (name, answer) in [("limit", next.limit), ("duration", next.duration_minimum)] {
+    match answer {
+        NextWrite::AwaitingLimit => println!("{name}: waits for this session's limit (§2.11)"),
+        NextWrite::Refused => println!("{name}: refused by the device"),
+        NextWrite::Held { until, .. } => println!("{name}: goes out at {until:?} (§2.10)"),
+        other => println!("{name}: {other:?}"),
+    }
+}
+```
+
+Two answers belong to the failsafe values alone. `AwaitingLimit` means no limit write has
+been acknowledged in this session yet; it ends by itself and starts again on every
+reconnection. `NotReady` on a commissioned device is a fault instead: the configuration
+binding or the value's key is missing. `Refused` means the device refused the stated value;
+it is retried as described above. The only hold is
+`RateLimit`, five minutes per value.
+
 ### Commissioning a writable limit
 
 When a request names a device, discovery must identify a single eligible Controllable

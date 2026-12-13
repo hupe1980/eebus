@@ -36,7 +36,9 @@ pub use crate::usecases::{ActorRole, Delivery, UseCaseDescriptor};
 pub use crate::usecases::{emobility, limitation, lpc, lpp, mgcp, monitoring, mpc};
 // The limitation types every LPC/LPP application maps to and from; their names collide with
 // nothing else here.
-pub use crate::usecases::limitation::{Direction, EffectiveLimit, Failsafe, LimitWrite, NextWrite};
+pub use crate::usecases::limitation::{
+    Direction, EffectiveLimit, Failsafe, LimitWrite, NextFailsafeWrite, NextWrite,
+};
 
 #[cfg(feature = "cert")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cert")))]

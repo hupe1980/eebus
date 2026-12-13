@@ -80,8 +80,8 @@ MPC reports against.
 
 ## no_std
 
-Everything below `runtime` builds for `no_std + alloc`, checked in CI against
-`thumbv7em-none-eabihf` (Cortex-M4F). See [Embedded targets](@/docs/embedded.md).
+Everything below `runtime` builds for `no_std + alloc`, and CI runs it on
+`thumbv7em-none-eabihf` (Cortex-M4F) under QEMU, holding flash, RAM, heap and stack to budgets. See [Embedded targets](@/docs/embedded.md).
 
 ## Feature flags
 
