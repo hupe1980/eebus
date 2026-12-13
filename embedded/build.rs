@@ -7,6 +7,9 @@ fn main() {
     fs::copy("memory.x", out.join("memory.x")).unwrap();
     println!("cargo:rustc-link-search={}", out.display());
     println!("cargo:rerun-if-changed=memory.x");
+    // Here rather than in .cargo/config.toml: a RUSTFLAGS in the environment (CI sets one)
+    // replaces the config's rustflags, and the image would link without a vector table.
+    println!("cargo:rustc-link-arg-bins=-Tlink.x");
 
     let dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("../tests/fixtures/spine")
