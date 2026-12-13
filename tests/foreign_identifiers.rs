@@ -28,7 +28,8 @@ use eebus::spine::{
     Engine, LocalDevice, LocalEntity, LocalFeature, Operations, SpineEvent, node_management,
 };
 use eebus::usecases::limitation::{
-    self, EnergyGuardActor, GuardEvent, LimitResolutionError, LimitWrite,
+    self, EnergyGuardActor, GuardEvent, LimitResolutionError, LimitWrite, NextFailsafeWrite,
+    NextWrite,
 };
 use eebus::usecases::{lpc, lpp};
 
@@ -884,7 +885,7 @@ fn a_peer_without_the_failsafe_keys_is_reported_once() {
 /// peer that never subscribes to the heartbeat. 023-guard-owns-failsafe/SR-037
 #[test]
 fn next_limit_write_names_the_subscription_grace() {
-    use eebus::usecases::limitation::{Hold, NextWrite};
+    use eebus::usecases::limitation::Hold;
 
     let mut pair = Foreign::new(their_limit_descriptions());
     let attached = pair.now;
@@ -906,6 +907,12 @@ fn next_limit_write_names_the_subscription_grace() {
             by: Hold::SubscriptionGrace,
         }
     );
+    // 024-failsafe-schedule/SR-040: commissioned, keys known, waiting for the limit.
+    let waiting = NextFailsafeWrite {
+        limit: NextWrite::AwaitingLimit,
+        duration_minimum: NextWrite::AwaitingLimit,
+    };
+    assert_eq!(pair.guard.next_failsafe_write(&device, pair.now), waiting);
     pair.advance(Duration::from_secs(10) - Duration::from_millis(1));
     assert!(matches!(
         pair.guard.next_limit_write(&device, pair.now),
@@ -934,5 +941,86 @@ fn next_limit_write_names_the_subscription_grace() {
             NextWrite::Idle | NextWrite::AwaitingAnswer
         ),
         "the opening write left at the end of the grace"
+    );
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        NextFailsafeWrite {
+            limit: NextWrite::Idle,
+            duration_minimum: NextWrite::Idle,
+        },
+        "both in force"
+    );
+}
+
+/// A reconnection is a new session: the failsafe values wait for its limit again, as the
+/// guard's own state says, not as an application's copy of it remembers.
+/// 024-failsafe-schedule/SR-040
+#[test]
+fn next_failsafe_write_waits_for_the_limit_again_after_a_reconnection() {
+    let mut pair = Foreign::new(their_limit_descriptions());
+    let device = pair.device();
+    pair.guard
+        .require_failsafe(
+            &device,
+            limitation::Failsafe::new(4_200, Duration::from_secs(2 * 3_600)),
+        )
+        .expect("valid failsafe values");
+    pair.commission();
+    pair.advance(Duration::from_secs(10));
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now).limit,
+        NextWrite::Idle,
+        "in force after the first session's limit"
+    );
+
+    let peer = pair.guard.peers().next().unwrap().clone();
+    pair.guard.attach(&mut pair.guard_engine, peer, pair.now);
+    pair.settle();
+    assert!(pair.guard.is_ready(&device));
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        NextFailsafeWrite {
+            limit: NextWrite::AwaitingLimit,
+            duration_minimum: NextWrite::AwaitingLimit,
+        }
+    );
+    assert!(
+        !matches!(
+            pair.guard.next_limit_write(&device, pair.now),
+            NextWrite::AwaitingLimit | NextWrite::Refused
+        ),
+        "never a limit's answer"
+    );
+}
+
+/// A missing failsafe key is a commissioning fault, not a wait: it reads as not ready even
+/// after a limit has been acknowledged. 024-failsafe-schedule/SR-040
+#[test]
+fn next_failsafe_write_says_not_ready_without_the_key() {
+    let mut pair = Foreign::new(their_limit_descriptions());
+    let configuration = pair.them.device().address_of(&[1], 2);
+    set(&mut pair.them, &configuration, their_other_keys_only());
+    let device = pair.device();
+    pair.guard
+        .require_failsafe(
+            &device,
+            limitation::Failsafe::new(4_200, Duration::from_secs(2 * 3_600)),
+        )
+        .expect("valid failsafe values");
+    pair.commission();
+    pair.advance(Duration::from_secs(10));
+    assert!(
+        matches!(
+            pair.guard.next_limit_write(&device, pair.now),
+            NextWrite::Idle | NextWrite::AwaitingAnswer
+        ),
+        "the limit went out"
+    );
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        NextFailsafeWrite {
+            limit: NextWrite::NotReady,
+            duration_minimum: NextWrite::NotReady,
+        }
     );
 }

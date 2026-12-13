@@ -17,7 +17,7 @@ Rust 1.88 or later is required. Choose the features for your target.
 
 ```sh
 cargo add eebus --features full         # Tokio sockets, TLS with ring, and mDNS
-cargo add eebus --no-default-features   # embedded protocol core with alloc
+cargo add eebus --no-default-features   # embedded protocol core with alloc, run on a Cortex-M4F in CI
 ```
 
 The default features are `std`, `pairing` and `conformance`. For a networked build with
@@ -43,7 +43,7 @@ guard.require(&inverter, Some(LimitWrite::active(4_000)))?;
 A consumption guard writes +4,000 W for the same request. An active zero caps the selected
 direction at zero. Passing `None` releases it. The guard reports the peer's acknowledgment
 through `GuardEvent::LimitAccepted`. State the failsafe values once with `require_failsafe`;
-`next_limit_write` says when a held limit goes out, and why. [LPC and LPP guide](https://hupe1980.github.io/eebus/docs/limitation/)
+`next_limit_write` and `next_failsafe_write` say when each write goes out, and what holds it. [LPC and LPP guide](https://hupe1980.github.io/eebus/docs/limitation/)
 
 ## Integrate
 

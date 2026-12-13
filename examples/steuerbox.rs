@@ -262,8 +262,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .expect("valid failsafe values");
                         println!(
-                            "[box]  next limit write: {:?}",
-                            guard.next_limit_write(&device, now)
+                            "[box]  next limit write: {:?}; failsafe: {:?}",
+                            guard.next_limit_write(&device, now),
+                            guard.next_failsafe_write(&device, now)
                         );
                     }
                     None => println!("[box]  no unique LPC target on {}", device.as_str()),

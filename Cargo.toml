@@ -6,18 +6,18 @@ exclude = ["fuzz"]
 
 [package]
 name = "eebus"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Unofficial EEBUS in Rust: SHIP, SPINE and both actors of 28 use cases, including LPC/LPP for §14a EnWG. Sans-IO, no_std ready."
+description = "Unofficial EEBUS in Rust: SHIP, SPINE and both actors of 28 use cases, including LPC/LPP for §14a EnWG. Sans-IO; the no_std core runs on Cortex-M."
 repository = "https://github.com/hupe1980/eebus"
 homepage = "https://hupe1980.github.io/eebus"
 documentation = "https://docs.rs/eebus"
 keywords = ["eebus", "ship", "spine", "energy", "smart-home"]
 categories = ["network-programming", "embedded", "encoding"]
 readme = "README.md"
-exclude = ["concepts/", "specs/", ".specify/", ".agents/", ".claude/", ".github/", "scripts/", "site/", "xtask/", "fuzz/", "deny.toml"]
+exclude = ["concepts/", "specs/", ".specify/", ".agents/", ".claude/", ".github/", "scripts/", "site/", "xtask/", "fuzz/", "embedded/", "deny.toml"]
 
 [features]
 default = ["std", "pairing", "conformance"]
@@ -55,7 +55,7 @@ full = ["std", "pairing", "conformance", "cert", "tls", "runtime", "mdns", "ring
 
 [dependencies]
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
-serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "raw_value"] }
 thiserror = { version = "2", default-features = false }
 hmac = { version = "0.12", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }

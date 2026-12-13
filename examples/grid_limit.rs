@@ -4,9 +4,9 @@
 
 use core::time::Duration;
 
-use eebus::model::{self, Datagram, DeviceType, EntityType, Function};
+use eebus::model::{Datagram, DeviceType, EntityType, Function};
 use eebus::ship::{
-    Data, DataMessage, Handshake, HandshakeConfig, ProtocolId, Role as ShipRole, ShipMessage, Trust,
+    Handshake, HandshakeConfig, Role as ShipRole, ShipMessage, Trust, spine_datagram, spine_message,
 };
 use eebus::spine::{Engine, LocalDevice, LocalEntity, SpineEvent, node_management};
 use eebus::usecases::limitation::{
@@ -14,9 +14,6 @@ use eebus::usecases::limitation::{
     EnergyGuardActor, GuardEvent, LimitWrite, LimitationState,
 };
 use eebus::usecases::lpc;
-
-/// The `protocolId` that marks a SHIP data message as carrying SPINE.
-const SPINE_PROTOCOL_ID: &str = "ee1.0";
 
 /// The power §14a EnWG leaves a controllable consumer.
 const FAILSAFE_WATTS: f64 = 4_200.0;
@@ -338,25 +335,15 @@ fn build_heat_pump(now: Duration) -> (Engine, ControllableSystemActor) {
 /// The round trip is what makes this an honest demonstration rather than two objects
 /// passing each other in memory: everything crosses the wire format in both directions.
 fn over_ship(datagram: &Datagram) -> Datagram {
-    let message = ShipMessage::Data(DataMessage::Data(Data {
-        header: Some(eebus::ship::Header {
-            protocol_id: Some(ProtocolId(SPINE_PROTOCOL_ID.into())),
-        }),
-        payload: Some(model::to_json_value(datagram).expect("encode")),
-        extension: None,
-    }));
-    let frame = message.encode().expect("frame");
-
-    let ShipMessage::Data(DataMessage::Data(data)) = ShipMessage::decode(&frame).expect("decode")
-    else {
+    let frame = spine_message(datagram)
+        .and_then(|message| message.encode())
+        .expect("frame");
+    let ShipMessage::Data(data) = ShipMessage::decode(&frame).expect("decode") else {
         panic!("expected a data message");
     };
-    assert_eq!(
-        data.header.and_then(|h| h.protocol_id).map(|p| p.0),
-        Some(SPINE_PROTOCOL_ID.to_string()),
-        "the payload is SPINE"
-    );
-    let decoded = model::from_json_value(data.payload.expect("payload")).expect("datagram");
+    let decoded = spine_datagram(&data)
+        .expect("datagram")
+        .expect("the payload is SPINE");
     assert_eq!(&decoded, datagram, "the datagram survives the wire");
     decoded
 }

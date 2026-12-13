@@ -26,11 +26,26 @@
 //! JSON and then rewrite the tree, this crate encodes the format directly through
 //! [`serde`]: the [`eebus_struct!`] macro emits a `Serialize`/`Deserialize` pair that
 //! reads and writes the array-of-single-key-objects form in a single streaming pass,
-//! with no intermediate `Value` and no allocation for field names.
+//! with no intermediate JSON tree and no allocation for field names.
 //!
 //! Element order follows XSD declaration order, which is also the order the macro
 //! lists the fields in. Unknown keys are ignored on the way in, as required by
 //! `TC_SPINE_COMP_003` and `TC_SPINE_RTS_004`.
+//!
+//! ## What bounds recursion
+//!
+//! A peer chooses how deeply its JSON nests, so nesting is how a peer would exhaust a
+//! controller's stack. Two things bound it:
+//!
+//! - **Known content** recurses once per schema level, and neither the SPINE nor the SHIP
+//!   schema defines a recursive type, so the depth is the schema's, fixed at compile time.
+//!   The parser also refuses typed nesting past 128 levels.
+//! - **Unknown content** is skipped without recursion, at any depth, and so is a SHIP frame's
+//!   payload, which is held as [`RawJson`] text until it is decoded into a datagram.
+//!
+//! Both are measured: a datagram with an unknown element 10,000 levels deep decodes on a
+//! 128 KiB host thread, and on a Cortex-M4F in under 8 KiB of stack (`embedded/` in the
+//! repository).
 //!
 //! [`eebus_struct!`]: crate::eebus_struct
 
@@ -104,6 +119,101 @@ impl<'de> serde::Deserialize<'de> for ElementTag {
     }
 }
 
+/// An XSD `xs:anyType` value: JSON kept as the text it arrived in.
+///
+/// SHIP's `data.payload` is one: a document belonging to the protocol its header names,
+/// which SHIP never inspects. Kept as text, a frame decodes without building a JSON tree —
+/// no allocation per node, no recursion over the payload — and the payload is decoded once,
+/// straight into the type its protocol defines, by the same decoder every other message
+/// uses. On a controller that is a whole second copy of the model's decoders not linked.
+///
+/// ```
+/// use eebus::codec::RawJson;
+///
+/// let raw: RawJson = r#"{"datagram": []}"#.parse().unwrap();
+/// assert_eq!(raw.get(), r#"{"datagram": []}"#);
+/// assert!("{not json".parse::<RawJson>().is_err());
+/// ```
+#[derive(Clone)]
+pub struct RawJson(alloc::boxed::Box<serde_json::value::RawValue>);
+
+impl RawJson {
+    /// Takes `json` as it is, after checking that it is one well-formed JSON value.
+    ///
+    /// # Errors
+    ///
+    /// The parser's error for anything else.
+    pub fn from_string(json: alloc::string::String) -> Result<Self, serde_json::Error> {
+        serde_json::value::RawValue::from_string(json).map(Self)
+    }
+
+    /// Encodes `value` as JSON.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's error, which for this crate's types does not occur.
+    pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Self, serde_json::Error> {
+        serde_json::to_string(value).and_then(Self::from_string)
+    }
+
+    /// Decodes the text as a `T`.
+    ///
+    /// # Errors
+    ///
+    /// The parser's error if the text is not a `T`.
+    pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        // From bytes, not from a `&str`: the byte reader is the one every other message
+        // goes through, so no second instantiation of the decoders is linked.
+        serde_json::from_slice(self.get().as_bytes())
+    }
+
+    /// The JSON text, exactly as received or encoded.
+    pub fn get(&self) -> &str {
+        self.0.get()
+    }
+}
+
+impl PartialEq for RawJson {
+    /// Equal when the texts are: `{"a":1}` and `{ "a": 1 }` are different documents here.
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for RawJson {}
+
+impl core::fmt::Debug for RawJson {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("RawJson").field(&self.get()).finish()
+    }
+}
+
+impl core::fmt::Display for RawJson {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.get())
+    }
+}
+
+impl core::str::FromStr for RawJson {
+    type Err = serde_json::Error;
+
+    fn from_str(json: &str) -> Result<Self, Self::Err> {
+        Self::from_string(json.into())
+    }
+}
+
+impl Serialize for RawJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RawJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        alloc::boxed::Box::<serde_json::value::RawValue>::deserialize(deserializer).map(Self)
+    }
+}
+
 /// Items re-exported for the generated code; not part of the public API.
 #[doc(hidden)]
 pub mod __private {
@@ -165,7 +275,7 @@ merge_by_replacement!(
     f64,
     alloc::string::String,
     ElementTag,
-    serde_json::Value,
+    RawJson,
 );
 
 impl<T> Merge for alloc::vec::Vec<T> {

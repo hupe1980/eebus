@@ -1,17 +1,39 @@
 +++
 title = "Embedded targets"
-description = "Building eebus for no_std + alloc on a Cortex-M4F: what is available without the standard library, and what the sans-IO core buys on a controller."
+description = "eebus on a microcontroller: the no_std + alloc protocol core, run on a Cortex-M4F in CI with flash, RAM, heap and stack budgets."
 weight = 120
 [extra]
 group = "Deployment"
 +++
 
-Everything below `runtime` builds for `no_std + alloc`. CI checks it against
-`thumbv7em-none-eabihf`, a Cortex-M4F.
+Everything below `runtime` builds for `no_std + alloc`:
 
 ```sh
 cargo build --no-default-features --target thumbv7em-none-eabihf
 ```
+
+## What is measured on the target
+
+`embedded/` in the repository is a firmware image of the protocol core for ARM's MPS2 AN386
+board (Cortex-M4F). `cargo run --release` in that directory builds it and runs it under
+`qemu-system-arm`:
+
+- every example datagram from the SPINE specification decodes, re-encodes and decodes equal,
+  and a SPINE engine takes each one;
+- a datagram round-trips through a SHIP data frame;
+- an unknown element nested 10,000 levels deep decodes, directly and inside a SHIP frame;
+- flash, static RAM, peak heap and peak stack are printed, and each is held to a budget.
+
+The budgets are constants at the top of `embedded/src/main.rs`; the run prints the current
+figures next to them. Raising one is a reviewed one-line change.
+
+## Nesting and the stack
+
+A peer chooses how deeply its JSON nests. Known content recurses once per schema level, and
+neither schema defines a recursive type, so that depth is fixed. Unknown content is skipped
+without recursion at any depth. A SHIP frame's payload is held as `codec::RawJson`, the JSON
+text it arrived in, and decoded once, straight into a datagram, so no JSON tree is built for
+it.
 
 ## What you get
 

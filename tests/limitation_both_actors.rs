@@ -17,8 +17,8 @@ use eebus::model::ScaledNumber;
 use eebus::usecases::limitation::{
     self, ControllableSystem, CsConfig, CsEvent, EffectiveLimit, Failsafe, FailsafeValue,
     GuardEvent, Hold, InvalidFailsafe, LimitWrite, LimitationState, LocalDecision,
-    MIN_WRITE_INTERVAL, NackReason, NextWrite, NominalMax, RETRY_BACKOFF_STEP, RejectReason,
-    WriteOutcome,
+    MIN_WRITE_INTERVAL, NackReason, NextFailsafeWrite, NextWrite, NominalMax, RETRY_BACKOFF_STEP,
+    RejectReason, WriteOutcome,
 };
 use eebus::usecases::lpc;
 
@@ -1347,5 +1347,199 @@ fn next_limit_write_says_what_it_is_waiting_for() {
         pair.guard.next_limit_write(&device, pair.now),
         NextWrite::AwaitingAnswer,
         "the answer to the write in flight comes first"
+    );
+}
+
+fn both(answer: NextWrite) -> NextFailsafeWrite {
+    NextFailsafeWrite {
+        limit: answer,
+        duration_minimum: answer,
+    }
+}
+
+/// A changed failsafe value is held by §2.10, per value, until five minutes after its own
+/// last write; the schedule names that instant and the write leaves at it, not one step
+/// before. 024-failsafe-schedule/SR-038
+#[test]
+fn next_failsafe_write_names_the_rate_limit_and_keeps_to_it() {
+    let mut pair = Pair::new();
+    pair.commission();
+    let device = pair.device();
+    pair.guard
+        .require_failsafe(&device, failsafe())
+        .expect("valid failsafe values");
+    pair.advance(Duration::from_secs(1));
+    let written = pair.now;
+    assert_eq!(pair.guard.applied_failsafe(&device), Some(failsafe()));
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        both(NextWrite::Idle)
+    );
+
+    pair.advance(Duration::from_secs(30));
+    let changed = Failsafe::new(3_000, failsafe().duration_minimum);
+    pair.guard
+        .require_failsafe(&device, changed)
+        .expect("valid failsafe values");
+    let until = written + MIN_WRITE_INTERVAL;
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        NextFailsafeWrite {
+            limit: NextWrite::Held {
+                until,
+                by: Hold::RateLimit,
+            },
+            duration_minimum: NextWrite::Idle,
+        },
+        "only the changed value is held, and by its own last write"
+    );
+    assert!(pair.guard.poll_timeout() <= until, "the guard wakes for it");
+
+    pair.forget_history();
+    run_until(&mut pair, until - Duration::from_secs(1));
+    assert_eq!(failsafe_writes(&pair), 0, "not one step before");
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now).limit,
+        NextWrite::Held {
+            until,
+            by: Hold::RateLimit,
+        }
+    );
+    pair.advance(Duration::from_secs(1));
+    assert_eq!(
+        failsafe_outcomes(&pair),
+        [(FailsafeValue::Limit(ScaledNumber::whole(3_000)), true)],
+        "at the instant named"
+    );
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        both(NextWrite::Idle)
+    );
+}
+
+/// Not attached, nothing stated, in flight. 024-failsafe-schedule/SR-038
+#[test]
+fn next_failsafe_write_says_what_it_is_waiting_for() {
+    let mut pair = Pair::new();
+    let device = pair.device();
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        both(NextWrite::Idle),
+        "nothing stated"
+    );
+    pair.guard
+        .require_failsafe(&device, failsafe())
+        .expect("valid failsafe values");
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        both(NextWrite::NotReady),
+        "held for a device not attached yet"
+    );
+
+    pair.commission();
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        both(NextWrite::Idle),
+        "written after the opening limit and accepted"
+    );
+
+    pair.pump_is_deaf = true;
+    pair.advance(MIN_WRITE_INTERVAL);
+    pair.guard
+        .require_failsafe(
+            &device,
+            Failsafe::new(3_000, Duration::from_secs(3 * 3_600)),
+        )
+        .expect("valid failsafe values");
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        both(NextWrite::Due)
+    );
+    pair.advance(Duration::from_secs(1));
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        both(NextWrite::AwaitingAnswer)
+    );
+}
+
+/// A refused value says so, rather than reading like one in force; it stays out of the
+/// deadline; and the next acknowledged limit makes it writable again.
+/// 024-failsafe-schedule/SR-039, 024-failsafe-schedule/SR-041
+#[test]
+fn next_failsafe_write_says_refused() {
+    let mut pair = Pair::configured(lpc::DIRECTION, |config| CsConfig {
+        failsafe_duration_max: Duration::from_secs(3 * 3_600),
+        ..config
+    });
+    pair.commission();
+    let device = pair.device();
+    pair.guard
+        .require_failsafe(&device, failsafe())
+        .expect("valid failsafe values");
+    pair.advance(Duration::from_secs(1));
+    let refused_at = pair.now;
+    assert_eq!(
+        pair.guard.next_failsafe_write(&device, pair.now),
+        NextFailsafeWrite {
+            limit: NextWrite::Idle,
+            duration_minimum: NextWrite::Refused,
+        }
+    );
+    for _ in 0..3 {
+        let deadline = pair.guard.poll_timeout();
+        run_until(&mut pair, deadline);
+        assert!(
+            pair.guard.poll_timeout() > pair.now,
+            "a refusal never pins the deadline"
+        );
+        assert_eq!(
+            pair.guard
+                .next_failsafe_write(&device, pair.now)
+                .duration_minimum,
+            NextWrite::Refused
+        );
+        assert!(!matches!(
+            pair.guard.next_limit_write(&device, pair.now),
+            NextWrite::Refused | NextWrite::AwaitingLimit
+        ));
+    }
+
+    // The next acknowledged limit write re-arms it: §2.11 and §2.15 refusals look alike.
+    // Acknowledged inside the five minutes, so the re-armed value is visibly held by §2.10
+    // rather than written in the same breath.
+    let until = refused_at + MIN_WRITE_INTERVAL;
+    assert!(pair.now < until);
+    pair.forget_history();
+    pair.guard
+        .require(&device, Some(LimitWrite::active(3_000)))
+        .expect("a valid limit");
+    pair.advance(Duration::from_secs(1));
+    assert_eq!(pair.accepted().len(), 1, "the limit was acknowledged");
+    assert_eq!(
+        pair.guard
+            .next_failsafe_write(&device, pair.now)
+            .duration_minimum,
+        NextWrite::Held {
+            until,
+            by: Hold::RateLimit,
+        },
+        "writable again, no longer refused"
+    );
+    run_until(&mut pair, until - Duration::from_secs(1));
+    assert_eq!(failsafe_writes(&pair), 0);
+    pair.advance(Duration::from_secs(1));
+    assert_eq!(
+        failsafe_outcomes(&pair),
+        [(
+            FailsafeValue::DurationMinimum(Duration::from_secs(4 * 3_600)),
+            false
+        )],
+        "tried once more, at the instant named"
+    );
+    assert_eq!(
+        pair.guard
+            .next_failsafe_write(&device, pair.now)
+            .duration_minimum,
+        NextWrite::Refused
     );
 }

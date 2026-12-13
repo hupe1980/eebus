@@ -832,3 +832,45 @@ fn round_half_away_is_exact_at_its_old_failures() {
     assert_eq!(round_half_away(2.5), 3.0);
     assert_eq!(round_half_away(-2.5), -3.0);
 }
+
+/// A datagram whose payload carries an unknown element nested `depth` arrays deep.
+fn deeply_nested_datagram(depth: usize) -> String {
+    format!(
+        r#"{{"datagram":[{{"header":[{{"specificationVersion":"1.3.0"}}]}},{{"payload":[{{"cmd":[[{{"unknown":{}{}}}]]}}]}}]}}"#,
+        "[".repeat(depth),
+        "]".repeat(depth)
+    )
+}
+
+/// Unknown content is skipped, not recursed into (`TC_SPINE_COMP_003` asks that it be
+/// ignored): 10,000 levels decode on a 128 KiB stack, directly and inside a SHIP data frame,
+/// which holds its payload as text. 128 KiB is what one shallow decode needs in an unoptimised
+/// build; recursing 10,000 levels would need megabytes. The same input runs on the embedded
+/// target, where the whole run fits in 8 KiB.
+/// 005-embedded-test-run/SR-042
+#[test]
+fn deep_unknown_nesting_decodes_on_a_small_stack() {
+    const DEEP: usize = 10_000;
+    let worker = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let datagram = deeply_nested_datagram(DEEP);
+            assert!(eebus::model::from_json_str(&datagram).is_ok(), "direct");
+
+            let mut frame = vec![2u8];
+            frame.extend_from_slice(br#"{"data":[{"header":[{"protocolId":"ee1.0"}]},{"payload":"#);
+            frame.extend_from_slice(datagram.as_bytes());
+            frame.extend_from_slice(b"}]}");
+            let eebus::ship::ShipMessage::Data(data) =
+                eebus::ship::ShipMessage::decode(&frame).expect("a data frame")
+            else {
+                panic!("a data frame");
+            };
+            assert!(
+                eebus::ship::spine_datagram(&data).expect("SPINE").is_some(),
+                "in a SHIP frame"
+            );
+        })
+        .expect("a thread");
+    worker.join().expect("no stack overflow");
+}

@@ -30,7 +30,9 @@ sequence, so an array of arrays.
 ## Encoded directly
 
 The codec encodes the format directly through `serde` in a single streaming pass — no
-intermediate `Value`, no allocation for field names. Round trips of a schema-valid message
+intermediate `Value`, no allocation for field names. A SHIP data frame's payload, which SHIP
+declares `xs:anyType`, is held as `codec::RawJson`, the JSON text it arrived in, and decoded
+once, straight into a datagram, by `ship::spine_datagram`. Round trips of a schema-valid message
 are byte for byte; the fixtures are the specification's own example datagrams.
 
 The model is generated from the XSDs, so a field the schema does not define is dropped.
