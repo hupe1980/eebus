@@ -59,7 +59,7 @@ use eebus::usecases::monitoring::{Measurand, MonitoredUnit, Naming, Quantity, Re
 use eebus::usecases::signals::Signals;
 use eebus::usecases::{lpc, lpp, mgcp, mpc};
 
-use common::Pair;
+use common::{Pair, values};
 
 // ---- the data sets of LPC/LPP HLTS §6.11 -------------------------------------
 //
@@ -276,7 +276,9 @@ fn atc_lpc_com_pt_egconnection_002() {
             .peer(&device)
             .expect("the peer is still known");
         let peer = limitation::locate(remote, direction).expect("a Controllable System");
-        pair.guard.attach(&mut pair.guard_engine, peer, pair.now);
+        pair.guard
+            .attach(&mut pair.guard_engine, peer, pair.now)
+            .expect("a direction the guard serves");
         pair.settle();
         pair.advance(secs(11));
 
@@ -311,7 +313,7 @@ fn atc_lpc_com_pt_egmessages_001() {
         // The external stimulus: the grid needs the house held to 5 kW.
         pair.advance(limitation::MIN_WRITE_INTERVAL);
         pair.guard
-            .require(&device, Some(LimitWrite::active(APCL_03)))
+            .require(&device, pair.direction, Some(LimitWrite::active(APCL_03)))
             .expect("a valid limit");
         pair.advance(secs(1));
 
@@ -338,12 +340,14 @@ fn atc_lpc_com_pt_egmessages_003() {
         let mut pair = Pair::with_direction(direction);
         pair.commission();
         let device = pair.device();
-        pair.guard.require(&device, None).expect("a valid limit");
+        pair.guard
+            .require(&device, pair.direction, None)
+            .expect("a valid limit");
         pair.advance(secs(1));
 
         for (round, limit) in [APCL_02, APCL_03, APCL_04, APCL_05].iter().enumerate() {
             pair.guard
-                .require(&device, Some(LimitWrite::active(*limit)))
+                .require(&device, pair.direction, Some(LimitWrite::active(*limit)))
                 .expect("a valid limit");
             // §2.10 holds a guard to one write every five minutes.
             pair.advance(limitation::MIN_WRITE_INTERVAL + secs(1));
@@ -368,14 +372,17 @@ fn atc_lpc_com_pt_egmessages_003() {
 fn atc_lpc_com_pt_egmessages_004() {
     for direction in [lpc::DIRECTION, lpp::DIRECTION] {
         let mut pair = Pair::with_direction(direction);
-        pair.commission();
         let device = pair.device();
+        pair.guard
+            .require_failsafe(
+                &device,
+                values(pair.direction, Failsafe::new(3_500, FCAPL_DUR_02)),
+            )
+            .expect("valid failsafe values");
 
         // The guard writes the failsafe values once the opening sequence has completed
         // ([LPC-TS-037]): the deactivation it sends first, acknowledged.
-        pair.guard
-            .require_failsafe(&device, Failsafe::new(3_500, FCAPL_DUR_02))
-            .expect("valid failsafe values");
+        pair.commission();
         pair.advance(secs(1));
 
         assert_eq!(pair.pump.system().config().failsafe_watts(), 3_500.0);

@@ -47,6 +47,14 @@
 
 <div class="prose-wide">
 {{ section.content | safe }}
+
+{% if section.extra.faq %}
+<h2 id="questions">Questions</h2>
+{% for f in section.extra.faq %}
+<h3>{{ f.q }}</h3>
+{{ f.a | markdown | safe }}
+{% endfor %}
+{% endif %}
 </div>
 
 <section class="closing">

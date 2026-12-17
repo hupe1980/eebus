@@ -1,9 +1,13 @@
 //! A §14a control box on the network: the grid operator's end of the exchange.
 //!
 //! This is the Steuerbox simulator — the Energy Guard side, the thing a household device
-//! has to be tested against and the thing an installation has exactly one of. It finds
-//! Controllable Systems over mDNS, connects to the ones it has been told to trust, and
-//! writes the limit it is given.
+//! has to be tested against and the thing an installation has exactly one of. It plays the
+//! Energy Guard of LPC *and* LPP, as the VDE FNN interface note has a control box do, with
+//! one heartbeat. It finds Controllable Systems over mDNS, connects to the ones it has been
+//! told to trust, writes the consumption and feed-in limits it is given, and writes the
+//! failsafe values for both directions to every device it controls (FNN Hinweis
+//! *Schnittstellen der Steuerungseinrichtung* §4.1.2.5): a household end that receives
+//! none may lift the limit.
 //!
 //! ```sh
 //! # First run: prints its own SKI and what it finds on the network. A device it finds
@@ -17,6 +21,13 @@
 //!
 //! # A limit that expires on its own, which is what a dimming window looks like.
 //! cargo run --example steuerbox --features runtime,mdns,ring -- --limit 4200 --for 900
+//!
+//! # Feed-in limited too (§9 EEG): 0 W into the grid, for a PV inverter or a battery.
+//! cargo run --example steuerbox --features runtime,mdns,ring -- --limit 4200 --feed-in-limit 0
+//!
+//! # Other failsafe values than the § 14a defaults (4200 W drawn, 0 W fed in, 2 h).
+//! cargo run --example steuerbox --features runtime,mdns,ring -- \
+//!     --failsafe 6000 --failsafe-feed-in 3000 --failsafe-hours 4
 //!
 //! # Release it again, which is a deactivation and not the absence of a message.
 //! cargo run --example steuerbox --features runtime,mdns,ring -- --release
@@ -43,17 +54,21 @@ use eebus::ship::pairing::{Nonce, PairingRequest, PairingSecret, Requester, Requ
 use eebus::ship::{ShipId, ShipQr, ShipTxtRecord};
 use eebus::spine::{Engine, LocalDevice, LocalEntity};
 use eebus::tls::ShipTls;
-use eebus::usecases::limitation::{self, EnergyGuardActor, Failsafe, GuardEvent, LimitWrite};
-use eebus::usecases::lpc;
+use eebus::usecases::limitation::{
+    self, Direction, EnergyGuardActor, FailsafeValues, GuardEvent, LimitWrite,
+};
+use eebus::usecases::{lpc, lpp};
 
 use simulator::{Args, DeviceStore};
 
 const IANA_PEN: &str = "46925";
 
-/// What the appliance falls back to if this box goes silent: the §14a minimum, for at least
-/// two hours. The guard writes it once a limit has been acknowledged (§2.11).
-const FAILSAFE_WATTS: u32 = 4_200;
-const FAILSAFE_DURATION: Duration = Duration::from_secs(2 * 3_600);
+/// What an appliance falls back to if this box goes silent, unless the command line says
+/// otherwise: the §14a minimum drawn (FNN Hinweis *Mindestleistung*), nothing fed in, for
+/// at least two hours. The guard writes them once a limit has been acknowledged (§2.11).
+const FAILSAFE_WATTS: &str = "4200";
+const FAILSAFE_FEED_IN_WATTS: &str = "0";
+const FAILSAFE_HOURS: &str = "2";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -83,11 +98,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // What the grid is asking for. `--release` is not the absence of a limit: LPC
     // implementation guide §2.13 wants a deactivation sent, and sent only when the grid
     // actually permits unlimited operation.
-    let required = if args.flag("--release") {
-        Some(LimitWrite::deactivated())
-    } else {
-        args.value("--limit").map(|watts| {
-            let watts: f64 = watts.parse().expect("--limit takes watts");
+    let limit_from = |flag: &str| {
+        if args.flag("--release") {
+            return Some(LimitWrite::deactivated());
+        }
+        args.value(flag).map(|watts| {
+            let watts: f64 = watts.parse().expect("a limit takes watts");
             match args.value("--for") {
                 Some(seconds) => LimitWrite::active_for(
                     watts,
@@ -97,18 +113,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    match &required {
-        Some(limit) if limit.is_active => println!(
-            "the grid requires {:.0} W{}\n",
-            limit.watts(),
-            match limit.duration {
-                Some(span) => alloc_for(span),
-                None => String::new(),
-            }
-        ),
-        Some(_) => println!("the grid permits unlimited operation\n"),
-        None => println!("no limit given; the opening deactivation still goes out (§2.11)\n"),
+    let required = [
+        (lpc::DIRECTION, limit_from("--limit")),
+        (lpp::DIRECTION, limit_from("--feed-in-limit")),
+    ];
+    for (direction, limit) in &required {
+        let what = match direction {
+            Direction::Consumption => "drawn",
+            Direction::Production => "fed in",
+        };
+        match limit {
+            Some(limit) if limit.is_active => println!(
+                "the grid requires at most {:.0} W {what}{}",
+                limit.watts(),
+                match limit.duration {
+                    Some(span) => alloc_for(span),
+                    None => String::new(),
+                }
+            ),
+            Some(_) => println!("the grid permits unlimited {direction}"),
+            None => println!(
+                "no {direction} limit given; the opening deactivation still goes out (§2.11)"
+            ),
+        }
     }
+
+    // A box that states no failsafe values cannot be built: one that sent none would leave
+    // a household end free to lift the limit the moment the box goes quiet.
+    let watts = |flag: &str, default: &str| -> f64 {
+        args.value_or(flag, default)
+            .parse()
+            .expect("failsafe values take watts")
+    };
+    let hours: u64 = args
+        .value_or("--failsafe-hours", FAILSAFE_HOURS)
+        .parse()
+        .expect("--failsafe-hours takes whole hours");
+    let failsafe = FailsafeValues::new(Duration::from_secs(hours * 3_600))
+        .consumption(watts("--failsafe", FAILSAFE_WATTS))
+        .production(watts("--failsafe-feed-in", FAILSAFE_FEED_IN_WATTS));
+    println!("failsafe values for every device: {failsafe}\n");
 
     let node = Node::new(ship_id.as_str(), ShipTls::new(identity), trust.clone());
 
@@ -120,7 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     let (engine, client, diagnosis) = build();
-    let mut guard = EnergyGuardActor::new(lpc::DIRECTION, client, diagnosis, Duration::ZERO);
+    let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, Duration::ZERO)?;
     let mut hub = Hub::new(node, engine);
 
     // A control box dials — the §14a conversation is its to open — but SHIP §8.1 is about
@@ -248,26 +292,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             HubEvent::PeerDiscovered { device, .. } => {
                 let remote = hub.engine().peer(&device).expect("just discovered");
-                match limitation::locate(remote, lpc::DIRECTION) {
-                    // The guard attaches itself; this is only what to print.
-                    Some(_) => {
-                        println!("[box]  {} plays the Controllable System", device.as_str());
-                        if let Some(limit) = required {
-                            guard.require(&device, Some(limit)).expect("a valid limit");
-                        }
-                        guard
-                            .require_failsafe(
-                                &device,
-                                Failsafe::new(FAILSAFE_WATTS, FAILSAFE_DURATION),
-                            )
-                            .expect("valid failsafe values");
-                        println!(
-                            "[box]  next limit write: {:?}; failsafe: {:?}",
-                            guard.next_limit_write(&device, now),
-                            guard.next_failsafe_write(&device, now)
-                        );
+                let mut plays = false;
+                // The guard attaches itself to each direction the device plays; this is
+                // only what the grid asks of it, and what to print.
+                for (direction, limit) in required {
+                    if limitation::locate(remote, direction).is_none() {
+                        continue;
                     }
-                    None => println!("[box]  no unique LPC target on {}", device.as_str()),
+                    plays = true;
+                    println!(
+                        "[box]  {} plays the {} Controllable System",
+                        device.as_str(),
+                        direction.use_case_name()
+                    );
+                    if let Some(limit) = limit {
+                        guard
+                            .require(&device, direction, Some(limit))
+                            .expect("a valid limit");
+                    }
+                }
+                if !plays {
+                    println!("[box]  no unique LPC or LPP target on {}", device.as_str());
                 }
             }
             HubEvent::Spine(event) => {
@@ -308,45 +353,76 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         for report in reports {
             match report {
-                GuardEvent::Ready { device } => {
+                GuardEvent::Ready { device, direction } => {
                     println!(
-                        "[box]  writable consumption limit ready on {}",
+                        "[box]  writable {direction} limit ready on {}",
                         device.as_str()
                     );
+                    println!(
+                        "[box]  next {direction} limit write: {:?}; failsafe: {:?}",
+                        guard.next_limit_write(&device, direction, now),
+                        guard.next_failsafe_write(&device, direction, now)
+                    );
                 }
-                GuardEvent::ConstraintsLearned { nominal_max, .. } => println!(
-                    "[box]  it can draw at most {:.0} W ({:?})",
+                GuardEvent::ConstraintsLearned {
+                    nominal_max,
+                    direction,
+                    ..
+                } => println!(
+                    "[box]  its {direction} is at most {:.0} W ({:?})",
                     nominal_max.watts(),
                     nominal_max
                 ),
-                GuardEvent::LimitAccepted { limit, request, .. } => println!(
-                    "[box]  {:.0} W accepted, answering msgCounter {} — the §14a evidence",
+                GuardEvent::LimitAccepted {
+                    limit,
+                    request,
+                    direction,
+                    ..
+                } => println!(
+                    "[box]  {direction} {:.0} W accepted, answering msgCounter {} — the §14a evidence",
                     limit.watts(),
                     request.get()
                 ),
-                GuardEvent::LimitRefused { limit, error, .. } => {
-                    println!("[box]  {:.0} W refused: {error}", limit.watts());
+                GuardEvent::LimitRefused {
+                    limit,
+                    error,
+                    direction,
+                    ..
+                } => {
+                    println!("[box]  {direction} {:.0} W refused: {error}", limit.watts());
                 }
-                GuardEvent::PeerHeartbeatLost { device } => {
+                GuardEvent::PeerHeartbeatLost { device, .. } => {
                     println!("[box]  no heartbeat from {}", device.as_str());
                 }
-                GuardEvent::LimitUnavailable { device, reason } => {
+                GuardEvent::LimitUnavailable {
+                    device,
+                    direction,
+                    reason,
+                } => {
                     println!(
-                        "[box]  cannot commission a limit on {}: {reason}",
+                        "[box]  cannot commission a {direction} limit on {}: {reason}",
                         device.as_str()
                     );
                 }
-                GuardEvent::FailsafeAccepted { value, .. } => println!("[box]  {value} accepted"),
-                GuardEvent::FailsafeRefused { value, error, .. } => {
-                    println!("[box]  {value} refused: {error}");
+                GuardEvent::FailsafeAccepted {
+                    value, direction, ..
+                } => println!("[box]  {direction} {value} accepted"),
+                GuardEvent::FailsafeRefused {
+                    value,
+                    error,
+                    direction,
+                    ..
+                } => {
+                    println!("[box]  {direction} {value} refused: {error}");
                 }
-                GuardEvent::FailsafeUnavailable { device } => println!(
-                    "[box]  {} describes no failsafe keys — its fallback cannot be set",
+                GuardEvent::FailsafeUnavailable { device, direction } => println!(
+                    "[box]  {} describes no {direction} failsafe keys — its fallback cannot be set",
                     device.as_str()
                 ),
                 GuardEvent::PeerUnresponsive {
                     device,
                     outstanding,
+                    ..
                 } => {
                     // SPINE IG §2.6.4: a use case that has failed persistently is
                     // something the user is told about. Twenty minutes of retries have
@@ -473,6 +549,8 @@ fn build() -> (
     let client = device.address_of(&[1], 1);
     let diagnosis = device.address_of(&[1], 2);
     let mut engine = Engine::new(device);
+    // One entity, one client feature, one heartbeat: the Energy Guard of both use cases.
     engine.add_use_case([1], 1, &lpc::ENERGY_GUARD);
+    engine.add_use_case([1], 1, &lpp::ENERGY_GUARD);
     (engine, client, diagnosis)
 }

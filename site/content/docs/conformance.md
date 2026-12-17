@@ -209,15 +209,22 @@ corpora with shapes real hardware produces.
 **A live peer, in both directions.** An opt-in suite runs `eebus-go`'s own examples in a
 container at a **pinned** revision and drives the whole §14a exchange against them:
 
-| Their example | Their role | This crate's role | Who dials |
-|---|---|---|---|
-| `examples/controlbox` | Energy Guard | Controllable System | this crate |
-| `examples/evse` | Controllable System | Energy Guard | this crate |
-| `examples/controlbox` | Energy Guard | Controllable System | **`eebus-go`** |
+| Their example | Their role | This crate's role | Use cases | Who dials |
+|---|---|---|---|---|
+| `examples/controlbox` | Energy Guard | Controllable System: a heat pump and an inverter | LPC, LPP | this crate |
+| `examples/evse` | Controllable System, both use cases on one entity | Energy Guard serving both directions | LPC, LPP | this crate |
+| `examples/controlbox` | Energy Guard | Controllable System | LPC, LPP | **`eebus-go`** |
 
-Each run asserts the lot — TLS 1.2 with mutual authentication, the five-phase SHIP
-handshake, SPINE discovery, the binding and the subscription, and a limit written, accepted
-and recorded.
+Each run asserts the lot: TLS 1.2 with mutual authentication, the five-phase SHIP
+handshake, SPINE discovery, the binding and the subscription, and every limit written,
+accepted and recorded. The production limit `eebus-go` writes as −100 W is applied as
+100 W, and the box's failsafe values for both directions are acknowledged, with the shared
+duration written once.
+
+The image changes nothing in `eebus-go` but its examples, each change explained and
+checked in `tests/interop/Dockerfile`. It starts the control box's heartbeat and fixes its
+LPP scenario check. It adds `eebus-go`'s own LPP Controllable System to the EVSE, and has
+the EVSE approve failsafe writes.
 
 The third row is the direction §14a describes — the control box dials, the household
 appliance listens — and exercises this crate's accept path. `eebus-go` discovers its peer
@@ -253,7 +260,7 @@ changed.
 | Both cryptography providers | the whole suite runs on `ring` and on `aws-lc-rs` |
 | Property tests | round trips, the RFE merge laws and the wire arithmetic, via `proptest` |
 | Real devices | fifteen datagrams from eight devices by seven manufacturers, parsed and resolved |
-| A live peer, both ways | `eebus-go`'s own control box and EVSE in a container, at a pinned revision, doing the §14a exchange in each direction, and once with the peer dialling *in* to this crate's listener — opt-in, `--features interop` |
+| A live peer, both ways | `eebus-go`'s own control box and EVSE in a container, at a pinned revision, doing the §14a exchange for LPC and LPP in each direction, and once with the peer dialling *in* to this crate's listener — opt-in, `--features interop` |
 | Device-level conformance | `eebus::conformance::harness` — the fourteen cases a library cannot answer, as procedures a consumer runs against its own binary |
 | What identifies a list entry | `tests/list_identifiers.rs` — derived from the Resource Spec's Annex B.7 and pinned per entry type |
 | Actors against their own descriptors | `tests/use_case_delivery.rs` — every actor's subscriptions are what its scenario tables name, and the sweep is held to the source so a new use case cannot skip it |

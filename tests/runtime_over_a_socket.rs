@@ -991,7 +991,7 @@ async fn a_second_peer_cannot_claim_the_first_peer_s_device_address() {
 async fn a_limit_arrives_over_a_socket_and_is_accepted() {
     use eebus::usecases::limitation::{
         self, ControllableSystem, ControllableSystemActor, CsConfig, CsEvent, CsFeatures,
-        EnergyGuardActor, GuardEvent, LimitWrite, LimitationState,
+        EnergyGuardActor, FailsafeValues, GuardEvent, LimitWrite, LimitationState,
     };
     use eebus::usecases::lpc;
 
@@ -1088,7 +1088,9 @@ async fn a_limit_arrives_over_a_socket_and_is_accepted() {
     let mut engine = Engine::new(device);
     engine.add_use_case([1], 1, &lpc::ENERGY_GUARD);
 
-    let mut guard = EnergyGuardActor::new(lpc::DIRECTION, client, diagnosis, Duration::ZERO);
+    let failsafe = FailsafeValues::new(Duration::from_secs(2 * 3_600)).consumption(4_200);
+    let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, Duration::ZERO)
+        .expect("valid failsafe values");
     let mut hub = Hub::new(control_box, engine);
     hub.dial(address);
 
@@ -1107,7 +1109,7 @@ async fn a_limit_arrives_over_a_socket_and_is_accepted() {
                     "it plays the use case"
                 );
                 guard
-                    .require(&device, Some(LimitWrite::active(3_000.0)))
+                    .require(&device, lpc::DIRECTION, Some(LimitWrite::active(3_000.0)))
                     .expect("a valid limit");
             }
             HubEvent::Spine(event) => {

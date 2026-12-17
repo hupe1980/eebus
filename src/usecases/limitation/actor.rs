@@ -1296,7 +1296,8 @@ impl ControllableSystemActor {
                 WriteOutcome::Rejected(super::state::NackReason::Unreadable)
             };
             engine.reject_write(token, outcome.error_number(), now);
-            let mut record = super::audit::LimitRecord::unreadable(now, request, outcome);
+            let mut record =
+                super::audit::LimitRecord::unreadable(now, self.direction, request, outcome);
             record.peer = peer;
             self.audit.record(record);
             return CsEvent::LimitUnreadable { request, outcome };
@@ -1336,8 +1337,13 @@ impl ControllableSystemActor {
         peer: Option<crate::model::AddressDevice>,
         now: Duration,
     ) {
-        let mut record =
-            crate::usecases::limitation::LimitRecord::new(now, request, write, outcome);
+        let mut record = crate::usecases::limitation::LimitRecord::new(
+            now,
+            self.direction,
+            request,
+            write,
+            outcome,
+        );
         record.peer = peer;
         self.audit.record(record);
     }

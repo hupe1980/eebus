@@ -34,7 +34,7 @@ fn a_limit_write_that_is_never_answered_is_retried() {
     let device = pair.device();
     pair.pump_is_deaf = true;
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
@@ -72,7 +72,7 @@ fn a_peer_that_never_answers_is_reported() {
     let device = pair.device();
     pair.pump_is_deaf = true;
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
 
     for _ in 0..40 {
@@ -102,7 +102,7 @@ fn nothing_stays_outstanding_after_the_escalation_path() {
     let device = pair.device();
     pair.pump_is_deaf = true;
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
 
     for _ in 0..60 {
@@ -182,7 +182,10 @@ fn a_failsafe_write_that_is_never_answered_is_reported_and_retried() {
     pair.guard
         .require_failsafe(
             &device,
-            Failsafe::new(2_000, Duration::from_secs(3 * 3_600)),
+            values(
+                pair.direction,
+                Failsafe::new(2_000, Duration::from_secs(3 * 3_600)),
+            ),
         )
         .expect("valid failsafe values");
     let gave_up = |pair: &Pair| {
@@ -207,29 +210,37 @@ fn a_failsafe_write_that_is_never_answered_is_reported_and_retried() {
         "the silence is named, got {:?}",
         pair.reports
     );
-    // A retry after silence is exempt from §2.10: due at once, not held.
-    // 024-failsafe-schedule/SR-038
+    // A retry after silence is exempt from §2.10: nothing is held. One write in flight per
+    // feature: the duration, which waited behind the limit, left when the limit timed out,
+    // and the limit's retry waits for that answer, not for five minutes.
+    // 024-failsafe-schedule/SR-038, limitation-interop/SR-051
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         NextFailsafeWrite {
-            limit: NextWrite::Due,
-            duration_minimum: NextWrite::Due,
+            limit: NextWrite::AwaitingAnswer,
+            duration_minimum: NextWrite::AwaitingAnswer,
         }
     );
     for _ in 0..40 {
         pair.advance(Duration::from_secs(60));
     }
-    assert_eq!(pair.guard.applied_failsafe(&device), None);
+    let stated = Failsafe::new(2_000, Duration::from_secs(3 * 3_600));
+    assert_eq!(
+        pair.guard.applied_failsafe(&device, pair.direction),
+        Some(Failsafe::new(4_200, Duration::from_secs(2 * 3_600))),
+        "still the guard's own values, from commissioning: the override never arrived"
+    );
 
     pair.pump_is_deaf = false;
     for _ in 0..40 {
         pair.advance(Duration::from_secs(60));
-        if pair.guard.applied_failsafe(&device).is_some() {
+        if pair.guard.applied_failsafe(&device, pair.direction) == Some(stated) {
             break;
         }
     }
     assert_eq!(
-        pair.guard.applied_failsafe(&device),
+        pair.guard.applied_failsafe(&device, pair.direction),
         Some(Failsafe::new(2_000, Duration::from_secs(3 * 3_600))),
         "written again once the peer answers"
     );

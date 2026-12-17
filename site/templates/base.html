@@ -55,8 +55,17 @@
 {"@context":"https://schema.org","@graph":[
 {"@type":"SoftwareSourceCode","name":"eebus","description":{{ config.description | json_encode | safe }},
  "codeRepository":"{{ config.extra.repo }}","programmingLanguage":"Rust","runtimePlatform":"Rust",
- "license":"https://spdx.org/licenses/MIT.html","url":"{{ config.base_url }}/","author":{"@type":"Person","name":"{{ config.author }}"}},
-{"@type":"WebSite","name":"eebus","url":"{{ config.base_url }}/","description":{{ config.description | json_encode | safe }}}]}
+ "license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],
+ "keywords":"EEBUS, SHIP, SPINE, LPC, LPP, § 14a EnWG, Steuerbox, Rust, no_std","url":"{{ config.base_url }}/","author":{"@type":"Person","name":"{{ config.author }}"}},
+{"@type":"WebSite","name":"eebus","url":"{{ config.base_url }}/","description":{{ config.description | json_encode | safe }}}
+{%- if section.extra.faq -%},
+{"@type":"FAQPage","mainEntity":[
+{%- for f in section.extra.faq -%}
+{"@type":"Question","name":{{ f.q | json_encode | safe }},"acceptedAnswer":{"@type":"Answer","text":{{ f.a | markdown(inline=true) | striptags | json_encode | safe }}}}{% if not loop.last %},{% endif %}
+{%- endfor -%}
+]}
+{%- endif -%}
+]}
 {%- elif page -%}
 {"@context":"https://schema.org","@graph":[
 {"@type":"TechArticle","headline":{{ page.title | json_encode | safe }},"description":{{ page_desc | json_encode | safe }},

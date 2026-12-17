@@ -11,7 +11,7 @@ use eebus::ship::{
 use eebus::spine::{Engine, LocalDevice, LocalEntity, SpineEvent, node_management};
 use eebus::usecases::limitation::{
     self, ControllableSystem, ControllableSystemActor, CsConfig, CsFeatures, EffectiveLimit,
-    EnergyGuardActor, GuardEvent, LimitWrite, LimitationState,
+    EnergyGuardActor, FailsafeValues, GuardEvent, LimitWrite, LimitationState,
 };
 use eebus::usecases::lpc;
 
@@ -122,7 +122,11 @@ fn main() {
 
     now += Duration::from_secs(1);
     link.guard
-        .require(&pump_address, Some(LimitWrite::active(3_000.0)))
+        .require(
+            &pump_address,
+            lpc::DIRECTION,
+            Some(LimitWrite::active(3_000.0)),
+        )
         .expect("a valid limit");
     let events = link.tick(&mut box_engine, &mut pump_engine, now);
     println!("5. Heartbeat, then a 3000 W limit");
@@ -202,10 +206,9 @@ impl Link<'_> {
                 }
             }
             for event in drain(box_engine) {
-                if let Some(event) = self.guard.handle_event(box_engine, &event, now) {
-                    guard_events.push(event);
-                    moved = true;
-                }
+                let events = self.guard.handle_event(box_engine, &event, now);
+                moved |= !events.is_empty();
+                guard_events.extend(events);
             }
             if !moved {
                 return guard_events;
@@ -282,7 +285,11 @@ fn build_control_box(now: Duration) -> (Engine, EnergyGuardActor) {
     let mut engine = Engine::new(device);
     engine.add_use_case([1], 1, &lpc::ENERGY_GUARD);
 
-    let guard = EnergyGuardActor::new(lpc::DIRECTION, client, diagnosis, now);
+    // A control box cannot be built without the values the heat pump falls back to when
+    // the box goes silent: the § 14a minimum of 4.2 kW, held for at least two hours.
+    let failsafe = FailsafeValues::new(Duration::from_secs(2 * 3_600)).consumption(4_200);
+    let guard =
+        EnergyGuardActor::new(client, diagnosis, failsafe, now).expect("valid failsafe values");
     (engine, guard)
 }
 

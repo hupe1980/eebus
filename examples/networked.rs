@@ -27,7 +27,7 @@ use eebus::spine::{Engine, LocalDevice, LocalEntity};
 use eebus::tls::ShipTls;
 use eebus::usecases::limitation::{
     self, ControllableSystem, ControllableSystemActor, ControllableSystemBuilder, CsConfig,
-    CsEvent, CsFeatures, EnergyGuardActor, GuardEvent, LimitWrite,
+    CsEvent, CsFeatures, EnergyGuardActor, FailsafeValues, GuardEvent, LimitWrite,
 };
 use eebus::usecases::lpc;
 
@@ -111,7 +111,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- The control box: dials, discovers, binds, and sends a limit -----------
     let (engine, client, diagnosis) = build_control_box();
-    let mut guard = EnergyGuardActor::new(lpc::DIRECTION, client, diagnosis, Duration::ZERO);
+    // What the heat pump falls back to if this box goes silent: the § 14a minimum for at
+    // least two hours. The guard writes it after the first acknowledged limit (§2.11).
+    let failsafe = FailsafeValues::new(Duration::from_secs(2 * 3_600)).consumption(4_200);
+    let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, Duration::ZERO)?;
     let mut hub = Hub::new(control_box, engine);
 
     // The dial runs in the background; `Connected` arrives as an event.
@@ -149,7 +152,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // as soon as the bindings settle, and waiting to be told would leave a
                 // conformant appliance in `init`.
                 if let Some(limit) = required.take() {
-                    guard.require(&device, Some(limit)).expect("a valid limit");
+                    guard
+                        .require(&device, lpc::DIRECTION, Some(limit))
+                        .expect("a valid limit");
                 }
             }
             HubEvent::Spine(event) => {

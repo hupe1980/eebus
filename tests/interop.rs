@@ -6,24 +6,16 @@
 //! `ship-go` deliberately resolve differently, binding and subscription negotiation, or a
 //! limit written by something that did not agree in advance what a limit is.
 //!
-//! This does. A container runs `eebus-go`'s own `examples/controlbox` — a complete Energy
-//! Guard, unmodified, at a pinned revision — and this crate stands up the Controllable
-//! System on the other end. What is asserted is the §14a exchange: TLS 1.2 with mutual
-//! authentication, the five-phase SHIP handshake, SPINE discovery, the binding and the
-//! subscription, and a consumption limit that `eebus-go` writes and this crate accepts.
+//! This does. A container runs `eebus-go`'s own examples at a pinned revision, and this crate
+//! stands up the other end: TLS 1.2 with mutual authentication, the SHIP handshake, SPINE
+//! discovery, bindings, subscriptions, and LPC and LPP limits and failsafe values written,
+//! applied and acknowledged in both roles. `tests/interop/Dockerfile` lists the few changes
+//! made to their examples, and why.
 //!
-//! Three tests, and the third is the one a household device needs. Two of them have this
-//! crate **dialling** a container that listens — as an Energy Guard against their `evse`,
-//! and as a Controllable System against their `controlbox`. That is the wrong way round for
-//! the installation §14a describes: the control box goes to the appliance, and the appliance
-//! holds the listener open. So `eebus_go_dials_this_crate_listening` turns it around —
-//! `Hub::listen` plus an `_ship._tcp` announcement on this side, and their control box
-//! discovering it from inside the container. It needs the host's own network stack, because
-//! `eebus-go`'s examples take `-remoteski` and then *find* that SKI over mDNS: there is no
-//! address to hand them, and multicast does not cross Docker's bridge. `--network host` is
-//! honoured only by a native Linux daemon, so elsewhere the test says which case it skipped
-//! for rather than reporting a pass. `tests/interop/Dockerfile` carries the recipe for
-//! pointing the peer at a listener of your own — a `hemsd`, say — rather than at this test's.
+//! Three tests. Two have this crate dial a container that listens. The third,
+//! `eebus_go_dials_this_crate_listening`, is the way round §14a describes: their control box
+//! discovers this crate's `Hub::listen` over mDNS and dials in. That needs `--network host`,
+//! which only a native Linux Docker daemon honours; elsewhere the test says why it skipped.
 //!
 //! # Why not `testcontainers`
 //!
@@ -60,13 +52,16 @@ use eebus::spine::{Engine, LocalDevice, LocalEntity};
 use eebus::tls::ShipTls;
 use eebus::usecases::limitation::{
     self, ControllableSystem, ControllableSystemActor, ControllableSystemBuilder, CsConfig,
-    CsEvent, CsFeatures, EnergyGuardActor, GuardEvent, LimitWrite, LimitationState,
+    CsEvent, CsFeatures, Direction, EnergyGuardActor, FailsafeValue, FailsafeValues, GuardEvent,
+    LimitWrite, LimitationState,
 };
-use eebus::usecases::lpc;
+use eebus::usecases::{lpc, lpp};
 
 const IMAGE: &str = "eebus-interop-controlbox:pinned";
 const FAILSAFE_WATTS: f64 = 4_200.0;
 const NOMINAL_MAX_WATTS: f64 = 11_000.0;
+const INVERTER_NOMINAL_MAX_WATTS: f64 = 10_000.0;
+const FEED_IN_FAILSAFE_WATTS: f64 = 3_000.0;
 
 /// A container, stopped when the test ends however it ends.
 struct Peer {
@@ -146,18 +141,35 @@ fn start_peer(role: &str, ours: &Ski) -> Result<Peer, String> {
             let ski: Ski = hex
                 .parse()
                 .map_err(|e| format!("`{hex}` is not a SKI this crate can read: {e:?}"))?;
-            return Ok(Peer {
-                id: peer_id,
-                port,
-                ski,
-            });
+            if listening(&peer_id) {
+                return Ok(Peer {
+                    id: peer_id,
+                    port,
+                    ski,
+                });
+            }
         }
         if Instant::now() > deadline {
             let _ = Command::new("docker").args(["rm", "-f", &peer_id]).output();
-            return Err(format!("the control box never announced a SKI:\n{logs}"));
+            return Err(format!("the peer never listened with a SKI:\n{logs}"));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Whether the peer's port 4712 (0x1268) is in LISTEN state (0A) inside its container.
+///
+/// The SKI is logged before `ship-go` starts its listener in a goroutine, and Docker's port
+/// proxy accepts a dial in that gap only to close it, which reads as a TLS EOF.
+fn listening(id: &str) -> bool {
+    docker(&[
+        "exec",
+        id,
+        "sh",
+        "-c",
+        "awk '$2 ~ /:1268$/ && $4 == \"0A\" { found = 1 } END { exit !found }' /proc/net/tcp /proc/net/tcp6",
+    ])
+    .is_ok()
 }
 
 /// Starts one side of `eebus-go` on the **host's** network, so it can reach a listener
@@ -276,78 +288,107 @@ async fn next_within(
     tokio::time::timeout(left, hub.next()).await.ok()
 }
 
-/// A heat pump with the four features LPC asks of a Controllable System.
-fn heat_pump() -> (Engine, ControllableSystemBuilder) {
-    let mut device = LocalDevice::new("i:46925", "HeatPump-1", DeviceType::HeatGenerationSystem)
+/// A household device: a heat pump playing LPC on entity 1 and an inverter playing LPP on
+/// entity 2, each with the four features its use case asks of a Controllable System.
+fn household(name: &str) -> (Engine, Vec<ControllableSystemBuilder>) {
+    let mut device = LocalDevice::new("i:46925", name, DeviceType::HeatGenerationSystem)
         .expect("a valid device address");
-    device
-        .add_entity(
-            LocalEntity::new([1], EntityType::HeatPumpAppliance)
-                .with_feature(limitation::load_control_feature(1))
-                .with_feature(limitation::device_configuration_feature(2))
-                .with_feature(limitation::device_diagnosis_feature(3))
-                .with_feature(limitation::device_diagnosis_client_feature(5))
-                .with_feature(limitation::electrical_connection_feature(4)),
-        )
-        .expect("a fresh entity");
-
-    let features = CsFeatures {
-        load_control: device.address_of(&[1], 1),
-        device_configuration: device.address_of(&[1], 2),
-        device_diagnosis: device.address_of(&[1], 3),
-        device_diagnosis_client: device.address_of(&[1], 5),
-    };
-    let electrical = device.address_of(&[1], 4);
+    let mut builders = Vec::new();
+    let mut announce = Vec::new();
+    for (entity, kind, direction, nominal_max) in [
+        (
+            1,
+            EntityType::HeatPumpAppliance,
+            lpc::DIRECTION,
+            NOMINAL_MAX_WATTS,
+        ),
+        (
+            2,
+            EntityType::Inverter,
+            lpp::DIRECTION,
+            INVERTER_NOMINAL_MAX_WATTS,
+        ),
+    ] {
+        device
+            .add_entity(
+                LocalEntity::new([entity], kind)
+                    .with_feature(limitation::load_control_feature(1))
+                    .with_feature(limitation::device_configuration_feature(2))
+                    .with_feature(limitation::device_diagnosis_feature(3))
+                    .with_feature(limitation::electrical_connection_feature(4))
+                    .with_feature(limitation::device_diagnosis_client_feature(5)),
+            )
+            .expect("a fresh entity");
+        let at = |feature| device.address_of(&[entity], feature);
+        let features = CsFeatures {
+            load_control: at(1),
+            device_configuration: at(2),
+            device_diagnosis: at(3),
+            device_diagnosis_client: at(5),
+        };
+        builders.push(
+            ControllableSystemActor::builder(
+                ControllableSystem::new(
+                    CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
+                        .with_nominal_max(nominal_max),
+                    Duration::ZERO,
+                ),
+                direction,
+                features,
+            )
+            .with_electrical_connection(at(4)),
+        );
+        announce.push((entity, direction));
+    }
 
     let mut engine = Engine::new(device);
-    engine.add_use_case([1], 1, &lpc::CONTROLLABLE_SYSTEM);
-
-    let actor = ControllableSystemActor::builder(
-        ControllableSystem::new(
-            CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
-                .with_nominal_max(NOMINAL_MAX_WATTS),
-            Duration::ZERO,
-        ),
-        lpc::DIRECTION,
-        features,
-    )
-    .with_electrical_connection(electrical);
-    (engine, actor)
+    for (entity, direction) in announce {
+        let use_case = match direction {
+            Direction::Consumption => &lpc::CONTROLLABLE_SYSTEM,
+            Direction::Production => &lpp::CONTROLLABLE_SYSTEM,
+        };
+        engine.add_use_case([entity], 1, use_case);
+    }
+    (engine, builders)
 }
 
-/// `eebus-go` writes a §14a limit and this crate applies it.
+/// `eebus-go` limits this crate's heat pump and its inverter.
 ///
 /// The whole path, against an implementation that shares no code with this one: TLS 1.2
 /// with mutual authentication, the SHIP handshake, SPINE discovery, the binding and
-/// subscription `eebus-go` asks for, its heartbeat, and finally a
-/// `loadControlLimitListData` write that moves this crate's state machine to `limited`
-/// and is acknowledged.
+/// subscription `eebus-go` asks for, its heartbeat, and then a
+/// `loadControlLimitListData` write per use case: LPC to the heat pump, LPP to the
+/// inverter. Both are applied and acknowledged, and the production limit, which `eebus-go`
+/// writes as −100 W, is applied as a 100 W magnitude: the wire sign of §2.8.1 agreed on by
+/// two implementations, not by one with itself.
 #[tokio::test(flavor = "multi_thread")]
-async fn eebus_go_writes_a_limit_and_this_crate_applies_it() {
+async fn eebus_go_limits_our_heat_pump_and_our_inverter() {
     if Command::new("docker").arg("info").output().is_err() {
         eprintln!("skipping: docker is not available");
         return;
     }
 
-    let identity = cert::self_signed(CertParams::new("i:46925_HeatPump-1")).expect("a certificate");
+    let identity = cert::self_signed(CertParams::new("i:46925_Home-1")).expect("a certificate");
     let trust = TrustStore::new();
-    let node = Node::new("i:46925_HeatPump-1", ShipTls::new(identity), trust.clone());
+    let node = Node::new("i:46925_Home-1", ShipTls::new(identity), trust.clone());
     let ours = node.ski();
 
     let peer = start_peer("controlbox", &ours).expect("the control box started");
     println!("control box SKI {} on port {}", peer.ski, peer.port);
     trust.trust(peer.ski);
 
-    let (engine, actor) = heat_pump();
+    let (engine, builders) = household("Home-1");
     let mut hub = Hub::new(node, engine);
-    let mut actor = actor.install(hub.engine_mut(), Duration::ZERO);
+    let mut actors: Vec<ControllableSystemActor> = builders
+        .into_iter()
+        .map(|builder| builder.install(hub.engine_mut(), Duration::ZERO))
+        .collect();
     hub.dial(std::net::SocketAddr::from(([127, 0, 0, 1], peer.port)));
 
-    // The deadline is enforced with `wake_at`, which the hub folds into its own.
-    let mut limited = None;
+    let mut limited: [Option<LimitWrite>; 2] = [None, None];
     let started = std::time::Instant::now();
     let budget = Duration::from_secs(60);
-    while limited.is_none() {
+    while limited.iter().any(Option::is_none) {
         let Some(next) = next_within(&mut hub, started, budget).await else {
             break;
         };
@@ -358,15 +399,19 @@ async fn eebus_go_writes_a_limit_and_this_crate_applies_it() {
         let now = hub.now();
         match event {
             HubEvent::Spine(event) => {
-                if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
-                    actor.handle_event(hub.engine_mut(), &event, now)
-                    && outcome.is_accepted()
-                {
-                    limited = Some(write);
+                for (index, actor) in actors.iter_mut().enumerate() {
+                    if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
+                        actor.handle_event(hub.engine_mut(), &event, now)
+                        && outcome.is_accepted()
+                    {
+                        limited[index] = Some(write);
+                    }
                 }
             }
             HubEvent::Tick => {
-                actor.handle_timeout(hub.engine_mut(), now);
+                for actor in &mut actors {
+                    actor.handle_timeout(hub.engine_mut(), now);
+                }
             }
             HubEvent::Disconnected { reason, .. } => {
                 let logs = docker(&["logs", &peer.id]).unwrap_or_default();
@@ -382,31 +427,35 @@ async fn eebus_go_writes_a_limit_and_this_crate_applies_it() {
         hub.wake_at(next);
     }
 
-    let limit = limited.unwrap_or_else(|| {
-        let logs = docker(&["logs", &peer.id]).unwrap_or_default();
-        panic!("no limit arrived from eebus-go within the deadline.\n--- peer log ---\n{logs}");
-    });
-
-    println!("eebus-go wrote {limit:?}; the heat pump accepted it");
-    assert_eq!(
-        actor.system().state(),
-        LimitationState::Limited,
-        "a limit was accepted but the state machine did not move"
-    );
-    assert!(
-        limit.watts() > 0.0,
-        "eebus-go's limit came through as {} W",
-        limit.watts()
-    );
-
-    // The §14a record, produced against a real Energy Guard.
-    assert!(
-        actor.audit().records().next().is_some(),
-        "nothing was recorded for the operator"
-    );
+    for (actor, limit) in actors.iter().zip(limited) {
+        let direction = actor.direction();
+        let limit = limit.unwrap_or_else(|| {
+            let logs = docker(&["logs", &peer.id]).unwrap_or_default();
+            panic!("no {direction} limit arrived from eebus-go within {budget:?}.\n--- peer log ---\n{logs}");
+        });
+        println!("eebus-go wrote {limit:?}; the {direction} side accepted it");
+        assert_eq!(
+            actor.system().state(),
+            LimitationState::Limited,
+            "{direction}: a limit was accepted but the state machine did not move"
+        );
+        assert!(limit.is_active, "{direction}: the limit is active");
+        // `eebus-go`'s example asks for 100 W in both directions: +100 for LPC, −100 for
+        // LPP. Either side reading the other's sign wrongly shows up here.
+        assert_eq!(
+            limit.watts(),
+            100.0,
+            "{direction}: the magnitude eebus-go asked for"
+        );
+        // The §14a record, produced against a real Energy Guard.
+        assert!(
+            actor.audit().records().next().is_some(),
+            "{direction}: nothing was recorded for the operator"
+        );
+    }
 }
 
-/// A control box with the two features LPC asks of an Energy Guard.
+/// A control box serving LPC and LPP: one Energy Guard, both use cases, one heartbeat.
 fn control_box() -> (Engine, EnergyGuardActor) {
     let mut device = LocalDevice::new(
         "i:46925",
@@ -426,25 +475,35 @@ fn control_box() -> (Engine, EnergyGuardActor) {
     let diagnosis = device.address_of(&[1], 2);
     let mut engine = Engine::new(device);
     engine.add_use_case([1], 1, &lpc::ENERGY_GUARD);
+    engine.add_use_case([1], 1, &lpp::ENERGY_GUARD);
 
-    let guard = EnergyGuardActor::new(lpc::DIRECTION, client, diagnosis, Duration::ZERO);
+    let guard = EnergyGuardActor::new(client, diagnosis, box_failsafe(), Duration::ZERO)
+        .expect("valid failsafe values");
     (engine, guard)
 }
 
-/// This crate writes a §14a limit and `eebus-go` applies it.
+/// What the box's devices fall back on while it is silent.
+fn box_failsafe() -> FailsafeValues {
+    FailsafeValues::new(Duration::from_secs(3 * 3_600))
+        .consumption(FAILSAFE_WATTS)
+        .production(FEED_IN_FAILSAFE_WATTS)
+}
+
+/// This crate's control box limits both directions of a device `eebus-go` plays, and leaves
+/// it holding the box's failsafe values.
 ///
-/// The other direction, and the more demanding one: the 2026 implementation guides spend
-/// most of their pages on the *controlling* side, and until this test the Energy Guard had
-/// only ever been exercised against a Controllable System written by the same hands.
+/// The more demanding direction: the 2026 implementation guides spend most of their pages
+/// on the *controlling* side. `eebus-go`'s `evse` plays LPC and LPP on its one entity — the
+/// shape in which the two use cases share one failsafe duration key ([LPP-TS-041]) — and
+/// approves every write it is asked to approve.
 ///
 /// Behind `guard.require(…)`: a heartbeat immediately before the write and only once the
 /// peer has subscribed to it (§2.11), an opening write as soon as the bindings settle,
-/// never a deactivation first after a reconnection (§2.13), never a zero duration on an
-/// activated limit (§2.2), a refusal retried a minute later (§2.5), and no more than one
-/// write every five minutes otherwise (§2.10). All of it now against `eebus-go`'s own
-/// `examples/evse`, which approves any write it is asked to approve.
+/// never a zero duration on an activated limit (§2.2), the failsafe values after the first
+/// acknowledged limit (§2.11), each in its own write (§2.16), and the shared duration
+/// written once, by the consumption side.
 #[tokio::test(flavor = "multi_thread")]
-async fn this_crate_writes_a_limit_and_eebus_go_applies_it() {
+async fn our_box_limits_both_directions_of_an_eebus_go_device() {
     if Command::new("docker").arg("info").output().is_err() {
         eprintln!("skipping: docker is not available");
         return;
@@ -468,13 +527,30 @@ async fn this_crate_writes_a_limit_and_eebus_go_applies_it() {
     let mut hub = Hub::new(node, engine);
     hub.dial(std::net::SocketAddr::from(([127, 0, 0, 1], peer.port)));
 
-    let mut accepted = None;
+    let grid = [
+        (Direction::Consumption, LimitWrite::active(4_200)),
+        (Direction::Production, LimitWrite::active(6_000)),
+    ];
+    let mut reports = Vec::new();
     let started = std::time::Instant::now();
     let budget = Duration::from_secs(90);
     let mut asked = false;
     let mut peer_device = None;
+    let done = |reports: &[GuardEvent]| {
+        let limits = grid.iter().all(|(direction, limit)| {
+            reports.iter().any(|r| {
+                matches!(r, GuardEvent::LimitAccepted { direction: d, limit: l, .. }
+                    if d == direction && l == limit)
+            })
+        });
+        let failsafe = reports
+            .iter()
+            .filter(|r| matches!(r, GuardEvent::FailsafeAccepted { .. }))
+            .count();
+        limits && failsafe == 3
+    };
 
-    while accepted.is_none() {
+    while !done(&reports) {
         let Some(next) = next_within(&mut hub, started, budget).await else {
             break;
         };
@@ -487,16 +563,15 @@ async fn this_crate_writes_a_limit_and_eebus_go_applies_it() {
             }
         };
         let now = hub.now();
-        let mut reported = Vec::new();
         match event {
             HubEvent::PeerDiscovered { device, .. } => {
                 peer_device = Some(device);
             }
             HubEvent::Spine(event) => {
-                reported.extend(guard.handle_event(hub.engine_mut(), &event, now));
+                reports.extend(guard.handle_event(hub.engine_mut(), &event, now));
             }
             HubEvent::Tick => {
-                reported.extend(guard.handle_timeout(hub.engine_mut(), now));
+                reports.extend(guard.handle_timeout(hub.engine_mut(), now));
             }
             HubEvent::Disconnected { reason, .. } => {
                 let logs = docker(&["logs", &peer.id]).unwrap_or_default();
@@ -508,25 +583,16 @@ async fn this_crate_writes_a_limit_and_eebus_go_applies_it() {
             }
             _ => {}
         }
-        for event in reported {
-            // The *active* one. §2.11 has the guard open with a limit as soon as the
-            // bindings settle, whether or not the grid is asking for anything, and that
-            // opening write is a deactivation — so the first acceptance is not the one
-            // this test is about.
-            if let GuardEvent::LimitAccepted { limit, .. } = event
-                && limit.is_active
-            {
-                accepted = Some(limit);
-            }
-        }
 
-        // The grid is asking for 4.2 kW, and that is the only thing this test says. The
-        // guard attaches itself to a peer that announces the Controllable System, and
-        // everything §2.11 requires before a limit reaches the wire is its problem.
+        // What the grid requires, and the only thing this test says. The guard attaches
+        // itself to each use case the peer announces; everything §2.11 requires before a
+        // limit reaches the wire is its problem.
         if !asked && let Some(device) = peer_device.clone() {
-            guard
-                .require(&device, Some(LimitWrite::active(4_200.0)))
-                .expect("a valid limit");
+            for (direction, limit) in grid {
+                guard
+                    .require(&device, direction, Some(limit))
+                    .expect("a valid limit");
+            }
             asked = true;
         }
 
@@ -536,22 +602,60 @@ async fn this_crate_writes_a_limit_and_eebus_go_applies_it() {
 
     assert!(
         asked,
-        "the peer never announced the Controllable System, so nothing was asked of it"
+        "the peer never announced a Controllable System, so nothing was asked of it"
     );
-    let limit = accepted.unwrap_or_else(|| {
+    if !done(&reports) {
         let logs = docker(&["logs", &peer.id]).unwrap_or_default();
-        panic!("eebus-go never accepted a limit.\n--- peer log ---\n{logs}");
-    });
-
-    println!("eebus-go accepted {limit:?} from this crate");
-    assert!(limit.is_active, "the accepted limit was not an active one");
-    assert_eq!(limit.watts(), 4_200.0);
-
-    // The §14a record, produced against a real Controllable System.
+        panic!(
+            "eebus-go did not acknowledge everything within {budget:?}: {reports:#?}\n--- peer log ---\n{logs}"
+        );
+    }
+    let device = peer_device.expect("discovered");
+    for (direction, limit) in grid {
+        assert_eq!(
+            guard.applied_limit(&device, direction),
+            Some(limit),
+            "{direction}"
+        );
+        assert_eq!(
+            guard.applied_failsafe(&device, direction),
+            box_failsafe().get(direction),
+            "{direction}: the device holds the box's failsafe values"
+        );
+    }
+    let duration_writes = reports
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                GuardEvent::FailsafeAccepted {
+                    value: FailsafeValue::DurationMinimum(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(duration_writes, 1, "one entity, one duration: {reports:#?}");
     assert!(
-        guard.audit().records().next().is_some(),
-        "nothing was recorded for the operator"
+        !reports.iter().any(|r| matches!(
+            r,
+            GuardEvent::LimitRefused { .. }
+                | GuardEvent::FailsafeRefused { .. }
+                | GuardEvent::PeerUnresponsive { .. }
+        )),
+        "nothing refused or left unanswered: {reports:#?}"
     );
+
+    // The §14a record, produced against a real Controllable System, names each direction.
+    for (direction, _) in grid {
+        assert!(
+            guard
+                .audit()
+                .records()
+                .any(|r| r.direction == direction && r.outcome.is_accepted()),
+            "{direction}: nothing was recorded for the operator"
+        );
+    }
 }
 
 /// [F4] The other direction: **this crate listens** and `eebus-go` dials in.
@@ -602,10 +706,13 @@ async fn eebus_go_dials_this_crate_listening() {
     let node = Node::new(ship_id, ShipTls::new(identity), trust.clone());
     let ours = node.ski();
 
-    let (engine, actor) = heat_pump();
+    let (engine, builders) = household("HeatPump-2");
     let mut hub = Hub::new(node, engine);
     let address = hub.listen("0.0.0.0:4712").await.expect("a listener");
-    let mut actor = actor.install(hub.engine_mut(), Duration::ZERO);
+    let mut actors: Vec<ControllableSystemActor> = builders
+        .into_iter()
+        .map(|builder| builder.install(hub.engine_mut(), Duration::ZERO))
+        .collect();
 
     // The announcement, without which `-remoteski` has nothing to resolve.
     let mut mdns = Mdns::new().expect("mDNS is available");
@@ -647,15 +754,19 @@ async fn eebus_go_dials_this_crate_listening() {
         let now = hub.now();
         match event {
             HubEvent::Spine(event) => {
-                if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
-                    actor.handle_event(hub.engine_mut(), &event, now)
-                    && outcome.is_accepted()
-                {
-                    limited = Some(write);
+                for (index, actor) in actors.iter_mut().enumerate() {
+                    if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
+                        actor.handle_event(hub.engine_mut(), &event, now)
+                        && outcome.is_accepted()
+                    {
+                        limited = Some((index, write));
+                    }
                 }
             }
             HubEvent::Tick => {
-                actor.handle_timeout(hub.engine_mut(), now);
+                for actor in &mut actors {
+                    actor.handle_timeout(hub.engine_mut(), now);
+                }
             }
             HubEvent::HandshakeFailed { error, .. } => {
                 let logs = docker(&["logs", &peer.id]).unwrap_or_default();
@@ -683,7 +794,12 @@ async fn eebus_go_dials_this_crate_listening() {
     });
     let _ = mdns.withdraw();
 
-    println!("eebus-go dialled in and wrote {limit:?}");
+    let (index, limit) = limit;
+    let actor = &actors[index];
+    println!(
+        "eebus-go dialled in and wrote {limit:?} to the {} side",
+        actor.direction()
+    );
     assert_eq!(
         actor.system().state(),
         LimitationState::Limited,

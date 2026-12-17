@@ -1,12 +1,13 @@
 # The other implementation, as its own authors ship it.
 #
-# `eebus-go` carries complete examples of both sides of LPC, and this image builds both:
+# `eebus-go` carries examples of both sides of LPC and LPP, and this image builds two:
 #
-#   controlbox  — an Energy Guard. It discovers, binds, subscribes and writes a limit.
-#   evse        — a Controllable System. It publishes its limit and approves writes.
+#   controlbox  — an Energy Guard of LPC and LPP. It discovers, binds, subscribes and writes.
+#   evse        — a Controllable System of LPC, plus eebus-go's own LPP (below). It approves
+#                 every write.
 #
-# Nothing here is written by this project, which is the entire point: a harness we wrote
-# would encode our own assumptions and prove nothing. The revision is pinned — an interop
+# Their protocol code is untouched, which is the entire point: a harness we wrote would
+# encode our own assumptions and prove nothing. Each change to an example below says why. The revision is pinned — an interop
 # test whose peer silently changes version reports "we broke" when the truth is "they
 # changed", and telling those apart is the whole value.
 ARG EEBUS_GO_REV=0aa83d264add807f8bd5f54aabd7ba82fd9e8c04
@@ -42,6 +43,22 @@ RUN sed -i 's|\(\terr = h.myService.AddUseCase(h.uclpc)\)|\1\n\th.uclpc.StartHea
 # arrives long after the write.
 RUN sed -i 's|time.Second\*60|time.Second*4|' examples/controlbox/main.go \
  && grep -q "time.Second\*4" examples/controlbox/main.go
+
+# The control box checks the *LPC* scenarios before it writes a production limit, so an
+# entity that plays only LPP never gets one. Their issue #336, closed upstream as not
+# planned and fixed in the evcc fork; the same one-word fix here.
+RUN awk '/^func \(h \*controlbox\) sendProductionLimit/{p=1} p&&/h.uclpc.AvailableScenariosForEntity/{sub(/h.uclpc/,"h.uclpp");p=0} {print}' \
+        examples/controlbox/main.go > /tmp/main.go && mv /tmp/main.go examples/controlbox/main.go \
+ && grep -A2 'sendProductionLimit(entity spineapi' examples/controlbox/main.go | grep -q 'h.uclpp.AvailableScenarios'
+
+# The EVSE plays eebus-go's own LPP next to its LPC, on its one entity, and approves the
+# failsafe writes the example leaves pending. `evse_lpp.go` says why, and is nothing but
+# calls into eebus-go's public API.
+COPY evse_lpp.go examples/evse/lpp.go
+RUN sed -i 's|^\t// Initialize local server data|\th.addLPP(localEntity)\n\n&|' examples/evse/main.go \
+ && sed -i 's|^\tcase lpc.DataUpdateLimit:|\tcase lpc.ConfigurationWriteApprovalRequired:\n\t\th.approveLPCConfigurations()\n&|' examples/evse/main.go \
+ && grep -q 'h.addLPP(localEntity)' examples/evse/main.go \
+ && grep -q 'h.approveLPCConfigurations()' examples/evse/main.go
 
 RUN go build -o /out/controlbox ./examples/controlbox \
  && go build -o /out/evse ./examples/evse

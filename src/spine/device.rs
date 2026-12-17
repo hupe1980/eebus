@@ -336,8 +336,7 @@ impl LocalFeature {
     /// `restricted` covers both halves of §5.3.4 — a partial update *and* a delete — since
     /// `possibleOperations` has one flag for the pair. A feature that announces `write`
     /// without `write.partial` is saying it exchanges whole functions only, and serving a
-    /// delete on it would be doing something it never announced. That is D14's rule in the
-    /// other direction, and it costs nothing to keep.
+    /// delete on it would be doing something it never announced.
     pub fn check_write(&self, update: &CmdData, restricted: bool) -> Result<(), FeatureError> {
         let function = Function::from(update.key());
         let entry = self

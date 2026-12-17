@@ -59,16 +59,11 @@ fn record() -> String {
 
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
-    pair.guard
-        .require_failsafe(
-            &device,
-            limitation::Failsafe::new(4_200, Duration::from_secs(2 * 3_600)),
-        )
-        .expect("valid failsafe values");
+    // The guard writes its own failsafe values; none is stated per device.
     pair.advance(Duration::from_secs(1));
 
     // The limit's duration expires and the system says so of its own accord.

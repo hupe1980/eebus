@@ -117,7 +117,15 @@ pub fn run(root: &Path) -> Result<String, String> {
 
     // The §14a evidence: the appliance acknowledged the limit, and says so on the hooks a
     // certification laboratory reads.
-    await_line(&boxed, "4200 W accepted", "the control box")?;
+    await_line(&boxed, "consumption 4200 W accepted", "the control box")?;
+    // And what the heat pump falls back to if the box goes silent: a household end that
+    // never receives failsafe values may lift the limit (VDE FNN Hinweis §4.1.2.5).
+    await_line(&boxed, "failsafe limit 4200 W accepted", "the control box")?;
+    await_line(
+        &boxed,
+        "failsafe duration minimum 7200 s accepted",
+        "the control box",
+    )?;
     await_line(&pump, "lpc:state limited", "the heat pump")?;
     await_line(&pump, "lpc:limit 4200 W", "the heat pump")?;
 

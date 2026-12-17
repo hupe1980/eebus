@@ -23,8 +23,9 @@ case you need:
 the compressor that heats it. [Sign conventions](@/docs/sign-conventions.md) says what a
 positive number means in each of them.
 
-Evaluating the crate: [Architecture](@/docs/architecture.md),
-[Conformance](@/docs/conformance.md) and [Certification](@/docs/certification.md).
+Evaluating the crate: [Status](@/docs/status.md) says what is proven and what is not, then
+[Architecture](@/docs/architecture.md), [Conformance](@/docs/conformance.md) and
+[Certification](@/docs/certification.md).
 [Which functions can be exchanged in part](@/docs/functions.md) is the generated table of
 all 142 functions.
 

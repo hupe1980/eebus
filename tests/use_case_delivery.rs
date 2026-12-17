@@ -21,7 +21,7 @@ use eebus::model::{DeviceType, EntityType, FeatureType, Function, Role};
 use eebus::spine::{Engine, LocalDevice, LocalEntity, LocalFeature};
 use eebus::usecases::descriptor::{Delivery, UseCaseDescriptor};
 use eebus::usecases::emobility::charging::{EvPeer, OverloadGuardActor, Purpose};
-use eebus::usecases::limitation::{ControllableSystemPeer, EnergyGuardActor};
+use eebus::usecases::limitation::{ControllableSystemPeer, EnergyGuardActor, FailsafeValues};
 
 use eebus::usecases::monitoring::{MonitoredUnitPeer, MonitoringApplianceActor};
 use eebus::usecases::{cob, emobility, hvac, lpc, lpp, mgcp, mob, moi, mpc, mps, ohpcf};
@@ -510,22 +510,26 @@ fn the_energy_guard_subscribes_to_what_its_descriptor_names() {
     let (mut engine, client) = client_engine();
 
     let mut guard = EnergyGuardActor::new(
-        lpc::DIRECTION,
         client.clone(),
         client.clone(),
+        FailsafeValues::new(Duration::from_secs(2 * 3_600)).consumption(4_200),
         Duration::ZERO,
-    );
-    guard.attach(
-        &mut engine,
-        ControllableSystemPeer {
-            device: system.address().clone(),
-            load_control: system.address_of(&[1], 1),
-            device_configuration: system.address_of(&[1], 2),
-            device_diagnosis: Some(system.address_of(&[1], 3)),
-            electrical_connection: Some(system.address_of(&[1], 4)),
-        },
-        Duration::ZERO,
-    );
+    )
+    .expect("valid failsafe values");
+    guard
+        .attach(
+            &mut engine,
+            ControllableSystemPeer {
+                device: system.address().clone(),
+                direction: lpc::DIRECTION,
+                load_control: system.address_of(&[1], 1),
+                device_configuration: system.address_of(&[1], 2),
+                device_diagnosis: Some(system.address_of(&[1], 3)),
+                electrical_connection: Some(system.address_of(&[1], 4)),
+            },
+            Duration::ZERO,
+        )
+        .expect("the guard serves LPC");
 
     assert_eq!(
         subscriptions_sent(&mut engine, &system, &served),

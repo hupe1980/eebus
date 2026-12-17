@@ -14,11 +14,12 @@
 //! ```
 //! use core::time::Duration;
 //! use eebus::model::MsgCounter;
-//! use eebus::usecases::limitation::{AuditLog, LimitRecord, LimitWrite, WriteOutcome};
+//! use eebus::usecases::limitation::{AuditLog, Direction, LimitRecord, LimitWrite, WriteOutcome};
 //!
 //! let mut log = AuditLog::new();
 //! log.record(LimitRecord::new(
 //!     Duration::from_secs(42),
+//!     Direction::Consumption,
 //!     MsgCounter(7),
 //!     LimitWrite::active(4_200.0),
 //!     WriteOutcome::Accepted,
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{AddressDevice, MsgCounter};
 
+use super::Direction;
 use super::state::{LimitWrite, WriteOutcome};
 
 /// How many records are kept before the oldest is dropped.
@@ -60,6 +62,11 @@ pub struct LimitRecord {
     /// legible to a regulator, and a device without a real-time clock simply has none.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub timestamp: Option<String>,
+    /// Which limit: consumption (LPC) or production (LPP).
+    ///
+    /// A device that plays both has two limits, and a record that did not say which would
+    /// be evidence for neither.
+    pub direction: Direction,
     /// The peer the exchange was with.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub peer: Option<AddressDevice>,
@@ -89,12 +96,14 @@ impl LimitRecord {
     /// A record of a write and its answer.
     pub fn new(
         at: core::time::Duration,
+        direction: Direction,
         request: MsgCounter,
         write: LimitWrite,
         outcome: WriteOutcome,
     ) -> Self {
         Self {
             at,
+            direction,
             timestamp: None,
             peer: None,
             request,
@@ -107,11 +116,13 @@ impl LimitRecord {
     /// A record of a write on the limit that could not be read as one.
     pub fn unreadable(
         at: core::time::Duration,
+        direction: Direction,
         request: MsgCounter,
         outcome: WriteOutcome,
     ) -> Self {
         Self {
             at,
+            direction,
             timestamp: None,
             peer: None,
             request,
@@ -226,6 +237,7 @@ mod tests {
     fn record(counter: u64) -> LimitRecord {
         LimitRecord::new(
             Duration::from_secs(counter),
+            Direction::Consumption,
             MsgCounter(counter),
             LimitWrite::active(4_200.0),
             WriteOutcome::Accepted,
@@ -276,6 +288,7 @@ mod tests {
     fn a_record_round_trips_through_json() {
         let record = LimitRecord::new(
             Duration::from_secs(90),
+            Direction::Production,
             MsgCounter(11),
             LimitWrite::active_for(3_000.0, Duration::from_secs(900)),
             WriteOutcome::Rejected(NackReason::NoRecentHeartbeat),
@@ -288,6 +301,7 @@ mod tests {
         assert_eq!(back, record);
         assert!(json.contains("2026-08-30T10:00:00Z"));
         assert!(json.contains("grid connection point"));
+        assert!(json.contains(r#""direction":"production""#), "{json}");
     }
 
     /// A record with nothing optional set carries no empty fields into the file.
