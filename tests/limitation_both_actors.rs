@@ -18,7 +18,7 @@ use eebus::usecases::limitation::{
     self, ControllableSystem, CsConfig, CsEvent, EffectiveLimit, Failsafe, FailsafeValue,
     GuardEvent, Hold, InvalidFailsafe, LimitWrite, LimitationState, LocalDecision,
     MIN_WRITE_INTERVAL, NackReason, NextFailsafeWrite, NextWrite, NominalMax, RETRY_BACKOFF_STEP,
-    RejectReason, WriteOutcome,
+    RejectReason, RequireError, WriteOutcome,
 };
 use eebus::usecases::lpc;
 
@@ -54,7 +54,7 @@ fn the_two_actors_run_the_use_case_between_them() {
 
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
@@ -66,7 +66,9 @@ fn the_two_actors_run_the_use_case_between_them() {
         EffectiveLimit::active(3_000.0)
     );
     assert_eq!(
-        pair.guard.applied_limit(&device).map(|l| l.watts()),
+        pair.guard
+            .applied_limit(&device, pair.direction)
+            .map(|l| l.watts()),
         Some(3_000.0)
     );
 }
@@ -83,7 +85,7 @@ fn the_guard_sends_a_heartbeat_before_its_first_limit() {
 
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
@@ -103,7 +105,7 @@ fn an_unchanged_limit_is_not_rewritten() {
 
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
     assert_eq!(pair.accepted().len(), 1);
@@ -133,6 +135,7 @@ fn a_refused_limit_is_retried_and_the_peer_is_kept() {
     pair.guard
         .require(
             &device,
+            pair.direction,
             Some(LimitWrite {
                 is_active: true,
                 value: eebus::usecases::limitation::LimitWrite::active(1_000.0).value,
@@ -167,6 +170,7 @@ fn an_activated_limit_never_carries_a_zero_duration() {
     pair.guard
         .require(
             &device,
+            pair.direction,
             Some(LimitWrite {
                 is_active: true,
                 value: eebus::usecases::limitation::LimitWrite::active(3_000.0).value,
@@ -232,7 +236,7 @@ fn stated_failsafe_values_follow_the_first_acknowledged_limit() {
     let mut pair = Pair::new();
     let device = pair.device();
     pair.guard
-        .require_failsafe(&device, failsafe())
+        .require_failsafe(&device, values(pair.direction, failsafe()))
         .expect("valid failsafe values");
     pair.commission();
     pair.advance(Duration::from_secs(1));
@@ -274,7 +278,10 @@ fn stated_failsafe_values_follow_the_first_acknowledged_limit() {
         pair.pump.system().config().failsafe_duration,
         Duration::from_secs(4 * 3_600)
     );
-    assert_eq!(pair.guard.applied_failsafe(&device), Some(failsafe()));
+    assert_eq!(
+        pair.guard.applied_failsafe(&device, pair.direction),
+        Some(failsafe())
+    );
 
     pair.forget_history();
     run(&mut pair, MIN_WRITE_INTERVAL * 2);
@@ -290,17 +297,19 @@ fn stated_failsafe_values_follow_the_first_acknowledged_limit() {
 #[test]
 fn a_reconnection_writes_the_failsafe_values_again() {
     let mut pair = Pair::new();
-    pair.commission();
     let device = pair.device();
     pair.guard
-        .require_failsafe(&device, failsafe())
+        .require_failsafe(&device, values(pair.direction, failsafe()))
         .expect("valid failsafe values");
+    pair.commission();
     pair.advance(Duration::from_secs(1));
     assert_eq!(failsafe_outcomes(&pair).len(), 2);
 
     pair.forget_history();
     let peer = pair.guard.peers().next().unwrap().clone();
-    pair.guard.attach(&mut pair.guard_engine, peer, pair.now);
+    pair.guard
+        .attach(&mut pair.guard_engine, peer, pair.now)
+        .expect("a direction the guard serves");
     pair.settle();
     run(&mut pair, Duration::from_secs(15));
     assert_eq!(
@@ -321,11 +330,11 @@ fn a_refused_failsafe_value_is_reported_and_not_repeated() {
         failsafe_duration_max: Duration::from_secs(3 * 3_600),
         ..config
     });
-    pair.commission();
     let device = pair.device();
     pair.guard
-        .require_failsafe(&device, failsafe())
+        .require_failsafe(&device, values(pair.direction, failsafe()))
         .expect("valid failsafe values");
+    pair.commission();
     pair.advance(Duration::from_secs(1));
     assert!(pair.reports.iter().any(|r| matches!(
         r,
@@ -334,7 +343,7 @@ fn a_refused_failsafe_value_is_reported_and_not_repeated() {
             ..
         } if *d == Duration::from_secs(4 * 3_600)
     )));
-    assert_eq!(pair.guard.applied_failsafe(&device), None);
+    assert_eq!(pair.guard.applied_failsafe(&device, pair.direction), None);
 
     pair.forget_history();
     run(&mut pair, MIN_WRITE_INTERVAL * 3);
@@ -346,7 +355,7 @@ fn a_refused_failsafe_value_is_reported_and_not_repeated() {
 
     let shorter = Failsafe::new(2_000, Duration::from_secs(3 * 3_600));
     pair.guard
-        .require_failsafe(&device, shorter)
+        .require_failsafe(&device, values(pair.direction, shorter))
         .expect("valid failsafe values");
     pair.advance(Duration::from_secs(1));
     assert_eq!(
@@ -357,7 +366,10 @@ fn a_refused_failsafe_value_is_reported_and_not_repeated() {
         )],
         "only the changed value goes out; the limit is already in force"
     );
-    assert_eq!(pair.guard.applied_failsafe(&device), Some(shorter));
+    assert_eq!(
+        pair.guard.applied_failsafe(&device, pair.direction),
+        Some(shorter)
+    );
 }
 
 /// Values a device could never hold are refused before anything is scheduled.
@@ -370,15 +382,19 @@ fn invalid_failsafe_values_are_refused_locally() {
     let two_hours = Duration::from_secs(2 * 3_600);
     for watts in [f64::NAN, f64::INFINITY, -1.0] {
         assert!(matches!(
-            pair.guard
-                .require_failsafe(&device, Failsafe::new(watts, two_hours)),
-            Err(InvalidFailsafe::Limit(_))
+            pair.guard.require_failsafe(
+                &device,
+                values(pair.direction, Failsafe::new(watts, two_hours))
+            ),
+            Err(InvalidFailsafe::Limit { .. })
         ));
     }
     for duration in [Duration::from_secs(60), Duration::from_secs(48 * 3_600)] {
         assert_eq!(
-            pair.guard
-                .require_failsafe(&device, Failsafe::new(2_000, duration)),
+            pair.guard.require_failsafe(
+                &device,
+                values(pair.direction, Failsafe::new(2_000, duration))
+            ),
             Err(InvalidFailsafe::DurationMinimum(duration))
         );
     }
@@ -392,14 +408,18 @@ fn invalid_failsafe_values_are_refused_locally() {
 #[test]
 fn a_failsafe_value_changed_at_the_appliance_is_put_back_at_the_rate_limit() {
     let mut pair = Pair::new();
-    pair.commission();
     let device = pair.device();
     pair.guard
-        .require_failsafe(&device, failsafe())
+        .require_failsafe(&device, values(pair.direction, failsafe()))
         .expect("valid failsafe values");
-    pair.advance(Duration::from_secs(1));
+    pair.commission();
+    // The values leave during commissioning, behind the opening limit's acknowledgement.
     let written = pair.now;
-    assert_eq!(pair.guard.applied_failsafe(&device), Some(failsafe()));
+    pair.advance(Duration::from_secs(1));
+    assert_eq!(
+        pair.guard.applied_failsafe(&device, pair.direction),
+        Some(failsafe())
+    );
 
     // Someone changes it on the device's own display — twice.
     for watts in [9_000, 8_000, 9_000] {
@@ -413,7 +433,9 @@ fn a_failsafe_value_changed_at_the_appliance_is_put_back_at_the_rate_limit() {
         pair.settle();
     }
     assert_eq!(
-        pair.guard.applied_failsafe(&device).map(|f| f.limit),
+        pair.guard
+            .applied_failsafe(&device, pair.direction)
+            .map(|f| f.limit),
         Some(ScaledNumber::whole(9_000)),
         "the guard sees what the device now holds"
     );
@@ -450,7 +472,7 @@ fn a_new_requirement_is_due_at_once() {
 
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     assert_eq!(
         pair.guard.poll_timeout(),
@@ -475,7 +497,7 @@ fn a_write_held_back_by_the_five_minute_ceiling_goes_out_when_it_lifts() {
     let device = pair.device();
 
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
     assert_eq!(pair.accepted().len(), 1);
@@ -483,7 +505,7 @@ fn a_write_held_back_by_the_five_minute_ceiling_goes_out_when_it_lifts() {
     // A minute later the grid wants something else. Five minutes have not passed.
     pair.advance(Duration::from_secs(60));
     pair.guard
-        .require(&device, Some(LimitWrite::active(2_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(2_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::ZERO);
     assert_eq!(pair.accepted().len(), 1, "still just the one write");
@@ -515,6 +537,7 @@ fn a_limit_the_system_dropped_is_written_again() {
     pair.guard
         .require(
             &device,
+            pair.direction,
             Some(LimitWrite::active_for(3_000.0, Duration::from_secs(120))),
         )
         .expect("a valid limit");
@@ -524,7 +547,7 @@ fn a_limit_the_system_dropped_is_written_again() {
 
     // The grid still needs the limit, so the guard should notice and say so again.
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
 
     // Five minutes on: the duration expired long ago and the write ceiling has lifted.
@@ -554,7 +577,7 @@ fn both_sides_keep_the_record_section_14a_asks_for() {
     let device = pair.device();
 
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
@@ -587,7 +610,7 @@ fn a_refusal_is_recorded_without_inventing_a_reason() {
     // Drive the system into the failsafe state, where §2.14 refuses a limit that arrives
     // without a fresh heartbeat — and make the guard write one there.
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
     let accepted = pair.guard.audit().len();
@@ -669,7 +692,7 @@ fn lpc_041_the_guard_learns_the_nominal_maximum_before_it_writes() {
 
     let device = pair.device();
     assert_eq!(
-        pair.guard.nominal_max(&device),
+        pair.guard.nominal_max(&device, pair.direction),
         Some(NominalMax::device(NOMINAL_MAX_WATTS)),
         "an appliance publishes its nameplate, not a contract"
     );
@@ -785,9 +808,12 @@ fn the_guards_deadline_always_advances() {
         match step {
             5 => pair
                 .guard
-                .require(&device, Some(LimitWrite::active(3_000.0)))
+                .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
                 .expect("a valid limit"),
-            20 => pair.guard.require(&device, None).expect("a valid limit"),
+            20 => pair
+                .guard
+                .require(&device, pair.direction, None)
+                .expect("a valid limit"),
             _ => {}
         }
     }
@@ -808,7 +834,7 @@ fn ig_2_11_the_heartbeat_that_counts_is_one_the_peer_could_receive() {
 
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
@@ -850,7 +876,7 @@ fn a_limit_below_the_floor_is_refused_by_policy_and_recorded() {
     let limit = pair.pump.system().effective_limit();
 
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
@@ -906,7 +932,7 @@ fn the_floor_policy_accepts_a_deactivation_and_a_limit_at_the_floor() {
 
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(4_200.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(4_200.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
@@ -929,7 +955,11 @@ fn a_limit_that_is_not_a_quantity_is_refused_before_it_is_sent() {
     let mut pair = Pair::new();
     pair.commission();
     pair.guard
-        .require(&pair.device(), Some(LimitWrite::active(4_200.0)))
+        .require(
+            &pair.device(),
+            pair.direction,
+            Some(LimitWrite::active(4_200.0)),
+        )
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
     pair.forget_history();
@@ -940,19 +970,25 @@ fn a_limit_that_is_not_a_quantity_is_refused_before_it_is_sent() {
     for watts in [f64::NAN, f64::INFINITY, -1.0, -0.0004] {
         let refused = pair
             .guard
-            .require(&device, Some(LimitWrite::active(watts)))
+            .require(&device, pair.direction, Some(LimitWrite::active(watts)))
             .expect_err("refused");
-        assert_eq!(refused.value, LimitWrite::active(watts).scaled());
+        assert!(
+            matches!(refused, RequireError::Invalid(e) if e.value == LimitWrite::active(watts).scaled()),
+            "{refused:?}"
+        );
         assert!(
             pair.guard
-                .require_all(Some(LimitWrite::active(watts)))
+                .require_all(pair.direction, Some(LimitWrite::active(watts)))
                 .is_err()
         );
         assert!(
             pair.guard
                 .require_failsafe(
                     &device,
-                    Failsafe::new(watts, Duration::from_secs(2 * 3_600))
+                    values(
+                        pair.direction,
+                        Failsafe::new(watts, Duration::from_secs(2 * 3_600))
+                    )
                 )
                 .is_err(),
             "nor as a failsafe value"
@@ -986,7 +1022,7 @@ fn a_fractional_limit_arrives_exactly_as_it_was_written() {
 
     let exact = ScaledNumber::new(42_005, -1);
     pair.guard
-        .require(&device, Some(LimitWrite::active(exact)))
+        .require(&device, pair.direction, Some(LimitWrite::active(exact)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
 
@@ -1002,7 +1038,7 @@ fn a_fractional_limit_arrives_exactly_as_it_was_written() {
     // The f64 spelling reaches the same value.
     pair.forget_history();
     pair.guard
-        .require(&device, Some(LimitWrite::active(4_200.25)))
+        .require(&device, pair.direction, Some(LimitWrite::active(4_200.25)))
         .expect("a valid limit");
     pair.advance(eebus::usecases::limitation::MIN_WRITE_INTERVAL + Duration::from_secs(1));
     assert_eq!(
@@ -1034,12 +1070,14 @@ fn commissioned_guards_send_directional_limits_and_settle_after_readback() {
         ] {
             pair.trace.clear();
             pair.forget_history();
-            pair.guard.require(&device, requirement).unwrap();
+            pair.guard
+                .require(&device, pair.direction, requirement)
+                .unwrap();
             for _ in 0..5 {
                 pair.advance(Duration::from_secs(60));
             }
             assert_eq!(pair.accepted().len(), 1);
-            let applied = pair.guard.applied_limit(&device).unwrap();
+            let applied = pair.guard.applied_limit(&device, pair.direction).unwrap();
             assert_eq!(applied.is_active, active);
             assert_eq!(applied.value, ScaledNumber::whole(magnitude));
 
@@ -1102,7 +1140,9 @@ fn reconnect_recommissions_before_reapplying_the_grid_requirement() {
     pair.commission();
     let device = pair.device();
     let grid_limit = LimitWrite::active(4_000.0);
-    pair.guard.require(&device, Some(grid_limit)).unwrap();
+    pair.guard
+        .require(&device, pair.direction, Some(grid_limit))
+        .unwrap();
     pair.guard.handle_timeout(&mut pair.guard_engine, pair.now);
 
     pair.guard_engine.remove_peer(&device);
@@ -1110,19 +1150,21 @@ fn reconnect_recommissions_before_reapplying_the_grid_requirement() {
     pair.pump_engine.remove_peer(&guard_device);
     assert!(pair.guard_engine.poll_transmit().is_none());
     pair.settle();
-    assert!(!pair.guard.is_ready(&device));
+    assert!(!pair.guard.is_ready(&device, pair.direction));
     assert!(pair.pump.guard().is_none());
-    assert_eq!(pair.guard.applied_limit(&device), None);
+    assert_eq!(pair.guard.applied_limit(&device, pair.direction), None);
     assert!(
         pair.guard
             .deferred_requirements()
-            .any(|(peer, limit)| peer == &device && limit == Some(grid_limit))
+            .any(|(peer, direction, limit)| peer == &device
+                && direction == pair.direction
+                && limit == Some(grid_limit))
     );
 
     pair.forget_history();
     pair.commission();
     pair.advance(Duration::from_secs(11));
-    assert!(pair.guard.is_ready(&device));
+    assert!(pair.guard.is_ready(&device, pair.direction));
     assert_eq!(pair.accepted(), [grid_limit]);
     assert_eq!(
         pair.pump.system().effective_limit(),
@@ -1179,7 +1221,7 @@ fn a_stale_refusal_backoff_does_not_pin_the_deadline_in_the_past() {
     pair.commission();
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000.0)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
     assert_eq!(pair.refused().len(), 1);
@@ -1220,33 +1262,43 @@ fn next_limit_write_names_the_rate_limit_and_keeps_to_it() {
     pair.commission();
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000)))
         .expect("a valid limit");
     assert_eq!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
         NextWrite::Due
     );
     pair.advance(Duration::from_secs(1));
     let written = pair.now;
     assert_eq!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
         NextWrite::Idle
     );
 
     pair.guard
-        .require(&device, Some(LimitWrite::active(4_000)))
+        .require(&device, pair.direction, Some(LimitWrite::active(4_000)))
         .expect("a valid limit");
     let held = NextWrite::Held {
         until: written + MIN_WRITE_INTERVAL,
         by: Hold::RateLimit,
     };
-    assert_eq!(pair.guard.next_limit_write(&device, pair.now), held);
+    assert_eq!(
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
+        held
+    );
 
     pair.forget_history();
     let until = written + MIN_WRITE_INTERVAL - Duration::from_millis(1);
     run_until(&mut pair, until);
     assert!(pair.accepted().is_empty(), "not one millisecond early");
-    assert_eq!(pair.guard.next_limit_write(&device, pair.now), held);
+    assert_eq!(
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
+        held
+    );
     pair.advance(Duration::from_millis(1));
     assert_eq!(pair.accepted(), [LimitWrite::active(4_000)]);
 }
@@ -1259,7 +1311,7 @@ fn next_limit_write_names_the_refusal_backoff() {
     pair.commission();
     let device = pair.device();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
     assert_eq!(pair.refused().len(), 1);
@@ -1272,7 +1324,8 @@ fn next_limit_write_names_the_refusal_backoff() {
         })
         .unwrap();
     assert_eq!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
         NextWrite::Held {
             until: retry_at,
             by: Hold::RefusalBackoff,
@@ -1294,10 +1347,11 @@ fn next_limit_write_names_the_refusal_backoff() {
 
     // A new decision supersedes the backoff (§2.5 is about the value refused).
     pair.guard
-        .require(&device, Some(LimitWrite::active(5_000)))
+        .require(&device, pair.direction, Some(LimitWrite::active(5_000)))
         .expect("a valid limit");
     assert_ne!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
         NextWrite::Held {
             until: retry_at,
             by: Hold::RefusalBackoff,
@@ -1311,14 +1365,16 @@ fn next_limit_write_says_what_it_is_waiting_for() {
     let mut pair = Pair::new();
     let device = pair.device();
     assert_eq!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
         NextWrite::Idle
     );
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000)))
         .expect("a valid limit");
     assert_eq!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
         NextWrite::NotReady,
         "held for a device not attached yet"
     );
@@ -1326,25 +1382,28 @@ fn next_limit_write_says_what_it_is_waiting_for() {
     pair.commission();
     pair.advance(Duration::from_secs(1));
     assert_eq!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
         NextWrite::Idle
     );
 
     pair.pump_is_deaf = true;
     pair.advance(MIN_WRITE_INTERVAL);
     pair.guard
-        .require(&device, Some(LimitWrite::active(4_000)))
+        .require(&device, pair.direction, Some(LimitWrite::active(4_000)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
     assert_eq!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
         NextWrite::AwaitingAnswer
     );
     pair.guard
-        .require(&device, Some(LimitWrite::active(5_000)))
+        .require(&device, pair.direction, Some(LimitWrite::active(5_000)))
         .expect("a valid limit");
     assert_eq!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, pair.direction, pair.now),
         NextWrite::AwaitingAnswer,
         "the answer to the write in flight comes first"
     );
@@ -1363,27 +1422,33 @@ fn both(answer: NextWrite) -> NextFailsafeWrite {
 #[test]
 fn next_failsafe_write_names_the_rate_limit_and_keeps_to_it() {
     let mut pair = Pair::new();
-    pair.commission();
     let device = pair.device();
     pair.guard
-        .require_failsafe(&device, failsafe())
+        .require_failsafe(&device, values(pair.direction, failsafe()))
         .expect("valid failsafe values");
-    pair.advance(Duration::from_secs(1));
+    pair.commission();
+    // The values leave during commissioning, behind the opening limit's acknowledgement.
     let written = pair.now;
-    assert_eq!(pair.guard.applied_failsafe(&device), Some(failsafe()));
+    pair.advance(Duration::from_secs(1));
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard.applied_failsafe(&device, pair.direction),
+        Some(failsafe())
+    );
+    assert_eq!(
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         both(NextWrite::Idle)
     );
 
     pair.advance(Duration::from_secs(30));
     let changed = Failsafe::new(3_000, failsafe().duration_minimum);
     pair.guard
-        .require_failsafe(&device, changed)
+        .require_failsafe(&device, values(pair.direction, changed))
         .expect("valid failsafe values");
     let until = written + MIN_WRITE_INTERVAL;
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         NextFailsafeWrite {
             limit: NextWrite::Held {
                 until,
@@ -1399,7 +1464,9 @@ fn next_failsafe_write_names_the_rate_limit_and_keeps_to_it() {
     run_until(&mut pair, until - Duration::from_secs(1));
     assert_eq!(failsafe_writes(&pair), 0, "not one step before");
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now).limit,
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now)
+            .limit,
         NextWrite::Held {
             until,
             by: Hold::RateLimit,
@@ -1412,7 +1479,8 @@ fn next_failsafe_write_names_the_rate_limit_and_keeps_to_it() {
         "at the instant named"
     );
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         both(NextWrite::Idle)
     );
 }
@@ -1423,22 +1491,25 @@ fn next_failsafe_write_says_what_it_is_waiting_for() {
     let mut pair = Pair::new();
     let device = pair.device();
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         both(NextWrite::Idle),
         "nothing stated"
     );
     pair.guard
-        .require_failsafe(&device, failsafe())
+        .require_failsafe(&device, values(pair.direction, failsafe()))
         .expect("valid failsafe values");
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         both(NextWrite::NotReady),
         "held for a device not attached yet"
     );
 
     pair.commission();
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         both(NextWrite::Idle),
         "written after the opening limit and accepted"
     );
@@ -1448,16 +1519,21 @@ fn next_failsafe_write_says_what_it_is_waiting_for() {
     pair.guard
         .require_failsafe(
             &device,
-            Failsafe::new(3_000, Duration::from_secs(3 * 3_600)),
+            values(
+                pair.direction,
+                Failsafe::new(3_000, Duration::from_secs(3 * 3_600)),
+            ),
         )
         .expect("valid failsafe values");
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         both(NextWrite::Due)
     );
     pair.advance(Duration::from_secs(1));
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         both(NextWrite::AwaitingAnswer)
     );
 }
@@ -1471,15 +1547,17 @@ fn next_failsafe_write_says_refused() {
         failsafe_duration_max: Duration::from_secs(3 * 3_600),
         ..config
     });
-    pair.commission();
     let device = pair.device();
     pair.guard
-        .require_failsafe(&device, failsafe())
+        .require_failsafe(&device, values(pair.direction, failsafe()))
         .expect("valid failsafe values");
-    pair.advance(Duration::from_secs(1));
+    pair.commission();
+    // The values leave during commissioning, behind the opening limit's acknowledgement.
     let refused_at = pair.now;
+    pair.advance(Duration::from_secs(1));
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, pair.direction, pair.now),
         NextFailsafeWrite {
             limit: NextWrite::Idle,
             duration_minimum: NextWrite::Refused,
@@ -1494,12 +1572,13 @@ fn next_failsafe_write_says_refused() {
         );
         assert_eq!(
             pair.guard
-                .next_failsafe_write(&device, pair.now)
+                .next_failsafe_write(&device, pair.direction, pair.now)
                 .duration_minimum,
             NextWrite::Refused
         );
         assert!(!matches!(
-            pair.guard.next_limit_write(&device, pair.now),
+            pair.guard
+                .next_limit_write(&device, pair.direction, pair.now),
             NextWrite::Refused | NextWrite::AwaitingLimit
         ));
     }
@@ -1511,13 +1590,13 @@ fn next_failsafe_write_says_refused() {
     assert!(pair.now < until);
     pair.forget_history();
     pair.guard
-        .require(&device, Some(LimitWrite::active(3_000)))
+        .require(&device, pair.direction, Some(LimitWrite::active(3_000)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
     assert_eq!(pair.accepted().len(), 1, "the limit was acknowledged");
     assert_eq!(
         pair.guard
-            .next_failsafe_write(&device, pair.now)
+            .next_failsafe_write(&device, pair.direction, pair.now)
             .duration_minimum,
         NextWrite::Held {
             until,
@@ -1538,7 +1617,7 @@ fn next_failsafe_write_says_refused() {
     );
     assert_eq!(
         pair.guard
-            .next_failsafe_write(&device, pair.now)
+            .next_failsafe_write(&device, pair.direction, pair.now)
             .duration_minimum,
         NextWrite::Refused
     );

@@ -47,10 +47,11 @@ the signed value back as 4 000. The failsafe limit and the nominal maximum are m
 the wire as well; only the *active* production limit carries the minus sign.
 
 ```rust
-use eebus::usecases::limitation::LimitWrite;
+use eebus::usecases::limitation::{Direction, LimitWrite};
 
-// The same request, whichever direction the guard was built for.
-guard.require(&inverter, Some(LimitWrite::active(4_000)))?;
+// The same magnitude in both directions; the direction decides the sign on the wire.
+guard.require(&heat_pump, Direction::Consumption, Some(LimitWrite::active(4_000)))?; // +4 000 W
+guard.require(&inverter, Direction::Production, Some(LimitWrite::active(4_000)))?;   // −4 000 W
 ```
 
 ## Counters of production

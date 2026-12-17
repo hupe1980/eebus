@@ -28,8 +28,8 @@ use eebus::spine::{
     Engine, LocalDevice, LocalEntity, LocalFeature, Operations, SpineEvent, node_management,
 };
 use eebus::usecases::limitation::{
-    self, EnergyGuardActor, GuardEvent, LimitResolutionError, LimitWrite, NextFailsafeWrite,
-    NextWrite,
+    self, EnergyGuardActor, FailsafeValues, GuardEvent, LimitResolutionError, LimitWrite,
+    NextFailsafeWrite, NextWrite,
 };
 use eebus::usecases::{lpc, lpp};
 
@@ -68,7 +68,8 @@ impl Foreign {
         let diagnosis = guard_device.address_of(&[1], 2);
         let mut guard_engine = Engine::new(guard_device);
         guard_engine.add_use_case([1], 1, &lpc::ENERGY_GUARD);
-        let guard = EnergyGuardActor::new(lpc::DIRECTION, client, diagnosis, now);
+        let failsafe = FailsafeValues::new(Duration::from_secs(2 * 3_600)).consumption(4_200);
+        let guard = EnergyGuardActor::new(client, diagnosis, failsafe, now).unwrap();
 
         let mut device =
             LocalDevice::new("i:2", "Battery-1", DeviceType::HeatGenerationSystem).unwrap();
@@ -163,12 +164,10 @@ impl Foreign {
             let events: Vec<SpineEvent> =
                 core::iter::from_fn(|| self.guard_engine.poll_event()).collect();
             for event in &events {
-                if let Some(report) =
-                    self.guard
-                        .handle_event(&mut self.guard_engine, event, self.now)
-                {
-                    self.reports.push(report);
-                }
+                let reports = self
+                    .guard
+                    .handle_event(&mut self.guard_engine, event, self.now);
+                self.reports.extend(reports);
                 moved = true;
             }
             if !moved {
@@ -288,19 +287,22 @@ fn a_limit_is_written_to_the_identifier_the_peer_published() {
     pair.commission();
 
     let device = pair.device();
-    let ids = pair.guard.peer_ids(&device).expect("the peer is tracked");
+    let ids = pair
+        .guard
+        .peer_ids(&device, lpc::DIRECTION)
+        .expect("the peer is tracked");
     assert_eq!(
         ids.limit,
         Some(THEIR_CONSUMPTION_LIMIT),
         "the guard addresses the limit whose direction matches its use case"
     );
     assert!(
-        pair.guard.is_ready(&device),
+        pair.guard.is_ready(&device, lpc::DIRECTION),
         "both bindings and the identifier: the pre-scenario communication is done"
     );
 
     pair.guard
-        .require(&device, Some(LimitWrite::active(4_200.0)))
+        .require(&device, lpc::DIRECTION, Some(LimitWrite::active(4_200.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(20));
 
@@ -331,16 +333,14 @@ fn the_failsafe_values_are_written_to_the_keys_the_peer_named() {
     pair.commission();
     let device = pair.device();
 
-    let ids = pair.guard.peer_ids(&device).expect("tracked");
+    let ids = pair
+        .guard
+        .peer_ids(&device, lpc::DIRECTION)
+        .expect("tracked");
     assert_eq!(ids.failsafe_limit, Some(THEIR_FAILSAFE_LIMIT));
     assert_eq!(ids.failsafe_duration, Some(THEIR_FAILSAFE_DURATION));
 
-    pair.guard
-        .require_failsafe(
-            &device,
-            limitation::Failsafe::new(4_200, Duration::from_secs(2 * 3_600)),
-        )
-        .expect("valid failsafe values");
+    // The guard writes its own failsafe values; none is stated per device.
     pair.advance(Duration::from_secs(20));
 
     let address = pair.them.device().address_of(&[1], 2);
@@ -385,12 +385,12 @@ fn a_peer_that_publishes_no_matching_limit_is_reported_and_left_alone() {
         pair.reports
     );
     assert!(
-        !pair.guard.is_ready(&device),
+        !pair.guard.is_ready(&device, lpc::DIRECTION),
         "there is nothing to write to, so the guard is not ready"
     );
 
     pair.guard
-        .require(&device, Some(LimitWrite::active(4_200.0)))
+        .require(&device, lpc::DIRECTION, Some(LimitWrite::active(4_200.0)))
         .expect("a valid limit");
     pair.advance(Duration::from_secs(60));
 
@@ -535,7 +535,7 @@ fn invalid_current_data_stops_pending_writes_and_a_correction_recommissions_the_
     let target = pair.them.device().address_of(&[1], 1);
     pair.advance(Duration::from_secs(11));
     pair.guard
-        .require(&device, Some(LimitWrite::active(4000.0)))
+        .require(&device, lpc::DIRECTION, Some(LimitWrite::active(4000.0)))
         .unwrap();
     pair.guard.handle_timeout(&mut pair.guard_engine, pair.now);
     // Take the in-flight write off the wire but keep its ACK back until after revocation.
@@ -555,8 +555,11 @@ fn invalid_current_data_stops_pending_writes_and_a_correction_recommissions_the_
     pair.them
         .notify(&target, &Function::LoadControlLimitListData, pair.now);
     pair.settle();
-    assert!(!pair.guard.is_ready(&device));
-    assert_eq!(pair.guard.peer_ids(&device).unwrap().limit, None);
+    assert!(!pair.guard.is_ready(&device, lpc::DIRECTION));
+    assert_eq!(
+        pair.guard.peer_ids(&device, lpc::DIRECTION).unwrap().limit,
+        None
+    );
     assert!(pair.reports.iter().any(|event| matches!(
         event,
         GuardEvent::LimitUnavailable {
@@ -591,7 +594,7 @@ fn invalid_current_data_stops_pending_writes_and_a_correction_recommissions_the_
     pair.them
         .notify(&target, &Function::LoadControlLimitListData, pair.now);
     pair.settle();
-    assert!(!pair.guard.is_ready(&device));
+    assert!(!pair.guard.is_ready(&device, lpc::DIRECTION));
     let CmdData::LoadControlLimitDescriptionListData(mut descriptions) = their_limit_descriptions()
     else {
         unreachable!()
@@ -612,8 +615,11 @@ fn invalid_current_data_stops_pending_writes_and_a_correction_recommissions_the_
         pair.now,
     );
     pair.settle();
-    assert!(pair.guard.is_ready(&device));
-    assert_eq!(pair.guard.peer_ids(&device).unwrap().limit, Some(new));
+    assert!(pair.guard.is_ready(&device, lpc::DIRECTION));
+    assert_eq!(
+        pair.guard.peer_ids(&device, lpc::DIRECTION).unwrap().limit,
+        Some(new)
+    );
     assert_eq!(
         pair.stored_limit(new).unwrap().value.unwrap().to_f64(),
         Some(4000.0)
@@ -625,7 +631,7 @@ fn invalid_current_data_stops_pending_writes_and_a_correction_recommissions_the_
     assert_eq!(
         pair.guard
             .handle_event(&mut pair.guard_engine, &late_ack, pair.now),
-        None
+        []
     );
 }
 
@@ -635,17 +641,17 @@ fn device_discovery_revokes_an_ambiguous_target_and_retains_the_requirement() {
     let mut pair = Foreign::new(their_limit_descriptions());
     pair.commission();
     let device = pair.device();
-    assert!(pair.guard.is_ready(&device));
+    assert!(pair.guard.is_ready(&device, lpc::DIRECTION));
     pair.guard
-        .require(&device, Some(LimitWrite::active(4000.0)))
+        .require(&device, lpc::DIRECTION, Some(LimitWrite::active(4000.0)))
         .unwrap();
 
     pair.them.add_use_case([2], 1, &lpc::CONTROLLABLE_SYSTEM);
     pair.commission();
-    assert!(!pair.guard.is_ready(&device));
+    assert!(!pair.guard.is_ready(&device, lpc::DIRECTION));
     assert_eq!(
         pair.guard.deferred_requirements().next(),
-        Some((&device, Some(LimitWrite::active(4000.0))))
+        Some((&device, lpc::DIRECTION, Some(LimitWrite::active(4000.0))))
     );
     let mut remote = pair.guard_engine.peer(&device).unwrap().clone();
     for _ in 0..2 {
@@ -702,11 +708,14 @@ fn a_partial_list_after_cache_eviction_needs_a_new_full_read() {
                 .handle_event(&mut pair.guard_engine, &event, pair.now);
         }
     }
-    assert!(!pair.guard.is_ready(&device));
-    assert_eq!(pair.guard.peer_ids(&device).unwrap().limit, None);
+    assert!(!pair.guard.is_ready(&device, lpc::DIRECTION));
+    assert_eq!(
+        pair.guard.peer_ids(&device, lpc::DIRECTION).unwrap().limit,
+        None
+    );
     pair.settle();
     assert!(
-        pair.guard.is_ready(&device),
+        pair.guard.is_ready(&device, lpc::DIRECTION),
         "the guard must fetch a fresh baseline"
     );
 }
@@ -720,7 +729,9 @@ fn reattachment_needs_fresh_complete_lists_from_the_selected_feature() {
     let peer = pair.guard.peers().next().unwrap().clone();
     let load = peer.load_control.clone();
     let elsewhere = peer.device_configuration.clone();
-    pair.guard.attach(&mut pair.guard_engine, peer, pair.now);
+    pair.guard
+        .attach(&mut pair.guard_engine, peer, pair.now)
+        .expect("a direction the guard serves");
     for (target, partial, data) in [
         (elsewhere, false, their_limit_descriptions()),
         (load.clone(), true, their_limit_descriptions()),
@@ -739,9 +750,12 @@ fn reattachment_needs_fresh_complete_lists_from_the_selected_feature() {
         pair.guard
             .handle_event(&mut pair.guard_engine, &event, pair.now);
     }
-    assert_eq!(pair.guard.peer_ids(&device).unwrap().limit, None);
+    assert_eq!(
+        pair.guard.peer_ids(&device, lpc::DIRECTION).unwrap().limit,
+        None
+    );
     pair.settle();
-    assert!(pair.guard.is_ready(&device));
+    assert!(pair.guard.is_ready(&device, lpc::DIRECTION));
 }
 
 // 018-limitation-commissioning/SR-021
@@ -813,21 +827,14 @@ fn a_partial_key_description_without_the_failsafe_keys_keeps_them() {
     pair.guard_engine.handle_datagram(&fragment, pair.now);
     pair.settle();
 
-    let ids = pair.guard.peer_ids(&device).unwrap();
+    let ids = pair.guard.peer_ids(&device, lpc::DIRECTION).unwrap();
     assert_eq!(ids.failsafe_limit, Some(THEIR_FAILSAFE_LIMIT));
     assert_eq!(ids.failsafe_duration, Some(THEIR_FAILSAFE_DURATION));
     assert_failsafe_lands_on_their_keys(&mut pair);
 }
 
-/// States a failsafe pair and checks both values reach the peer's own keys.
+/// Checks that both of the guard's failsafe values reach the peer's own keys.
 fn assert_failsafe_lands_on_their_keys(pair: &mut Foreign) {
-    let device = pair.device();
-    pair.guard
-        .require_failsafe(
-            &device,
-            limitation::Failsafe::new(4_200, Duration::from_secs(2 * 3_600)),
-        )
-        .expect("valid failsafe values");
     pair.advance(Duration::from_secs(20));
     let accepted = pair
         .reports
@@ -855,7 +862,7 @@ fn a_key_description_without_a_complete_baseline_does_not_erase_the_keys() {
     pair.guard
         .handle_event(&mut pair.guard_engine, &event, pair.now);
 
-    let ids = pair.guard.peer_ids(&device).unwrap();
+    let ids = pair.guard.peer_ids(&device, lpc::DIRECTION).unwrap();
     assert_eq!(ids.failsafe_limit, Some(THEIR_FAILSAFE_LIMIT));
     assert_eq!(ids.failsafe_duration, Some(THEIR_FAILSAFE_DURATION));
     assert_failsafe_lands_on_their_keys(&mut pair);
@@ -892,16 +899,12 @@ fn next_limit_write_names_the_subscription_grace() {
     let device = pair.device();
     // Stated up front: they must wait behind the held opening write.
     // 023-guard-owns-failsafe/SR-031
-    pair.guard
-        .require_failsafe(
-            &device,
-            limitation::Failsafe::new(4_200, Duration::from_secs(2 * 3_600)),
-        )
-        .expect("valid failsafe values");
+    // The guard writes its own failsafe values; none is stated per device.
     pair.commission();
-    assert!(pair.guard.is_ready(&device));
+    assert!(pair.guard.is_ready(&device, lpc::DIRECTION));
     assert_eq!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, lpc::DIRECTION, pair.now),
         NextWrite::Held {
             until: attached + Duration::from_secs(10),
             by: Hold::SubscriptionGrace,
@@ -912,10 +915,15 @@ fn next_limit_write_names_the_subscription_grace() {
         limit: NextWrite::AwaitingLimit,
         duration_minimum: NextWrite::AwaitingLimit,
     };
-    assert_eq!(pair.guard.next_failsafe_write(&device, pair.now), waiting);
+    assert_eq!(
+        pair.guard
+            .next_failsafe_write(&device, lpc::DIRECTION, pair.now),
+        waiting
+    );
     pair.advance(Duration::from_secs(10) - Duration::from_millis(1));
     assert!(matches!(
-        pair.guard.next_limit_write(&device, pair.now),
+        pair.guard
+            .next_limit_write(&device, lpc::DIRECTION, pair.now),
         NextWrite::Held { .. }
     ));
     let failsafe_answers = |pair: &Foreign| {
@@ -937,13 +945,15 @@ fn next_limit_write_names_the_subscription_grace() {
     );
     assert!(
         matches!(
-            pair.guard.next_limit_write(&device, pair.now),
+            pair.guard
+                .next_limit_write(&device, lpc::DIRECTION, pair.now),
             NextWrite::Idle | NextWrite::AwaitingAnswer
         ),
         "the opening write left at the end of the grace"
     );
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, lpc::DIRECTION, pair.now),
         NextFailsafeWrite {
             limit: NextWrite::Idle,
             duration_minimum: NextWrite::Idle,
@@ -959,26 +969,26 @@ fn next_limit_write_names_the_subscription_grace() {
 fn next_failsafe_write_waits_for_the_limit_again_after_a_reconnection() {
     let mut pair = Foreign::new(their_limit_descriptions());
     let device = pair.device();
-    pair.guard
-        .require_failsafe(
-            &device,
-            limitation::Failsafe::new(4_200, Duration::from_secs(2 * 3_600)),
-        )
-        .expect("valid failsafe values");
+    // The guard writes its own failsafe values; none is stated per device.
     pair.commission();
     pair.advance(Duration::from_secs(10));
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now).limit,
+        pair.guard
+            .next_failsafe_write(&device, lpc::DIRECTION, pair.now)
+            .limit,
         NextWrite::Idle,
         "in force after the first session's limit"
     );
 
     let peer = pair.guard.peers().next().unwrap().clone();
-    pair.guard.attach(&mut pair.guard_engine, peer, pair.now);
+    pair.guard
+        .attach(&mut pair.guard_engine, peer, pair.now)
+        .expect("a direction the guard serves");
     pair.settle();
-    assert!(pair.guard.is_ready(&device));
+    assert!(pair.guard.is_ready(&device, lpc::DIRECTION));
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, lpc::DIRECTION, pair.now),
         NextFailsafeWrite {
             limit: NextWrite::AwaitingLimit,
             duration_minimum: NextWrite::AwaitingLimit,
@@ -986,7 +996,8 @@ fn next_failsafe_write_waits_for_the_limit_again_after_a_reconnection() {
     );
     assert!(
         !matches!(
-            pair.guard.next_limit_write(&device, pair.now),
+            pair.guard
+                .next_limit_write(&device, lpc::DIRECTION, pair.now),
             NextWrite::AwaitingLimit | NextWrite::Refused
         ),
         "never a limit's answer"
@@ -1001,23 +1012,20 @@ fn next_failsafe_write_says_not_ready_without_the_key() {
     let configuration = pair.them.device().address_of(&[1], 2);
     set(&mut pair.them, &configuration, their_other_keys_only());
     let device = pair.device();
-    pair.guard
-        .require_failsafe(
-            &device,
-            limitation::Failsafe::new(4_200, Duration::from_secs(2 * 3_600)),
-        )
-        .expect("valid failsafe values");
+    // The guard writes its own failsafe values; none is stated per device.
     pair.commission();
     pair.advance(Duration::from_secs(10));
     assert!(
         matches!(
-            pair.guard.next_limit_write(&device, pair.now),
+            pair.guard
+                .next_limit_write(&device, lpc::DIRECTION, pair.now),
             NextWrite::Idle | NextWrite::AwaitingAnswer
         ),
         "the limit went out"
     );
     assert_eq!(
-        pair.guard.next_failsafe_write(&device, pair.now),
+        pair.guard
+            .next_failsafe_write(&device, lpc::DIRECTION, pair.now),
         NextFailsafeWrite {
             limit: NextWrite::NotReady,
             duration_minimum: NextWrite::NotReady,

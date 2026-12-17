@@ -130,7 +130,7 @@ applied and acknowledged to the wrong value.
 For an LPC or LPP write, the guard also reads the current limit list on the same feature.
 It joins by `limitId` to verify that the matched entry is writable. A custom controller
 can perform the same check with `limitation::resolve_writable_limit`.
-`EnergyGuardActor::is_ready` reports whether the target is commissioned.
+`EnergyGuardActor::is_ready(&device, direction)` reports whether the target is commissioned.
 See [Commissioning a writable limit](@/docs/limitation.md#commissioning-a-writable-limit).
 
 ## What is implemented

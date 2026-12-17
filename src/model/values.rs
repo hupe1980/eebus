@@ -574,7 +574,7 @@ macro_rules! whole_into_scaled {
 }
 whole_into_scaled!(i8, i16, i32, i64, u8, u16, u32);
 
-/// The decimals a float keeps on its way to an exact value (D110).
+/// The decimals a float keeps on its way to an exact value.
 const FLOAT_DECIMALS: u8 = 3;
 
 impl IntoScaled for f64 {

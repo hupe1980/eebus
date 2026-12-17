@@ -45,7 +45,8 @@ pub use state::*;
 /// Both state machines use nonnegative magnitudes. The direction determines the active
 /// limit’s wire sign (§2.8.1: ≥ 0 for LPC, ≤ 0 for LPP), its description, and the failsafe
 /// configuration key. See [Sign conventions](crate#sign-conventions).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Direction {
     /// Limitation of Power Consumption: how much the device may draw.
     ///
@@ -134,7 +135,20 @@ impl Direction {
     }
 }
 
+impl core::fmt::Display for Direction {
+    /// `consumption` or `production`, as an operator's log line says it.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Consumption => "consumption",
+            Self::Production => "production",
+        })
+    }
+}
+
 impl Direction {
+    /// Both directions, consumption first.
+    pub const ALL: [Self; 2] = [Self::Consumption, Self::Production];
+
     /// The prefix runtime signals are named with: `lpc` or `lpp`.
     ///
     /// The abbreviation the test specification uses, lowercased, which is what the

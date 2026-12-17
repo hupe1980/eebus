@@ -16,17 +16,39 @@ use eebus::spine::{Engine, LocalDevice, LocalEntity, LocalFeature, SpineEvent, n
 use eebus::usecases::descriptor::UseCaseDescriptor;
 use eebus::usecases::limitation::{
     self, ControllableSystem, ControllableSystemActor, CsConfig, CsEvent, CsFeatures, Direction,
-    EnergyGuardActor, GuardEvent, LimitWrite, LocalDecision,
+    EnergyGuardActor, FailsafeValues, GuardEvent, LimitWrite, LocalDecision,
 };
 use eebus::usecases::monitoring::{Measurand, MonitoredUnit, Quantity, Readings};
 use eebus::usecases::{lpc, lpp};
 use eebus::usecases::{mgcp, mpc};
 
 pub const FAILSAFE_WATTS: f64 = 4_200.0;
+pub const FAILSAFE_DURATION: Duration = Duration::from_secs(2 * 3_600);
+
+/// A per-device override of one direction's failsafe values.
+pub fn values(direction: Direction, failsafe: limitation::Failsafe) -> FailsafeValues {
+    let values = FailsafeValues::new(failsafe.duration_minimum);
+    match direction {
+        Direction::Consumption => values.consumption(failsafe.limit),
+        Direction::Production => values.production(failsafe.limit),
+    }
+}
+
+/// The failsafe values a test control box states for one direction: what the household
+/// end already holds, so a test that is not about them sees them accepted unchanged.
+pub fn failsafe(direction: Direction) -> FailsafeValues {
+    let values = FailsafeValues::new(FAILSAFE_DURATION);
+    match direction {
+        Direction::Consumption => values.consumption(FAILSAFE_WATTS),
+        Direction::Production => values.production(FAILSAFE_WATTS),
+    }
+}
 pub const NOMINAL_MAX_WATTS: f64 = 11_000.0;
 
 /// A control box and a heat pump, each driven by its own actor.
 pub struct Pair {
+    /// Which of the two use cases the pair plays.
+    pub direction: Direction,
     pub guard_engine: Engine,
     pub guard: EnergyGuardActor,
     pub pump_engine: Engine,
@@ -100,7 +122,8 @@ impl Pair {
         let guard_diagnosis = guard_device.address_of(&[1], 2);
         let mut guard_engine = Engine::new(guard_device);
         guard_engine.add_use_case([1], 1, guard_role);
-        let guard = EnergyGuardActor::new(direction, client, guard_diagnosis, now);
+        let guard = EnergyGuardActor::new(client, guard_diagnosis, failsafe(direction), now)
+            .expect("valid failsafe values");
 
         let mut pump_device = LocalDevice::new("i:67890", name, device_type).unwrap();
         pump_device
@@ -140,6 +163,7 @@ impl Pair {
         .install(&mut pump_engine, now);
 
         Self {
+            direction,
             guard_engine,
             guard,
             pump_engine,
@@ -174,7 +198,7 @@ impl Pair {
         // not anybody has asked for a limit.
         let device = self.pump_engine.device().address().clone();
         let remote = self.guard_engine.peer(&device).expect("the heat pump");
-        limitation::locate(remote, self.guard.direction()).expect("a Controllable System");
+        limitation::locate(remote, self.direction).expect("a Controllable System");
         self.settle();
     }
 
@@ -214,13 +238,11 @@ impl Pair {
             let events: Vec<SpineEvent> =
                 core::iter::from_fn(|| self.guard_engine.poll_event()).collect();
             for event in &events {
-                if let Some(report) =
-                    self.guard
-                        .handle_event(&mut self.guard_engine, event, self.now)
-                {
-                    self.reports.push(report);
-                    moved = true;
-                }
+                let reports = self
+                    .guard
+                    .handle_event(&mut self.guard_engine, event, self.now);
+                moved |= !reports.is_empty();
+                self.reports.extend(reports);
             }
             if !moved {
                 return;

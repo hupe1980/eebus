@@ -8,15 +8,18 @@ status = "Rust 1.88+ · MIT or Apache-2.0"
 
 hero_code = """
 ```rust
-// Cap a 10 kW inverter at 40% of rated output.
-let mut guard = EnergyGuardActor::new(lpp::DIRECTION, client, diagnosis, now);
-guard.require(&inverter, Some(LimitWrite::active(4_000)))?;
+// One control box, both directions, failsafe values for each.
+let failsafe = FailsafeValues::new(Duration::from_secs(2 * 3_600))
+    .consumption(4_200)
+    .production(0);
+let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, now)?;
 
-// Once commissioned, the guard writes −4,000 W over SPINE.
-if let Some(GuardEvent::LimitAccepted { limit, request, .. }) =
-    guard.handle_event(&mut engine, &event, now)
-{
-    println!("Write {} accepted: {limit}", request.get()); // "4000 W"
+// Cap a 10 kW inverter at 40% of rated output: −4,000 W over SPINE.
+guard.require(&inverter, Direction::Production, Some(LimitWrite::active(4_000)))?;
+for event in guard.handle_event(&mut engine, &event, now) {
+    if let GuardEvent::LimitAccepted { direction, limit, .. } = event {
+        println!("{direction} {limit} accepted"); // "production 4000 W accepted"
+    }
 }
 ```
 """
@@ -39,8 +42,8 @@ title = "Embedded or networked"
 body = "Drive SHIP and SPINE with your own clock and transport, or use the Tokio runtime for TLS, WebSocket and mDNS. CI runs the core on a Cortex-M4F."
 
 [[extra.features]]
-title = "Application-controlled limits"
-body = "State the limit and the failsafe values. The Energy Guard writes them in the order the implementation guide requires and says when each goes out. The appliance applies its local policy and acknowledges."
+title = "A § 14a control box in one type"
+body = "One Energy Guard limits consumption and feed-in under one heartbeat, and cannot be built without failsafe values. It writes in the order the implementation guide requires and says when each write goes out."
 
 [[extra.features]]
 title = "Exact power, one sign rule"
@@ -48,7 +51,27 @@ body = "Limits and battery setpoints keep the exact value from the wire. One tab
 
 [[extra.features]]
 title = "Measured conformance"
-body = "Library tests exercise 189 of 203 abstract test cases for the grid use cases. A device harness covers procedures such as power cycling and factory reset."
+body = "Library tests exercise 189 of 203 abstract test cases for the grid use cases. CI exchanges LPC and LPP limits with eebus-go in both roles."
+
+[[extra.faq]]
+q = "Does eebus implement the § 14a EnWG control box (Steuerbox)?"
+a = "Yes. The Energy Guard of LPC and LPP limits consumption and feed-in with mandatory failsafe values, as the VDE FNN Hinweis on the control box's interfaces requires. The appliance side, the Controllable System, is included."
+
+[[extra.faq]]
+q = "Is eebus EEBUS-certified?"
+a = "No. It drives 189 of 203 abstract test cases of LPC, LPP, MPC and MGCP and is tested against eebus-go, but no test lab has run it. The [Status](@/docs/status.md) page lists what is proven."
+
+[[extra.faq]]
+q = "Does eebus work with eebus-go?"
+a = "Yes. CI runs eebus-go at a pinned revision and exchanges LPC and LPP limits and failsafe values in both roles, over TLS."
+
+[[extra.faq]]
+q = "Can eebus run on a microcontroller?"
+a = "Yes. The protocol core is `no_std` with `alloc`, and CI runs it on a Cortex-M4F under QEMU. Sockets, TLS and mDNS are optional features."
+
+[[extra.faq]]
+q = "Which EEBUS use cases does eebus support?"
+a = "28, each with both actors: LPC and LPP, MPC and MGCP, and the e-mobility, inverter, battery and heat-pump use cases. See [Use cases](@/docs/use-cases.md)."
 
 +++
 

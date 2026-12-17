@@ -6,11 +6,11 @@ exclude = ["fuzz"]
 
 [package]
 name = "eebus"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Unofficial EEBUS in Rust: SHIP, SPINE and both actors of 28 use cases, including LPC/LPP for §14a EnWG. Sans-IO; the no_std core runs on Cortex-M."
+description = "Unofficial EEBUS in Rust: SHIP, SPINE and both actors of 28 use cases, including LPC/LPP for § 14a EnWG control boxes (Steuerbox) and appliances. Sans-IO; the no_std core runs on Cortex-M."
 repository = "https://github.com/hupe1980/eebus"
 homepage = "https://hupe1980.github.io/eebus"
 documentation = "https://docs.rs/eebus"
@@ -70,7 +70,7 @@ tokio = { version = "1.53.3", default-features = false, features = ["net", "rt",
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"], optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
-mdns-sd = { version = "0.22.1", default-features = false, optional = true }
+mdns-sd = { version = "0.23.0", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }

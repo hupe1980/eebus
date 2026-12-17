@@ -4,6 +4,62 @@ Notable changes to `eebus`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/), with the usual pre-1.0 caveat that a minor bump may break.
 
+## [0.19.0] — 2026-12-18
+
+### Added
+
+- **One Energy Guard serves LPC and LPP.** A § 14a control box is one `EnergyGuardActor`
+  with one heartbeat; it serves each direction it has failsafe values for.
+- **`FailsafeValues`**: `FailsafeValues::new(two_hours).consumption(4_200).production(0)`.
+  The guard is built from them and writes them to every device it attaches. In the prelude.
+- LPC and LPP share the failsafe duration key ([LPP-TS-041]); on one entity, consumption
+  writes it once.
+- `RequireError` and `NotServed`: a requirement for a direction the guard does not serve is
+  refused.
+- Every `GuardEvent` and `LimitRecord` names its direction. `GuardEvent::device()`,
+  `direction()`; `Direction` gains `Display`, `Serialize`, `Deserialize` and `ALL`.
+- `tests/steuerbox.rs`: a control box in front of a heat pump and an inverter, following the
+  VDE FNN Hinweis on the control box's interfaces.
+- `examples/steuerbox.rs` speaks LPC and LPP: `--feed-in-limit`, `--failsafe`,
+  `--failsafe-feed-in`, `--failsafe-hours`.
+- The `eebus-go` interop suite covers LPC and LPP in both roles, failsafe values included.
+- A Status page: what is proven, and what is not.
+
+### Changed
+
+- **Breaking:**
+
+  | | 0.18 | 0.19 |
+  |---|---|---|
+  | `EnergyGuardActor::new` | `(direction, client, diagnosis, now) -> Self` | `(client, diagnosis, FailsafeValues, now) -> Result<Self, InvalidFailsafe>` |
+  | `EnergyGuardActor::direction()` | one direction | `serves(direction)`, `directions()`, `failsafe()` |
+  | `require` | `(&device, limit) -> Result<(), InvalidLimit>` | `(&device, direction, limit) -> Result<(), RequireError>` |
+  | `require_all` | `(limit)` | `(direction, limit)` |
+  | `require_failsafe` | `(&device, Failsafe)` | `(&device, FailsafeValues)`; a direction it leaves out keeps the guard's value |
+  | `is_ready`, `applied_limit`, `peer_ids`, `nominal_max`, `applied_failsafe`, `next_limit_write`, `next_failsafe_write` | `(&device, …)` | `(&device, direction, …)` |
+  | `deferred_requirements()` | `(device, limit)` | `(device, direction, limit)` |
+  | `handle_event` | `Option<GuardEvent>` | `Vec<GuardEvent>` |
+  | `attach` | `()` | `Result<(), NotServed>` |
+  | `GuardEvent::*` | `{ device, … }` | `{ device, direction, … }` |
+  | `ControllableSystemPeer` | `{ device, … }` | `{ device, direction, … }` |
+  | `LimitRecord::new`, `LimitRecord::unreadable` | `(at, request, …)` | `(at, direction, request, …)`; `LimitRecord::direction` |
+  | `InvalidFailsafe::Limit` | `Limit(value)` | `Limit { direction, value }`; new `NoDirection`, `NotServed` |
+  | `Failsafe::check` | validates one pair | removed: `FailsafeValues::check` |
+
+- ⚠️ **Silent:** every commissioned device receives the guard's failsafe values, without a
+  `require_failsafe`. An override stated after commissioning waits out IG §2.10.
+- ⚠️ **Silent:** on an entity that plays both directions, production no longer writes the
+  failsafe duration key.
+- `mdns-sd` 0.23.0.
+
+### Fixed
+
+- ⚠️ **Silent:** writes to one feature of a peer go one at a time. Upstream `eebus-go` 0.8
+  devices that play LPC and LPP on one entity timed out the first of two concurrent writes
+  (spine-go #136).
+- ⚠️ **Silent:** a household that goes silent before its first heartbeat is reported as
+  `PeerHeartbeatLost` after 120 s (FNN Hinweis §5.2).
+
 ## [0.18.0] — 2026-12-13
 
 ### Added
@@ -2023,6 +2079,7 @@ that the code did not keep.
 First tagged version. SHIP transport, SPINE model and engine, the Tokio runtime, and six
 use cases: LPC, LPP, MPC, MGCP, EVSECC and OPEV.
 
+[0.19.0]: https://github.com/hupe1980/eebus/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/hupe1980/eebus/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/hupe1980/eebus/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/hupe1980/eebus/compare/v0.15.0...v0.16.0
