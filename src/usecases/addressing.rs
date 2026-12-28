@@ -186,11 +186,9 @@ impl ParameterIds {
                 scope: entry.scope_type.clone(),
                 phases: entry.ac_measured_phases.clone(),
             };
-            match self
-                .known
-                .iter_mut()
-                .find(|known| known.parameter == parameter)
-            {
+            match self.known.iter_mut().find(|known| {
+                known.parameter == parameter && known.connection == entry.electrical_connection_id
+            }) {
                 Some(stored) => *stored = found,
                 None => self.known.push(found),
             }
@@ -235,11 +233,14 @@ impl ParameterIds {
         &self,
         measurement: MeasurementId,
     ) -> Option<&ElectricalConnectionPhaseName> {
+        self.of_measurement(measurement)?.phases.as_ref()
+    }
+
+    /// The parameter tied to a `measurementId`.
+    pub fn of_measurement(&self, measurement: MeasurementId) -> Option<&Parameter> {
         self.known
             .iter()
-            .find(|known| known.measurement == Some(measurement))?
-            .phases
-            .as_ref()
+            .find(|known| known.measurement == Some(measurement))
     }
 
     /// Whether any description has arrived.

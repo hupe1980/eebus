@@ -47,7 +47,22 @@ fn every_exchanged_entry_type_is_identified_as_the_specification_says() {
     identity!(LoadControlLimitConstraintsData, ["limit_id"], "PRIMARY");
 
     // MPC/MGCP/EVCEM/EVSOC/MDT — the measurement layer.
-    identity!(MeasurementData, ["measurement_id"], "PRIMARY");
+    identity!(
+        MeasurementData,
+        ["measurement_id", "value_type"],
+        "§4.3.16.4.3: PRIMARY + SUB — 'there can be multiple measurementData entries with \
+         different valueTypes for the same measurementId'"
+    );
+    identity!(
+        MeasurementSeriesData,
+        ["measurement_id", "timestamp", "value_type"],
+        "§4.3.16.5: the history function, where the timestamp SHALL be a SUB IDENTIFIER"
+    );
+    identity!(
+        SupplyConditionData,
+        ["condition_id", "timestamp"],
+        "PRIMARY + SUB: one condition's events over time"
+    );
     identity!(MeasurementDescriptionData, ["measurement_id"], "PRIMARY");
     identity!(MeasurementConstraintsData, ["measurement_id"], "PRIMARY");
     identity!(
@@ -140,6 +155,49 @@ fn every_exchanged_entry_type_is_identified_as_the_specification_says() {
     );
 }
 
+/// An average must not overwrite the value it is the average of.
+///
+/// `valueType` tells the facets of one measurand apart, and absent it means `value`: a
+/// server that sends the plain value without naming it is updating the same entry as one
+/// that does.
+#[test]
+fn a_measurement_is_told_apart_by_its_value_type() {
+    use eebus::model::{
+        MeasurementData, MeasurementId, MeasurementListData, MeasurementValueType, ScaledNumber,
+    };
+
+    let entry = |value_type: Option<MeasurementValueType>, value: i64| MeasurementData {
+        measurement_id: Some(MeasurementId(1)),
+        value_type,
+        value: Some(ScaledNumber::new(value, 0)),
+        ..Default::default()
+    };
+    let list = |items| MeasurementListData {
+        measurement_data: Some(items),
+    };
+
+    let mut stored = list(vec![entry(None, 100)]);
+    let average = Some(MeasurementValueType::AverageValue);
+    eebus::model::rfe::apply_partial(&mut stored, list(vec![entry(average.clone(), 80)]));
+    eebus::model::rfe::apply_partial(
+        &mut stored,
+        list(vec![entry(Some(MeasurementValueType::Value), 110)]),
+    );
+
+    let held = stored.measurement_data.unwrap();
+    let values: Vec<_> = held
+        .iter()
+        .map(|e| (e.value_type.clone(), e.value.unwrap().to_f64()))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (Some(MeasurementValueType::Value), Some(110.0)),
+            (average, Some(80.0)),
+        ]
+    );
+}
+
 /// A FOREIGN identifier that changes must not split the list it is in.
 ///
 /// The concrete failure the rule above prevents, over the function it actually bites on: a
@@ -216,18 +274,16 @@ fn a_setpoint_description_that_links_to_nothing_is_still_addressable() {
 /// the first starts merging where it used to replace.
 #[test]
 fn the_set_of_functions_that_merge_entry_by_entry_is_the_reviewed_one() {
-    let mut mergeable: Vec<&str> = Vec::new();
-    let mut replaced: Vec<&str> = Vec::new();
-    for key in CmdData::KEYS {
-        let Some(empty) = CmdData::empty(key) else {
-            continue;
-        };
-        if empty.is_mergeable_list() {
-            mergeable.push(key);
-        } else if key.ends_with("ListData") || key.ends_with("Data") {
-            replaced.push(key);
-        }
-    }
+    // The generated choice marks each alternative `list` or `plain`, and that mark is what
+    // the merge is compiled from.
+    let marked = |kind: &str| -> Vec<&str> {
+        include_str!("../src/model/generated/command_frame.rs")
+            .lines()
+            .filter(|line| line.contains(" => "))
+            .filter_map(|line| line.trim().strip_prefix(kind)?.split('"').nth(1))
+            .collect()
+    };
+    let (mergeable, replaced) = (marked("list "), marked("plain "));
 
     // The functions this crate's nineteen use cases exchange are all in the first list.
     for key in [

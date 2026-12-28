@@ -9,7 +9,7 @@
 {%- set_global canonical = config.base_url -%}
 {%- set_global og_type = "website" -%}
 {%- if page -%}
-  {%- set_global page_title = page.title -%}
+  {%- set_global page_title = page.extra.seo_title | default(value=page.title) -%}
   {%- set_global page_desc = page.description | default(value=config.description) -%}
   {%- set_global canonical = page.permalink -%}
   {%- set_global og_type = "article" -%}

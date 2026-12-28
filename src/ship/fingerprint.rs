@@ -123,7 +123,8 @@ impl serde::Serialize for Fingerprint {
 
 impl<'de> serde::Deserialize<'de> for Fingerprint {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = <&str as serde::Deserialize>::deserialize(deserializer)?;
+        // Owned, because a borrowed `&str` is something only some formats can lend.
+        let s = <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
         s.parse().map_err(serde::de::Error::custom)
     }
 }
@@ -166,6 +167,11 @@ mod tests {
         assert_eq!(json, alloc::format!("\"{DEV_A}\""));
         assert_eq!(
             serde_json::from_str::<Fingerprint>(&json).unwrap(),
+            fingerprint
+        );
+        let value = serde_json::to_value(fingerprint).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Fingerprint>(value).unwrap(),
             fingerprint
         );
     }

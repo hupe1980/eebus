@@ -6,11 +6,12 @@ exclude = ["fuzz"]
 
 [package]
 name = "eebus"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Unofficial EEBUS in Rust: SHIP, SPINE and both actors of 28 use cases, including LPC/LPP for § 14a EnWG control boxes (Steuerbox) and appliances. Sans-IO; the no_std core runs on Cortex-M."
+authors = ["hupe1980"]
 repository = "https://github.com/hupe1980/eebus"
 homepage = "https://hupe1980.github.io/eebus"
 documentation = "https://docs.rs/eebus"
@@ -42,8 +43,8 @@ aws-lc-rs = ["rustls?/aws_lc_rs", "tokio-rustls?/aws_lc_rs", "rcgen?/aws_lc_rs"]
 # Certificates: making, storing and restoring a node's own, and reading a peer's SKI out of one.
 # Needs a provider: `--features cert,ring` or `--features cert,aws-lc-rs`.
 cert = ["std", "dep:rcgen", "dep:x509-parser", "dep:sha1", "dep:sha2", "dep:time", "dep:pem"]
-# TLS 1.2 as SHIP §9 mandates, with the trust decision deferred to the SHIP handshake.
-tls = ["cert", "dep:rustls"]
+# TLS 1.2 as SHIP §9 mandates, the CBC suite included; the SHIP handshake decides on trust.
+tls = ["cert", "dep:rustls", "dep:aes", "dep:cbc", "dep:hmac", "dep:subtle"]
 # Sockets: TCP, TLS and WebSocket on Tokio, driving the sans-IO cores.
 runtime = ["tls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:futures-util"]
 # mDNS-SD: announcing `_ship._tcp` and finding the peers that announce it.
@@ -58,7 +59,11 @@ serde = { version = "1", default-features = false, features = ["derive", "alloc"
 serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "raw_value"] }
 thiserror = { version = "2", default-features = false }
 hmac = { version = "0.12", default-features = false, optional = true }
-sha2 = { version = "0.10", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false, features = ["compress"], optional = true }
+# The record protection of the CBC suite SHIP mandates and `rustls` does not implement.
+aes = { version = "0.8", default-features = false, features = ["zeroize"], optional = true }
+cbc = { version = "0.1", default-features = false, features = ["zeroize"], optional = true }
+subtle = { version = "2", default-features = false, optional = true }
 # No provider here: `crypto` comes with whichever of `ring`/`aws_lc_rs` the consumer picks.
 rcgen = { version = "0.14", default-features = false, features = ["pem"], optional = true }
 pem = { version = "4", default-features = false, features = ["std"], optional = true }
@@ -74,6 +79,7 @@ mdns-sd = { version = "0.23.0", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+rustls = { version = "0.23.46", default-features = false }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1.37", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }
 
@@ -83,6 +89,11 @@ tokio = { version = "1.37", features = ["rt-multi-thread", "macros", "net", "tim
 [[test]]
 name = "interop"
 required-features = ["interop", "runtime", "ring"]
+
+# The same opt-in for the suite that needs an `openssl` binary.
+[[test]]
+name = "interop_tls"
+required-features = ["interop", "tls"]
 
 # The sans-IO example needs nothing; the networked one needs a socket.
 [[example]]

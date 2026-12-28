@@ -130,7 +130,7 @@ fn heartbeat_notification() {
     assert_eq!(to_json(&dg).unwrap(), json);
 }
 
-/// `TC_SPINE_COMP_003` / `TC_SPINE_RTS_004`: unknown elements are ignored, not fatal.
+/// Unknown elements are ignored, not fatal.
 #[test]
 fn unknown_elements_are_ignored() {
     let json = concat!(

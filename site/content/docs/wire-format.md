@@ -1,8 +1,9 @@
 +++
 title = "The wire format"
-description = "EEBUS JSON-UTF8 explained: why every sequence is an array of single-key objects, and how the codec encodes it directly through serde in one pass."
+description = "EEBUS JSON-UTF8 explained: why every sequence is an array of single-key objects, how scaled numbers and times are written, and how the codec reads them."
 weight = 40
 [extra]
+seo_title = "EEBUS JSON wire format: SHIP § 11.4 explained"
 group = "Foundations"
 +++
 
@@ -57,9 +58,12 @@ assert_eq!(to_json(&datagram)?, message);   // byte for byte
 ## Numbers that are not floats
 
 SPINE carries physical quantities as a `ScaledNumber`: an integer `number` and a power-of-ten
-`scale`. 4200 W is `{"number": 42, "scale": 2}`. There is no floating point on the wire,
-so a limit round-trips exactly. The rules:
+`scale`. 4200 W is `{"number": 42, "scale": 2}`. No floating-point type takes part, so a
+limit round-trips exactly. The rules:
 
+* **A whole number may arrive written as a float.** Some peers print a large integer as
+  `9.00719925474099e+15`. An integer element accepts such a token when it is exactly whole
+  and fits, digit for digit; `4200.5` is refused.
 * **`scale` is always sent.** The SPINE implementation guide §3.2.1 erratum says so, and
   a peer that assumes a missing scale means zero will be wrong by orders of magnitude.
 * **A partial update merges into the stored value.** Send a `scaledNumber` carrying only

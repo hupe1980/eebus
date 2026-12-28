@@ -25,6 +25,8 @@ pub use discovery::*;
 mod engine;
 pub use engine::*;
 
+mod exchange;
+
 mod heartbeat;
 pub use heartbeat::*;
 

@@ -27,7 +27,8 @@ fn limited_system() -> ControllableSystem {
     let mut cs = ControllableSystem::new(
         CsConfig::new(4_200.0, secs(2 * 3_600)).with_nominal_max(11_000.0),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     cs.on_heartbeat(secs(10));
     cs.on_limit_write(
         &LimitWrite::active_for(3_000.0, secs(600)),
@@ -91,7 +92,8 @@ fn the_state_is_reported_in_the_specifications_own_words() {
 /// set would record a device limited to zero watts, which is the opposite of unlimited.
 #[test]
 fn an_unset_value_is_not_reported_as_zero() {
-    let cs = ControllableSystem::new(CsConfig::new(4_200.0, secs(2 * 3_600)), Duration::ZERO);
+    let cs =
+        ControllableSystem::new(CsConfig::new(4_200.0, secs(2 * 3_600)), Duration::ZERO).unwrap();
     let signals = cs.signals(lpc::DIRECTION);
 
     assert!(signals.get("lpc:limit").is_some_and(SignalValue::is_absent));
@@ -141,7 +143,8 @@ fn only_the_nominal_maximum_this_actor_may_publish_is_reported() {
             .with_nominal_max(11_000.0)
             .with_contractual_max(30_000.0),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     let signals = appliance.signals(lpc::DIRECTION);
     assert_eq!(
         signals.get("lpc:nominalMax").and_then(SignalValue::as_f64),
@@ -159,7 +162,8 @@ fn only_the_nominal_maximum_this_actor_may_publish_is_reported() {
             .with_contractual_max(30_000.0)
             .on_cem(),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     let signals = manager.signals(lpc::DIRECTION);
     assert!(
         signals

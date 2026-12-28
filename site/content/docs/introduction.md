@@ -1,8 +1,9 @@
 +++
 title = "What EEBUS is"
-description = "EEBUS explained from the ground up: the actors, the four-layer stack of SHIP and SPINE, and why §14a EnWG made the grid use cases certifiable in 2026."
+description = "EEBUS connects heat pumps, wallboxes, batteries and inverters with energy managers and the grid. The actors, the SHIP and SPINE layers, and § 14a EnWG."
 weight = 10
 [extra]
+seo_title = "What is EEBUS? SHIP, SPINE and use cases explained"
 group = "Start"
 +++
 

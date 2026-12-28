@@ -15,7 +15,7 @@ const SPINE_TYPES: usize = 830;
 const SHIP_TYPES: usize = 47;
 
 /// Functions the Restricted Function Exchange table covers.
-const RESTRICTED_FUNCTIONS: usize = 141;
+const RESTRICTED_FUNCTIONS: usize = 125;
 
 /// Where each count is quoted, so a failure says what to edit.
 const QUOTED_IN: &str = "README.md, src/lib.rs, site/content/_index.md, \

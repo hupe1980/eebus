@@ -24,7 +24,7 @@ use eebus::usecases::emobility::charging::{EvPeer, OverloadGuardActor, Purpose};
 use eebus::usecases::limitation::{ControllableSystemPeer, EnergyGuardActor, FailsafeValues};
 
 use eebus::usecases::monitoring::{MonitoredUnitPeer, MonitoringApplianceActor};
-use eebus::usecases::{cob, emobility, hvac, lpc, lpp, mgcp, mob, moi, mpc, mps, ohpcf};
+use eebus::usecases::{UnitId, cob, emobility, hvac, lpc, lpp, mgcp, mob, moi, mpc, mps, ohpcf};
 
 /// Every actor of every use case this crate describes.
 ///
@@ -553,10 +553,10 @@ fn the_ev_guard_subscribes_to_what_its_descriptor_names() {
     guard.attach(
         &mut engine,
         EvPeer {
-            device: car.address().clone(),
+            unit: UnitId::of(&car.address_of(&[1], 1)).expect("a whole address"),
             load_control: car.address_of(&[1], 1),
             electrical_connection: car.address_of(&[1], 2),
-            purpose: Purpose::OverloadProtection,
+            purposes: vec![Purpose::OverloadProtection],
         },
         Duration::ZERO,
     );

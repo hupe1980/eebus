@@ -811,13 +811,15 @@ fn emit_rfe_metadata(
         let identifiers = leading_identifiers(ctx, &item_xsd, item_def)?;
         if !identifiers.is_empty() && !is_alias(ctx, &item_xsd)? {
             impls.identified.insert(item_xsd.clone());
+            let identity = IDENTITY_BY_TABLE
+                .iter()
+                .find(|(name, _)| *name == item_xsd)
+                .map_or_else(
+                    || format!("{{ {} }}", identifiers.join(", ")),
+                    |(_, identity)| (*identity).to_string(),
+                );
             let mut text = String::new();
-            writeln!(
-                text,
-                "crate::eebus_identity!({item_rust} {{ {} }});",
-                identifiers.join(", ")
-            )
-            .unwrap();
+            writeln!(text, "crate::eebus_identity!({item_rust} {identity});").unwrap();
             bodies
                 .entry(module_of(&item_xsd))
                 .or_default()
@@ -942,8 +944,13 @@ fn emit_rfe_metadata(
                 .find(|i| i.rust_name == f.rust_name && i.rust_type == f.rust_type)
             {
                 Some(_) => matched.push(f.rust_name.clone()),
-                None => unsupported.push(format!("{}: {:?}", f.rust_name, f.wire)),
+                None => unsupported.push(f.rust_name.clone()),
             }
+        }
+        // A filter none of whose elements can be compared selects nothing this crate could
+        // serve, so the function is not announced as restrictable by it.
+        if matched.is_empty() {
+            continue;
         }
 
         let mut text = String::new();
@@ -1022,15 +1029,21 @@ fn emit_restrict_table(ctx: &Ctx<'_>, rfe: &RfeImpls) -> Result<Option<String>, 
             continue;
         }
         let wire = format!("{:?}", wire_of[variant]);
-        // Which type the filters address: a list's entry, or the data itself.
-        let target = rfe.lists.get(data_xsd).unwrap_or(data_xsd);
-        let is_list = rfe.lists.contains_key(data_xsd);
+        // Which type the filters address: an entry of an identified list, or the data
+        // itself. A list whose entries cannot be told apart is one value.
+        let entry = rfe
+            .lists
+            .get(data_xsd)
+            .filter(|entry| rfe.identified.contains(*entry));
+        let target = entry.unwrap_or(data_xsd);
 
         let selectors = {
             let name = format!("{}SelectorsType", stem(data_xsd));
-            (rfe.selectors.get(&name) == Some(target))
-                .then(|| sel_alts.get(&name))
-                .flatten()
+            let applies = match entry {
+                Some(entry) => rfe.selectors.get(&name) == Some(entry),
+                None => PART_SELECTORS.contains(&data_xsd.as_str()),
+            };
+            applies.then(|| sel_alts.get(&name)).flatten()
         };
         let elements = {
             let name = format!("{}ElementsType", stem(target));
@@ -1038,37 +1051,20 @@ fn emit_restrict_table(ctx: &Ctx<'_>, rfe: &RfeImpls) -> Result<Option<String>, 
                 .then(|| el_alts.get(&name))
                 .flatten()
         };
-
-        match (is_list, selectors, elements) {
-            // A list needs identifiers before its entries can be cut down safely.
-            (true, sel, el) if sel.is_some() || el.is_some() => {
-                if el.is_some() && !rfe.identified.contains(target) {
-                    if let Some(sel) = sel {
-                        lines.push(format!("        list {wire} {variant} sel {sel};"));
-                    }
-                    continue;
-                }
-                match (sel, el) {
-                    (Some(sel), Some(el)) => {
-                        lines.push(format!("        list {wire} {variant} sel {sel} el {el};"));
-                    }
-                    (Some(sel), None) => {
-                        lines.push(format!("        list {wire} {variant} sel {sel};"))
-                    }
-                    (None, Some(el)) => {
-                        // Elements alone on a list still needs the selector type to
-                        // exist for the generic path; without one there is nothing to
-                        // choose, so the whole list is returned element-filtered.
-                        lines.push(format!("        list {wire} {variant} el {el};"));
-                    }
-                    (None, None) => {}
-                }
-            }
-            (false, None, Some(el)) => {
-                lines.push(format!("        plain {wire} {variant} el {el};"))
-            }
-            _ => {}
+        if selectors.is_none() && elements.is_none() {
+            continue;
         }
+
+        let kind = if entry.is_some() { "list" } else { "plain" };
+        let mut line = format!("        {kind} {wire} {variant}");
+        if let Some(sel) = selectors {
+            write!(line, " sel {sel}").unwrap();
+        }
+        if let Some(el) = elements {
+            write!(line, " el {el}").unwrap();
+        }
+        line.push(';');
+        lines.push(line);
     }
 
     if lines.is_empty() {
@@ -1122,10 +1118,8 @@ fn single_repeated_item(ctx: &Ctx<'_>, def: &ComplexDef) -> Result<Option<String
 ///
 /// * `AbsoluteOrRelativeTimeType`/`timestamp`. §3.4.2.3 gives it rules of its own and the
 ///   per-function element tables mark it PRIMARY or SUB in a handful of series-shaped
-///   functions (`sensingListData`, `measurementListData`) and plain metadata everywhere
-///   else. Treating it as identity everywhere would split a list by timestamp; treating it
-///   as identity nowhere is what the functions this crate exchanges want, and is what the
-///   `identifier_classification` test pins.
+///   functions and plain metadata everywhere else, so [`IDENTITY_BY_TABLE`] names the
+///   functions it identifies an entry of.
 /// * `AddressDeviceType`/`AddressEntityType`/`AddressFeatureType`. A SPINE address is
 ///   "indivisible information" (§3.4.1), and the lists keyed by one hold it as a nested
 ///   `deviceAddress`/`featureAddress` structure rather than as leading scalars, so the
@@ -1171,6 +1165,32 @@ const IDENTIFIER_TYPES: &[(&str, &str)] = &[
     ("TimeSeriesSlotIdType", "timeSeriesSlotId"),
     ("TimeSlotIdType", "timeSlotId"),
     ("TimeTableIdType", "timeTableId"),
+];
+
+/// Entry types whose identity the element-rules tables give and the leading run misses.
+///
+/// `valueType` and `timestamp` are SUB identifiers in these tables and plain metadata in
+/// most others, so no rule over types or names finds them. A `valueType` that is absent
+/// means "value" (Resource Specification, `measurementListData`), hence the default.
+const IDENTITY_BY_TABLE: &[(&str, &str)] = &[
+    (
+        "MeasurementDataType",
+        "{ measurement_id } default { value_type: MeasurementValueType::Value }",
+    ),
+    (
+        "MeasurementSeriesDataType",
+        "{ measurement_id, timestamp } default { value_type: MeasurementValueType::Value }",
+    ),
+    ("SupplyConditionDataType", "{ condition_id, timestamp }"),
+];
+
+/// Functions that are one value and still have a selectors filter this crate applies.
+///
+/// Each has a `PartSelectors` implementation in `src/model/part_selectors.rs`.
+const PART_SELECTORS: &[&str] = &[
+    "NodeManagementDetailedDiscoveryDataType",
+    "NodeManagementUseCaseDataType",
+    "SmartEnergyManagementPsDataType",
 ];
 
 /// The leading run of elements that identify one entry of a list.

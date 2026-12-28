@@ -273,7 +273,7 @@ fn announced_addresses() -> Addresses {
 
 /// A peer approved on the command line, or by a user pressing a button.
 pub fn approve(trust: &TrustStore, store: &DeviceStore, peer: TrustedPeer) {
-    let ski = peer.ski;
+    let ski = peer.ski();
     trust.remember(peer);
     if let Err(error) = store.save_trust(trust) {
         eprintln!("could not persist the trust store: {error}");

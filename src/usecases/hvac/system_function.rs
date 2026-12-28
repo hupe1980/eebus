@@ -188,7 +188,7 @@ pub fn descriptions(functions: &[(HvacSystemFunctionId, HvacSystemFunctionType)]
 ///
 /// [`None`] for fewer than two, which §2.3.1.1 does not permit: a function with one mode
 /// cannot report a *change* of mode, which is the whole of scenario 1. Refusing here is the
-/// same choice [`setpoint::relations`](super::setpoint::relations) makes — a payload that
+/// same choice [`setpoint::relations_of`](super::setpoint::relations_of) makes — a payload that
 /// breaks the rule tells a client nothing it can act on, and it is better not to publish it.
 ///
 /// Device-wide, not per function: the modes are one list and

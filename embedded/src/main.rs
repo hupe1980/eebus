@@ -28,7 +28,7 @@ include!(concat!(env!("OUT_DIR"), "/fixtures.rs"));
 
 /// The budgets a change has to fit, in bytes (005-embedded-test-run/SR-044). A change that
 /// needs more raises the number here, in review, on purpose.
-const FLASH_BUDGET: usize = 1_700_000;
+const FLASH_BUDGET: usize = 1_750_000;
 const STATIC_RAM_BUDGET: usize = 1_024;
 const HEAP_BUDGET: usize = 72 * 1024;
 const STACK_BUDGET: usize = 8 * 1024;

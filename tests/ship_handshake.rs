@@ -175,8 +175,13 @@ fn tc_ship_hello_001_ready_hello_enters_protocol_handshake() {
         Trust::VERIFIED,
         Duration::ZERO,
     );
-    let _cmi = hs.poll_transmit();
+    assert_eq!(
+        hs.poll_transmit(),
+        None,
+        "the client speaks first (§13.4.3)"
+    );
     hs.handle_message(ShipMessage::Cmi, Duration::ZERO).unwrap();
+    assert_eq!(hs.poll_transmit(), Some(ShipMessage::Cmi));
 
     // Having seen CMI, the node announces its own readiness.
     let ShipMessage::Control(ControlMessage::ConnectionHello(hello)) =
@@ -192,8 +197,8 @@ fn tc_ship_hello_001_ready_hello_enters_protocol_handshake() {
     assert_eq!(hs.phase(), Phase::ProtocolHandshake);
 }
 
-/// `TC_SHIP_HELLO_002`: prolongation requests are accepted, and each one restarts the
-/// Wait-For-Ready-Timer by `T_hello_inc` (SHIP §13.4.4.1.3).
+/// `TC_SHIP_HELLO_002`: prolongation requests are accepted, and each one increases the
+/// Wait-For-Ready-Timer by `T_hello_inc`, on top of what is left (SHIP §13.4.4.1.3).
 #[test]
 fn tc_ship_hello_002_prolongation_requests_are_accepted() {
     let mut hs = Handshake::new(
@@ -206,7 +211,7 @@ fn tc_ship_hello_002_prolongation_requests_are_accepted() {
     hs.handle_message(ShipMessage::Cmi, Duration::ZERO).unwrap();
     drain(&mut hs);
 
-    // The peer asks us to keep waiting; we grant it three times over.
+    // Asked every 100 seconds, and granted 120 each time: 20 are left over per round.
     for round in 1..=3u32 {
         let now = Duration::from_secs(u64::from(round) * 100);
         hs.handle_message(prolongation_request(), now).unwrap();
@@ -218,25 +223,117 @@ fn tc_ship_hello_002_prolongation_requests_are_accepted() {
             panic!("expected a hello");
         };
         assert_eq!(reply.phase, Some(ConnectionHelloPhase::Pending));
-        assert_eq!(reply.waiting, Some(120_000));
+        assert_eq!(
+            reply.waiting,
+            Some(120_000 + round * 20_000),
+            "round {round}: what was left, plus T_hello_inc"
+        );
+        assert_eq!(reply.prolongation_request, None);
         assert_eq!(hs.phase(), Phase::Hello);
-
-        // Our own Wait-For-Ready-Timer restarted at `now + T_hello_inc`. It is no longer
-        // the next thing due, though: this node is still `pending`, so it is the one
-        // holding the connection up, and it has its own request to send fifteen seconds
-        // before the peer's freshly announced deadline.
         assert_eq!(
             hs.poll_timeout(),
-            Some(now + Duration::from_secs(120) - Duration::from_secs(15)),
-            "round {round}: the next wake-up is our request, ahead of the peer's deadline"
+            Some(Duration::from_secs(120 * u64::from(round + 1)))
         );
     }
+}
+
+/// The hello phase ends, whatever the peer announces and however often it asks.
+///
+/// `waiting` is a `u32` of milliseconds, forty-nine days, and SHIP puts no limit on the
+/// number of prolongations. (`029-audit-hardening/SR-025`)
+#[test]
+fn no_peer_can_hold_the_hello_phase_open_for_ever() {
+    use eebus::ship::HELLO_LIMIT;
+
+    // A peer that is ready and says it will wait forty-nine days.
+    let mut pending = in_hello(Trust::Pending);
+    pending
+        .handle_message(ready_hello(u32::MAX), Duration::ZERO)
+        .unwrap();
+    assert!(core::iter::from_fn(|| pending.poll_event()).count() > 0);
+    let mut woken = 0;
+    while pending.phase() == Phase::Hello {
+        let at = pending
+            .poll_timeout()
+            .expect("something always ends the phase");
+        assert!(at <= HELLO_LIMIT, "{at:?}");
+        pending.handle_timeout(at).unwrap();
+        woken += 1;
+        assert!(woken < 10);
+    }
+
+    // A peer that asks for more time every ten seconds.
+    let mut ready = in_hello(Trust::VERIFIED);
+    let mut now = Duration::ZERO;
+    while ready.phase() == Phase::Hello {
+        assert!(now <= HELLO_LIMIT, "still in hello after {now:?}");
+        now += Duration::from_secs(10);
+        ready.handle_timeout(now).unwrap();
+        if ready.phase() == Phase::Hello {
+            ready.handle_message(prolongation_request(), now).unwrap();
+            drain(&mut ready);
+        }
+    }
+    assert_eq!(ready.phase(), Phase::Aborted);
+}
+
+/// §13.4.4.1.3, PENDING_TIMEOUT rule 2: a prolongation request holds `phase` and
+/// `prolongationRequest`, and no other element.
+#[test]
+fn a_prolongation_request_carries_nothing_else() {
+    let mut hs = in_hello(Trust::Pending);
+    hs.handle_message(ready_hello(60_000), Duration::ZERO)
+        .unwrap();
+    let at = hs.poll_timeout().expect("the request is armed");
+    assert_eq!(at, Duration::from_secs(45), "fifteen seconds ahead");
+    hs.handle_timeout(at).unwrap();
+    assert_eq!(
+        hs.poll_transmit(),
+        Some(ShipMessage::Control(ControlMessage::ConnectionHello(
+            ConnectionHello {
+                phase: Some(ConnectionHelloPhase::Pending),
+                prolongation_request: Some(true),
+                ..Default::default()
+            }
+        )))
+    );
+}
+
+/// A person approves while the answer to a prolongation request is on its way. The answer
+/// arrives in the next phase and is not an error; a second one is.
+#[test]
+fn a_hello_that_crossed_the_approval_is_tolerated_once() {
+    let mut hs = in_hello(Trust::Pending);
+    hs.handle_message(ready_hello(60_000), Duration::ZERO)
+        .unwrap();
+    let now = Duration::from_secs(45);
+    hs.handle_timeout(now).unwrap();
+    hs.set_trust(Trust::VERIFIED, now).unwrap();
+    assert_eq!(hs.phase(), Phase::ProtocolHandshake);
+
+    hs.handle_message(ready_hello(120_000), now).unwrap();
+    assert_eq!(hs.phase(), Phase::ProtocolHandshake);
+    hs.handle_message(ready_hello(120_000), now).unwrap();
+    assert_eq!(hs.phase(), Phase::Aborted);
+}
+
+/// A key a person withdraws while the handshake is still running does not reach data
+/// exchange, whichever phase it is in.
+#[test]
+fn a_revocation_during_the_handshake_aborts_it() {
+    let mut hs = client_in_protocol_handshake();
+    hs.set_trust(Trust::Rejected, Duration::ZERO).unwrap();
+    assert_eq!(hs.phase(), Phase::Aborted);
+    assert!(
+        core::iter::from_fn(|| hs.poll_event())
+            .any(|e| e == Event::Aborted(AbortReason::TrustRejected))
+    );
 }
 
 /// The prolongation dance keeps a connection alive across a decision a person is slow to
 /// make, which is the only reason it exists (SHIP §13.4.4.1.3).
 ///
-/// The `pending` node is the one that asks, and granting a request restarts the
+/// The `pending` node is the one that asks, and granting a request extends the
 /// *granter's* timer. Get the direction wrong and the messages still look right while the
 /// exchange is inert, so this drives both sides for five times `T_hello_init`.
 #[test]
@@ -364,6 +461,16 @@ fn tc_ship_hello_003_wait_for_ready_timer_expires() {
 
     hs.handle_timeout(Duration::from_secs(120)).unwrap();
     assert_eq!(hs.phase(), Phase::Aborted);
+    assert_eq!(
+        hs.poll_transmit(),
+        Some(ShipMessage::Control(ControlMessage::ConnectionHello(
+            ConnectionHello {
+                phase: Some(ConnectionHelloPhase::Aborted),
+                ..Default::default()
+            }
+        ))),
+        "the common abort procedure sends `aborted` and no other element"
+    );
     assert!(
         core::iter::from_fn(|| hs.poll_event())
             .any(|e| e == Event::Aborted(AbortReason::Timeout(Phase::Hello)))
@@ -418,13 +525,12 @@ fn short_waiting_times_do_not_arm_a_prolongation_request() {
     hs.handle_message(ShipMessage::Cmi, Duration::ZERO).unwrap();
     drain(&mut hs);
 
-    // Announcing five seconds is below `T_hello_prolong_thr_inc`; no request is armed,
-    // and rule 2a has already retired this node's own Wait-For-Ready-Timer. Nothing is
-    // left to wake for: the peer's five seconds are its own to run down, and when they
-    // do it aborts and says so.
+    // Five seconds is below `T_hello_prolong_thr_inc`, so no request is armed, and rule 2a
+    // has retired this node's own timer. The peer gives up by itself; if it does not, this
+    // node does, fifteen seconds after it should have.
     hs.handle_message(ready_hello(5_000), Duration::ZERO)
         .unwrap();
-    assert_eq!(hs.poll_timeout(), None, "every hello timer is deactivated");
+    assert_eq!(hs.poll_timeout(), Some(Duration::from_secs(20)));
 
     // A workable announcement does arm one, fifteen seconds before the peer's deadline.
     hs.handle_message(ready_hello(120_000), Duration::ZERO)
@@ -487,29 +593,34 @@ fn tc_ship_prot_003_004_wait_timer_expires() {
     assert_eq!(hs.phase(), Phase::Aborted);
 }
 
-/// `TC_SHIP_PROT_005` and `TC_SHIP_PROT_006`: an unexpected message in the protocol
-/// handshake is refused with error 2.
+/// `TC_SHIP_PROT_005` and `TC_SHIP_PROT_006`: a second `hello` in the protocol handshake is
+/// refused with error 2, in both roles.
 #[test]
 fn tc_ship_prot_005_006_unexpected_message_is_rejected() {
-    let mut hs = client_in_protocol_handshake();
+    for role in [Role::Server, Role::Client] {
+        let mut hs = in_protocol_handshake(role);
+        hs.handle_message(ready_hello(120_000), Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            protocol_error(&mut hs),
+            Some(2),
+            "{role:?}: 2 = unexpected message"
+        );
+        assert_eq!(hs.phase(), Phase::Aborted);
+    }
+}
 
-    // A client expects `select`, not another `announceMax`.
+/// A message with the wrong `handshakeType` is a failed verification for the client, error
+/// 3 (§13.4.4.2.3, CLIENT_LISTEN_CHOICE), and not an unexpected message.
+#[test]
+fn a_selection_of_the_wrong_type_is_a_mismatch() {
+    let mut hs = client_in_protocol_handshake();
     hs.handle_message(
         handshake_message(ProtocolHandshakeType::AnnounceMax, (1, 1), &["JSON-UTF8"]),
         Duration::ZERO,
     )
     .unwrap();
-
-    let ShipMessage::Control(ControlMessage::MessageProtocolHandshakeError(err)) =
-        hs.poll_transmit().expect("error message")
-    else {
-        panic!("expected a protocol handshake error");
-    };
-    assert_eq!(
-        err.error.map(|e| e.get()),
-        Some(2),
-        "2 = unexpected message"
-    );
+    assert_eq!(protocol_error(&mut hs), Some(3), "3 = selection mismatch");
     assert_eq!(hs.phase(), Phase::Aborted);
 }
 
@@ -557,11 +668,13 @@ fn a_required_pin_is_supplied_and_verified() {
         pin: PinRequirement::Required("1234ABCD".into()),
         ..HandshakeConfig::default()
     };
-    let client = HandshakeConfig {
-        peer_pin: Some("1234ABCD".into()),
-        ..HandshakeConfig::default()
-    };
-    let mut link = Link::with_configs(client, server, Trust::VERIFIED, Trust::VERIFIED);
+    let mut link = Link::with_configs(
+        HandshakeConfig::default(),
+        server,
+        Trust::VERIFIED,
+        Trust::VERIFIED,
+    );
+    assert!(!link.a.send_pin("1234abcd", link.now), "nobody has asked");
     link.pump();
 
     assert_eq!(link.b.phase(), Phase::DataExchange, "the PIN was accepted");
@@ -576,15 +689,91 @@ fn a_wrong_pin_is_refused() {
         pin: PinRequirement::Required("1234ABCD".into()),
         ..HandshakeConfig::default()
     };
-    let client = HandshakeConfig {
-        peer_pin: Some("DEADBEEF".into()),
-        ..HandshakeConfig::default()
-    };
-    let mut link = Link::with_configs(client, server, Trust::VERIFIED, Trust::VERIFIED);
+    let mut link = Link::with_configs(
+        HandshakeConfig::default(),
+        server,
+        Trust::VERIFIED,
+        Trust::VERIFIED,
+    );
+    link.a.send_pin("DEADBEEF", link.now);
     link.pump();
 
-    assert_ne!(link.b.phase(), Phase::DataExchange);
     assert_eq!(link.b.phase(), Phase::Pin);
+    assert_eq!(
+        link.a.phase(),
+        Phase::Pin,
+        "data exchange opens on both sides or on neither"
+    );
+    let sender = link.events_a();
+    assert!(sender.contains(&Event::PinSent));
+    assert!(sender.contains(&Event::PinRejected));
+    assert!(
+        link.events_b()
+            .contains(&Event::PeerPinInvalid { attempts: 1 })
+    );
+
+    // Entered again, correctly, on the same connection.
+    assert!(link.a.send_pin("1234ABCD", link.now));
+    link.pump();
+    assert!(link.a.is_ready_for_data() && link.b.is_ready_for_data());
+}
+
+/// A person has time to type the PIN in, and an abandoned prompt does not hold the
+/// connection: rule 9 of `SME_PIN_STATE_ASK_PROCESS` allows 30 to 120 seconds.
+#[test]
+fn a_pin_nobody_enters_ends_the_handshake() {
+    use eebus::ship::PIN_WAIT;
+
+    let server = HandshakeConfig {
+        pin: PinRequirement::Required("1234ABCD".into()),
+        ..HandshakeConfig::default()
+    };
+    let mut link = Link::with_configs(
+        HandshakeConfig::default(),
+        server,
+        Trust::VERIFIED,
+        Trust::VERIFIED,
+    );
+    link.pump();
+    assert_eq!(link.a.poll_timeout(), Some(PIN_WAIT));
+    assert_eq!(link.b.poll_timeout(), Some(PIN_WAIT));
+
+    link.advance(PIN_WAIT - Duration::from_secs(1));
+    assert_eq!(link.a.phase(), Phase::Pin);
+    link.advance(Duration::from_secs(1));
+    assert_eq!(link.a.phase(), Phase::Aborted);
+    assert_eq!(link.b.phase(), Phase::Aborted);
+}
+
+/// §13.4.4.3.4: reconnecting "SHALL NOT disable or weaken the penalties".
+#[test]
+fn a_reconnection_starts_with_the_penalty_in_full() {
+    use eebus::ship::PIN_PENALTY_SHORT;
+
+    let server = HandshakeConfig {
+        pin: PinRequirement::Required("1234ABCD".into()),
+        invalid_pins: 3,
+        ..HandshakeConfig::default()
+    };
+    let mut link = Link::with_configs(
+        HandshakeConfig::default(),
+        server,
+        Trust::VERIFIED,
+        Trust::VERIFIED,
+    );
+    link.pump();
+    assert!(link.b.pin_penalty_active());
+    assert!(
+        !link.a.send_pin("1234ABCD", link.now),
+        "the peer is busy, so the PIN is held"
+    );
+
+    link.advance(PIN_PENALTY_SHORT);
+    link.pump();
+    assert!(
+        link.a.is_ready_for_data() && link.b.is_ready_for_data(),
+        "and goes out by itself once the penalty is over"
+    );
 }
 
 /// `TC_SHIP_AM_001`: an access methods request is answered with this node's SHIP ID.
@@ -735,8 +924,7 @@ fn pending_hello(waiting_ms: u32) -> ShipMessage {
 
 fn prolongation_request() -> ShipMessage {
     ShipMessage::Control(ControlMessage::ConnectionHello(ConnectionHello {
-        phase: Some(ConnectionHelloPhase::Ready),
-        waiting: Some(120_000),
+        phase: Some(ConnectionHelloPhase::Pending),
         prolongation_request: Some(true),
         ..Default::default()
     }))
@@ -766,17 +954,29 @@ fn handshake_message(
     ))
 }
 
-/// A client that has finished CMI and hello and is awaiting the server's selection.
-fn client_in_protocol_handshake() -> Handshake {
+/// A client that has exchanged CMI and announced itself.
+fn in_hello(trust: Trust) -> Handshake {
     let mut hs = Handshake::new(
         Role::Client,
+        HandshakeConfig::default(),
+        trust,
+        Duration::ZERO,
+    );
+    hs.handle_message(ShipMessage::Cmi, Duration::ZERO).unwrap();
+    drain(&mut hs);
+    assert_eq!(hs.phase(), Phase::Hello);
+    hs
+}
+
+/// A node that has finished CMI and hello, with nothing left to send.
+fn in_protocol_handshake(role: Role) -> Handshake {
+    let mut hs = Handshake::new(
+        role,
         HandshakeConfig::default(),
         Trust::VERIFIED,
         Duration::ZERO,
     );
-    let _ = hs.poll_transmit();
     hs.handle_message(ShipMessage::Cmi, Duration::ZERO).unwrap();
-    drain(&mut hs);
     hs.handle_message(ready_hello(120_000), Duration::ZERO)
         .unwrap();
     drain(&mut hs);
@@ -784,10 +984,24 @@ fn client_in_protocol_handshake() -> Handshake {
     hs
 }
 
-/// A close announcement built by hand, used to check that an unsolicited close during
-/// the handshake is honoured rather than treated as a protocol error.
+fn client_in_protocol_handshake() -> Handshake {
+    in_protocol_handshake(Role::Client)
+}
+
+/// The error code of the `messageProtocolHandshakeError` queued next.
+fn protocol_error(hs: &mut Handshake) -> Option<u8> {
+    match hs.poll_transmit() {
+        Some(ShipMessage::Control(ControlMessage::MessageProtocolHandshakeError(err))) => {
+            err.error.map(|e| e.get())
+        }
+        other => panic!("expected a protocol handshake error, got {other:?}"),
+    }
+}
+
+/// `connectionClose` belongs to data exchange (§13.4.8.1). In an earlier phase it is an
+/// unexpected message, and the phase's own abort is the answer.
 #[test]
-fn a_close_during_the_handshake_is_honoured() {
+fn a_close_before_data_exchange_is_an_unexpected_message() {
     let mut hs = client_in_protocol_handshake();
     hs.handle_message(
         ShipMessage::End(EndMessage::ConnectionClose(ConnectionClose {
@@ -797,7 +1011,43 @@ fn a_close_during_the_handshake_is_honoured() {
         Duration::ZERO,
     )
     .unwrap();
-    assert_eq!(hs.phase(), Phase::Closed);
+    assert_eq!(protocol_error(&mut hs), Some(2));
+    assert_eq!(hs.phase(), Phase::Aborted);
+}
+
+/// The peer's refusal of the protocol handshake is the end of it: nothing is sent back.
+#[test]
+fn a_protocol_handshake_error_is_not_answered() {
+    let mut server = in_protocol_handshake(Role::Server);
+    server.set_trust(Trust::Rejected, Duration::ZERO).unwrap();
+    let error = server.poll_transmit().expect("the abort message");
+
+    let mut client = client_in_protocol_handshake();
+    client.handle_message(error, Duration::ZERO).unwrap();
+    assert_eq!(client.poll_transmit(), None);
+    assert!(
+        core::iter::from_fn(|| client.poll_event())
+            .any(|e| e == Event::Aborted(AbortReason::PeerAborted))
+    );
+}
+
+/// The reason of a close reaches the application: "removed" and "restarting" call for
+/// different things.
+#[test]
+fn the_reason_of_a_close_is_reported() {
+    for reason in [
+        ConnectionCloseReason::Unspecific,
+        ConnectionCloseReason::RemovedConnection,
+    ] {
+        let mut link = Link::new(Trust::VERIFIED, Trust::VERIFIED);
+        link.pump();
+        link.a.close(reason, Duration::from_secs(1), link.now);
+        link.pump();
+        assert!(
+            link.events_b()
+                .contains(&Event::Aborted(AbortReason::PeerClosed(reason)))
+        );
+    }
 }
 
 /// SHIP §13.4.4.3.4: three invalid PINs cost fifteen seconds, six cost ninety, and while
@@ -819,20 +1069,22 @@ fn ship_13_4_4_3_4_invalid_pins_are_penalised() {
         pin: PinRequirement::Required("1234ABCD".into()),
         ..HandshakeConfig::default()
     };
+    let mut link = Link::with_configs(
+        HandshakeConfig::default(),
+        server,
+        Trust::VERIFIED,
+        Trust::VERIFIED,
+    );
     // The client guesses wrong, three times.
-    let client = HandshakeConfig {
-        peer_pin: Some("00000000".into()),
-        ..HandshakeConfig::default()
-    };
-    let mut link = Link::with_configs(client, server, Trust::VERIFIED, Trust::VERIFIED);
+    link.a.send_pin("00000000", link.now);
     link.pump();
-    assert_eq!(link.b.invalid_pin_attempts(), 1);
+    assert_eq!(link.b.invalid_pins(), 1);
 
     for _ in 0..2 {
-        link.a.send_pin("00000000");
+        link.a.send_pin("00000000", link.now);
         link.deliver_a_to_b();
     }
-    assert_eq!(link.b.invalid_pin_attempts(), 3);
+    assert_eq!(link.b.invalid_pins(), 3);
     assert!(link.b.pin_penalty_active(), "a penalty is in force");
 
     let busy = core::iter::from_fn(|| link.b.poll_transmit()).any(|message| {
@@ -845,7 +1097,7 @@ fn ship_13_4_4_3_4_invalid_pins_are_penalised() {
     assert!(busy, "the peer is told to stop trying");
 
     // A guess during the penalty is not even checked — including the right one.
-    link.a.send_pin("1234ABCD");
+    link.a.send_pin("1234ABCD", link.now);
     link.deliver_a_to_b();
     assert!(
         link.b.pin_penalty_active(),
@@ -937,13 +1189,11 @@ fn ship_12_1_3_a_certificate_update_reaches_the_peer_and_is_acknowledged() {
         })
         .expect("the hello carried the counter");
     assert_eq!(announced, keys.update_counter());
-    assert!(
-        PeerKeys::new().is_outdated_by(announced),
-        "a peer holding nothing is behind"
-    );
+    let mut peer = PeerKeys::new(original);
+    assert!(announced > peer.update_counter());
 
     // The server announces the detail over the connection the old certificate secures.
-    link.b.send_key_material(link.now);
+    link.b.send_key_material(keys.clone(), link.now);
     link.pump();
 
     let state = link
@@ -956,16 +1206,12 @@ fn ship_12_1_3_a_certificate_update_reaches_the_peer_and_is_acknowledged() {
         .expect("the client received the key material");
 
     // The client takes up the successor while the current certificate still works.
-    let mut peer = PeerKeys::new();
     let update = peer
         .apply(&state, CURVE_SECP256R1)
         .expect("a newer announcement");
-    assert!(
-        update.trust.contains(&renewed),
-        "the new key is trusted early"
-    );
-    assert!(update.trust.contains(&original), "and the old one still is");
+    assert_eq!(update.trust, [renewed], "the new key is trusted early");
     assert!(update.untrust.is_empty());
+    assert!(peer.contains(&original), "and the old one still is");
     assert_eq!(peer.update_counter(), keys.update_counter());
 
     // §12.1.3.3: the peer acknowledged, so the server does not resend.
@@ -977,8 +1223,8 @@ fn ship_12_1_3_a_certificate_update_reaches_the_peer_and_is_acknowledged() {
     let update = peer
         .apply(&keys.to_message(), CURVE_SECP256R1)
         .expect("the switch is news too");
-    assert_eq!(update.untrust, vec![original], "the retired key is dropped");
-    assert!(peer.trusted().iter().any(|(_, ski)| *ski == renewed));
+    assert_eq!(update.untrust, [original], "the retired key is dropped");
+    assert!(peer.contains(&renewed) && !peer.contains(&original));
 }
 
 /// §12.1.3.2: an unacknowledged announcement is sent again, and then given up on.
@@ -986,11 +1232,12 @@ fn ship_12_1_3_a_certificate_update_reaches_the_peer_and_is_acknowledged() {
 fn ship_12_1_3_2_an_unacknowledged_update_is_resent_then_abandoned() {
     use eebus::ship::{OwnKeys, STATE_RESPONSE_TIMEOUT, Ski};
 
+    let keys = OwnKeys::new(Ski::from_bytes([0x11; 20]));
     let mut now = Duration::ZERO;
     let mut node = Handshake::new(
         Role::Client,
         HandshakeConfig {
-            key_material: Some(OwnKeys::new(Ski::from_bytes([0x11; 20]))),
+            key_material: Some(keys.clone()),
             ..HandshakeConfig::default()
         },
         Trust::VERIFIED,
@@ -1005,7 +1252,7 @@ fn ship_12_1_3_2_an_unacknowledged_update_is_resent_then_abandoned() {
     run(&mut node, &mut peer, &mut now);
     assert!(node.is_ready_for_data());
 
-    node.send_key_material(now);
+    node.send_key_material(keys, now);
     assert!(node.key_material_outstanding());
     let _ = core::iter::from_fn(|| node.poll_transmit()).count();
 
@@ -1130,15 +1377,15 @@ fn no_secret_reaches_a_log_through_debug() {
 
     let config = HandshakeConfig {
         pin: PinRequirement::Required(PIN.into()),
-        peer_pin: Some(PEER_PIN.into()),
         ..HandshakeConfig::default()
     };
-    let handshake = Handshake::new(
+    let mut handshake = Handshake::new(
         Role::Client,
         config.clone(),
         Trust::VERIFIED,
         Duration::ZERO,
     );
+    handshake.send_pin(PEER_PIN, Duration::ZERO);
     let qr: ShipQr = format!(
         "SHIP;SKI:5555AAAAFFFF1111CCCC3333EEEEDDDD99992222;ID:i:1_u:x;\
          PIN:{PIN};SPSEC:{SECRET};ENDSHIP;"
@@ -1166,7 +1413,6 @@ fn no_secret_reaches_a_log_through_debug() {
 
     // And the values are still readable through the API, which is the point of redacting
     // the *printing* rather than the storage.
-    assert_eq!(config.peer_pin.as_deref(), Some(PEER_PIN));
     assert_eq!(qr.pairing_secret.as_deref(), Some(SECRET));
 }
 
@@ -1190,17 +1436,14 @@ fn the_pin_is_not_sent_to_a_peer_below_user_trust_thirty_two() {
         pin: PinRequirement::Required("1234ABCD".into()),
         ..HandshakeConfig::default()
     };
-    let client = HandshakeConfig {
-        peer_pin: Some("1234ABCD".into()),
-        ..HandshakeConfig::default()
-    };
     // The client knows the PIN, and trusts the server only as far as auto-accept goes.
     let mut link = Link::with_configs(
-        client,
+        HandshakeConfig::default(),
         server,
         Trust::Trusted(TrustLevel::AUTO_ACCEPT),
         Trust::VERIFIED,
     );
+    link.a.send_pin("1234ABCD", link.now);
     link.pump();
 
     assert_ne!(
@@ -1225,11 +1468,13 @@ fn the_pin_is_sent_to_a_peer_a_person_verified() {
         pin: PinRequirement::Required("1234ABCD".into()),
         ..HandshakeConfig::default()
     };
-    let client = HandshakeConfig {
-        peer_pin: Some("1234ABCD".into()),
-        ..HandshakeConfig::default()
-    };
-    let mut link = Link::with_configs(client, server, Trust::VERIFIED, Trust::VERIFIED);
+    let mut link = Link::with_configs(
+        HandshakeConfig::default(),
+        server,
+        Trust::VERIFIED,
+        Trust::VERIFIED,
+    );
+    assert!(!link.a.send_pin("1234abcd", link.now), "nobody has asked");
     link.pump();
 
     assert_eq!(link.b.phase(), Phase::DataExchange);

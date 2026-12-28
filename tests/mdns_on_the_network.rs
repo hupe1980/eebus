@@ -58,9 +58,10 @@ fn a_node_announces_itself_and_is_found() {
     let instance = match seen {
         Some(found) => {
             assert_eq!(found.ski, ski, "the SKI a peer will be asked to trust");
-            assert_eq!(found.port, 4712);
             assert_eq!(found.record.brand.as_deref(), Some("ExampleBrand"));
-            assert!(found.socket_address().is_some(), "and where to dial it");
+            assert!(!found.addresses.is_empty(), "and where to dial it");
+            assert!(found.addresses.iter().all(|address| address.port() == 4712));
+            assert_eq!(found.host, "eebus-test-heatpump.local");
             Some(found.instance)
         }
         None => {

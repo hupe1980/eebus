@@ -35,7 +35,7 @@
 //! let mut cs = ControllableSystem::new(
 //!     CsConfig::new(4_200.0, Duration::from_secs(7_200)),
 //!     Duration::ZERO,
-//! );
+//! ).unwrap();
 //! cs.on_heartbeat(Duration::from_secs(1));
 //! cs.on_limit_write(&LimitWrite::active(3_000.0), LocalDecision::Apply, Duration::from_secs(2));
 //!

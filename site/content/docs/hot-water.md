@@ -1,8 +1,9 @@
 +++
 title = "Heat pumps — the HVAC family"
-description = "All twelve HVAC use cases and OHPCF: the hot water's mode, overrun and temperature, a room's heating and cooling modes and setpoints, the room and outdoor thermometers, and the compressor process a CEM can start."
+description = "The twelve EEBUS HVAC use cases and OHPCF: hot water and room modes, setpoints and temperatures, and starting a compressor on surplus power."
 weight = 105
 [extra]
+seo_title = "EEBUS for heat pumps: HVAC use cases and OHPCF"
 group = "Use cases"
 +++
 
@@ -227,13 +228,13 @@ let mut appliance = HvacApplianceActor::new(client.clone());
 appliance.attach(&mut engine, cdsf::locate(remote)?, now);   // the mode and the overrun
 appliance.attach(&mut engine, cdt::locate(remote)?, now);    // the temperature
 
-// …once the replies have gone through `appliance.handle_event(&event)`:
+// …once the replies have gone through `appliance.handle_event(&mut engine, &event, now)`:
 appliance.set_temperature(&mut engine, &unit, &hvac::DHW, 60.0, now)?;
 ```
 
 That last call joins the circuit's `systemFunctionId`, its *current* mode, the relation
-keyed by both, and the constraints for the setpoint that names. Two answers are refusals — `NotInCurrentMode` where the mode reads
-no setpoint, and `SeveralSetpoints` where it reads more than one and which applies is the
+keyed by both, and the constraints for the setpoint that names. Two answers are refusals —
+`NotInCurrentMode` where the mode reads no setpoint, and `SeveralSetpoints` where it reads more than one and which applies is the
 circuit's own business. With no system-function use case attached it is `ModeUnknown`, which
 is [CDT-005] as an API; `preload_setpoint` is the exception, for loading the setpoint of a
 mode you are about to ask for.
@@ -255,6 +256,7 @@ once. Only changes are reported.
 | `OverrunChanged` | somebody pressed the one-time loading button |
 | `OverrunFinished` | the one-shot [MDSF-002] announcement, which is not a state |
 | `SetpointChanged` | a setpoint moved, whoever moved it |
+| `UnitLost` | the appliance removed the entity; the actor reads it again when it comes back |
 
 ## Nothing here binds
 
@@ -300,9 +302,14 @@ One function on one `SmartEnergyManagementPs` feature, and what a payload *means
 of four phases the compressor is in: an offer (`inactive`, no schedule), a process
 (`scheduled`, `running` or `paused`), an ending (`completed` or `invalid`), or nothing (no
 `alternatives`). It also tells a planner [OHPCF-008], the least time the compressor must
-run once started, and [OHPCF-009], the least time it must rest before starting again.
+run once started, [OHPCF-009], the least time it must rest before starting again, and the
+window a run has to fit in (`scheduleConstraints`: `earliest_start` and `latest_end`).
+
+On the compressor's side, `Flexibility` holds those times as instants on the device's clock and
+writes what is left of them, so a start in two hours reads as one hour an hour later. Call
+`publish(&mut engine, &feature, now)` whenever you drive the engine, and a peer that reads the
+feature gets the current remainder.
 
 The compressor refuses what the specification does not allow — a pause on something that is
-not running, a stop it never announced as stoppable — before acknowledging it, as LPC's
-Controllable System does. [OHPCF-011/7]
-guarantees it always announces at least one way out, so `Interrupt` has no empty case.
+not running, a stop it never announced as stoppable, a start outside its window — before
+acknowledging it, as LPC's Controllable System does. [OHPCF-011/7] guarantees it always announces at least one way out, so `Interrupt` has no empty case.

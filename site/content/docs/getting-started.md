@@ -1,8 +1,9 @@
 +++
 title = "Getting started"
-description = "Add the eebus crate, run the §14a exchange between a grid control box and a heat pump against a virtual clock, then over a real TLS socket."
+description = "Add the eebus crate and run a § 14a power limit exchange between a control box and a heat pump: first on a virtual clock, then over TLS."
 weight = 20
 [extra]
+seo_title = "Getting started with EEBUS in Rust"
 group = "Start"
 +++
 
@@ -84,8 +85,8 @@ The SHIP handshake works the same way. See [Architecture](@/docs/architecture.md
 
 ## Answer a limit
 
-Pass incoming events to the installed Controllable System actor. It reads the merged state of partial writes,
-validates the signed wire value for the configured direction and calls your policy with
+Pass incoming events to the installed Controllable System actor. It reads the merged state
+of partial writes, validates the signed wire value for the configured direction and calls your policy with
 the local magnitude in watts. Return `LocalDecision::Apply` when the appliance can follow
 the limit.
 
@@ -93,10 +94,10 @@ the limit.
 use eebus::usecases::limitation::CsEvent;
 
 while let Some(event) = engine.poll_event() {
-    if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
-        pump.handle_event_with(&mut engine, &event, now, decide)
-    {
-        println!("{} W, active={}: {outcome:?}", write.watts(), write.is_active);
+    for event in pump.handle_event_with(&mut engine, &event, now, decide) {
+        if let CsEvent::LimitDecided { write, outcome, .. } = event {
+            println!("{} W, active={}: {outcome:?}", write.watts(), write.is_active);
+        }
     }
 }
 ```

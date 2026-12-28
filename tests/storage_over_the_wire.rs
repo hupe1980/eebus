@@ -11,8 +11,8 @@ use core::time::Duration;
 use eebus::model::{CmdData, DeviceType, EntityType, Function, ScaledNumber};
 use eebus::spine::{Engine, LocalDevice, LocalEntity, SpineEvent, node_management};
 use eebus::usecases::cob::{
-    self, BatteryControl, CobConfig, CobState, ControlMode, EffectiveControl, InverterKind,
-    SetpointWrite,
+    self, BatteryControl, Bounds, CobConfig, CobState, ControlMode, EffectiveControl, Frame,
+    InverterKind, SetpointWrite,
 };
 use eebus::usecases::monitoring::{Measurand, Quantity, Readings};
 use eebus::usecases::{mob, moi, mps};
@@ -201,6 +201,15 @@ fn a_batterys_measurements_arrive_without_phases() {
     }
 }
 
+fn config(kind: InverterKind) -> CobConfig {
+    CobConfig::new(
+        kind,
+        Duration::from_secs(2 * 3_600),
+        Bounds::new(-5_000, 5_000),
+        Bounds::new(-15_000, 15_000),
+    )
+}
+
 /// A setpoint written over the wire reaches the state machine exactly, and the inverter
 /// publishes back the very mantissa and scale the manager sent.
 ///
@@ -208,30 +217,26 @@ fn a_batterys_measurements_arrive_without_phases() {
 /// `−25 005 × 10⁻¹` from the CEM's own builder and is never rounded through an `f64`.
 #[test]
 fn a_setpoint_written_over_the_wire_reaches_the_state_machine() {
-    let mut control = BatteryControl::new(
-        CobConfig::new(InverterKind::Hybrid, Duration::from_secs(2 * 3_600))
-            .with_failsafe(0.0)
-            .with_default(0.0),
-        Duration::ZERO,
-    );
+    let mut control = BatteryControl::new(config(InverterKind::Hybrid), Duration::ZERO);
     control.on_heartbeat(Duration::from_secs(10));
     control.on_control_mode(ControlMode::Power, true, Duration::from_secs(11));
     assert_eq!(control.state(), CobState::PowerControl);
 
     // What the manager puts on the wire, and what the inverter reads back out of it.
     let sent = ScaledNumber::new(-25_005, -1);
-    let payload = cob::setpoint_write_data(&SetpointWrite::active(sent), cob::SETPOINT_ID);
-    let write = cob::read_setpoint_write(&payload).expect("a setpoint");
+    let payload = cob::setpoint_write_data(&SetpointWrite::active(sent), cob::POWER_SETPOINT_ID);
+    let write = cob::read_setpoint_write(&payload, cob::POWER_SETPOINT_ID).expect("a setpoint");
     assert_eq!(write.scaled(), sent);
     assert_eq!(write.scaled().to_i64(), None, "half a watt is not whole");
 
-    let outcome = control.on_setpoint(&write, true, Duration::from_secs(12));
+    let outcome = control.on_setpoint(Frame::Power, &write, true, Duration::from_secs(12));
     assert!(outcome.is_accepted());
     assert_eq!(control.effective(), EffectiveControl::Setpoint(sent));
 
     // And what the inverter publishes back, which is what the manager reads to confirm.
     let published = cob::setpoint_data(&control);
-    let read_back = cob::read_setpoint_write(&published).expect("a setpoint");
+    let read_back =
+        cob::read_setpoint_write(&published, cob::POWER_SETPOINT_ID).expect("a setpoint");
     assert_eq!(read_back.scaled(), sent);
     assert!(read_back.is_active);
 }
@@ -242,9 +247,7 @@ fn a_setpoint_written_over_the_wire_reaches_the_state_machine() {
 #[test]
 fn the_whole_cob_day_runs_against_a_virtual_clock() {
     let mut inverter = BatteryControl::new(
-        CobConfig::new(InverterKind::Battery, Duration::from_secs(2 * 3_600))
-            .with_failsafe(0.0)
-            .with_default(-500.0),
+        config(InverterKind::Battery).with_default(Frame::Power, -500.0),
         Duration::ZERO,
     );
 
@@ -258,7 +261,7 @@ fn the_whole_cob_day_runs_against_a_virtual_clock() {
     );
 
     now += Duration::from_secs(1);
-    inverter.on_setpoint(&SetpointWrite::active(4_000.0), true, now);
+    inverter.on_setpoint(Frame::Power, &SetpointWrite::active(4_000.0), true, now);
     assert_eq!(
         inverter.effective(),
         EffectiveControl::Setpoint(ScaledNumber::whole(4_000))

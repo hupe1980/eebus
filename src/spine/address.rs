@@ -201,32 +201,23 @@ pub fn entity_path(address: &FeatureAddress) -> Vec<u32> {
     address.entity.iter().flatten().map(|e| e.get()).collect()
 }
 
-/// True when two addresses name the same feature.
+/// True when two addresses name the same feature of the same device.
 ///
-/// The device part is compared only when both carry one, so that the first
-/// detailed-discovery read still matches the NodeManagement instance it is aimed at.
+/// An address without a device part names a feature of *no* device and so matches only
+/// another such address. [`Engine`](super::Engine) completes the addresses it receives
+/// before it compares them, so a peer cannot stand in for another by leaving its own out.
 pub fn same_feature(a: &FeatureAddress, b: &FeatureAddress) -> bool {
-    if let (Some(x), Some(y)) = (&a.device, &b.device)
-        && x != y
-    {
-        return false;
-    }
-    entity_path(a) == entity_path(b) && a.feature == b.feature
+    same_entity(a, b) && a.feature == b.feature
 }
 
-/// True when two addresses name features of the same entity.
+/// True when two addresses name features of the same entity of the same device.
 ///
 /// The LPC implementation guide §3.8 turns this into a rule: an energy manager may
 /// expose several `CEM` entities, and the one that binds `LoadControl` and
 /// `DeviceConfiguration` must be one and the same — but which of its features it binds
 /// from is its own business.
 pub fn same_entity(a: &FeatureAddress, b: &FeatureAddress) -> bool {
-    if let (Some(x), Some(y)) = (&a.device, &b.device)
-        && x != y
-    {
-        return false;
-    }
-    entity_path(a) == entity_path(b)
+    a.device == b.device && a.entity.iter().flatten().eq(b.entity.iter().flatten())
 }
 
 /// True when the address names a primary NodeManagement instance.
@@ -291,18 +282,17 @@ mod tests {
     }
 
     #[test]
-    fn addresses_match_across_a_missing_device_part() {
+    fn a_missing_device_part_matches_no_device() {
         let device = device_address("i:46925", "Device-1").unwrap();
+        let other = device_address("i:46925", "Device-2").unwrap();
+        for elsewhere in [node_management_without_device(), node_management(&other)] {
+            assert!(!same_feature(&node_management(&device), &elsewhere));
+            assert!(!same_entity(&node_management(&device), &elsewhere));
+        }
         assert!(same_feature(
             &node_management(&device),
-            &node_management_without_device()
+            &node_management(&device)
         ));
-
-        let other = device_address("i:46925", "Device-2").unwrap();
-        assert!(
-            !same_feature(&node_management(&device), &node_management(&other)),
-            "two devices are not the same feature"
-        );
     }
 
     #[test]

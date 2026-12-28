@@ -21,7 +21,7 @@ use eebus::model::{
     DeviceType, ElectricalConnectionPhaseName as Phase, EntityType, FeatureType, Function,
 };
 use eebus::spine::{Engine, HeartbeatMonitor, LocalDevice, LocalEntity, LocalFeature, Operations};
-use eebus::usecases::cob::{BatteryControl, CobConfig, CobState, InverterKind};
+use eebus::usecases::cob::{BatteryControl, Bounds, CobConfig, CobState, InverterKind};
 use eebus::usecases::emobility::charging::{ChargingCurrents, CurrentSource, EvCharging};
 use eebus::usecases::limitation::{ControllableSystem, CsConfig, LimitationState};
 
@@ -69,7 +69,8 @@ fn the_limitation_state_machine_settles_on_its_own_deadlines() {
     let mut cs = ControllableSystem::new(
         CsConfig::new(4_200.0, Duration::from_secs(2 * 3_600)),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     settles(
         "ControllableSystem",
         &mut cs,
@@ -83,7 +84,12 @@ fn the_limitation_state_machine_settles_on_its_own_deadlines() {
 #[test]
 fn the_battery_control_machine_settles_on_its_own_deadlines() {
     let mut battery = BatteryControl::new(
-        CobConfig::new(InverterKind::Battery, Duration::from_secs(2 * 3_600)),
+        CobConfig::new(
+            InverterKind::Battery,
+            Duration::from_secs(2 * 3_600),
+            Bounds::new(-5_000, 5_000),
+            Bounds::new(-15_000, 15_000),
+        ),
         Duration::ZERO,
     );
     settles(

@@ -30,7 +30,7 @@
 //! let system = ControllableSystem::new(
 //!     CsConfig::new(4_200.0, Duration::from_secs(2 * 3_600)).with_nominal_max(11_000.0),
 //!     Duration::ZERO,
-//! );
+//! ).unwrap();
 //! assert_eq!(lpc::DIRECTION.failsafe_limit_key().as_str(), "failsafeConsumptionActivePowerLimit");
 //! # let _ = system;
 //! ```

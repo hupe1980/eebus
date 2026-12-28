@@ -1,8 +1,7 @@
 //! Two SPINE engines holding a complete conversation.
 //!
 //! Discovery, binding, subscription, a partial write and its acknowledgement, run
-//! against a virtual clock. Test names carry the identifier of the case in
-//! `EEBus_SPINE_TestSpecification_V1.0.0` they cover.
+//! against a virtual clock. The laboratory's own cases are in `spine_test_specification.rs`.
 
 use core::time::Duration;
 
@@ -13,7 +12,7 @@ use eebus::model::{
 };
 use eebus::spine::{
     Engine, ErrorNumber, LocalDevice, LocalEntity, LocalFeature, Operations, SpineEvent,
-    node_management,
+    feature_address, node_management,
 };
 use eebus::usecases::lpc;
 
@@ -122,10 +121,10 @@ fn exhaust_retries(engine: &mut Engine) -> Vec<SpineEvent> {
     raised
 }
 
-/// `TC_SPINE_DDISC_001`: a node discovers a partner it knows nothing about, and finds
-/// its entities, features and use cases.
+/// A node discovers a partner it knows nothing about, and finds its entities, features and
+/// use cases.
 #[test]
-fn tc_spine_ddisc_001_discovery_of_an_unknown_partner() {
+fn discovery_of_an_unknown_partner() {
     let now = Duration::ZERO;
     let mut guard = control_box();
     let mut pump_device = heat_pump();
@@ -176,10 +175,10 @@ fn tc_spine_ddisc_001_discovery_of_an_unknown_partner() {
     );
 }
 
-/// `TC_SPINE_BIND_002`: a write without a binding is refused with `errorNumber` 9, and
-/// the stored data is untouched.
+/// A write without a binding is refused with `errorNumber` 9, and the stored data is
+/// untouched.
 #[test]
-fn tc_spine_bind_002_an_unbound_write_is_refused() {
+fn an_unbound_write_is_refused() {
     let now = Duration::ZERO;
     let mut guard = control_box();
     let mut pump_device = heat_pump();
@@ -206,7 +205,7 @@ fn tc_spine_bind_002_an_unbound_write_is_refused() {
     );
 }
 
-/// The other half of `TC_SPINE_BIND_002`, and the half a blanket rule gets wrong: a
+/// The other half of that rule, and the half a blanket rule gets wrong: a
 /// feature whose use case says **not** to bind accepts the write.
 ///
 /// §7.3 puts the requirement on the feature — "please note that some feature types define
@@ -384,12 +383,9 @@ fn a_bound_write_is_applied_and_acknowledged() {
 
 /// A message overtaken in flight by one its sender numbered later is still processed.
 ///
-/// `msgCounter` is a sender-unique identifier for `msgCounterReference` to point at
-/// (§5.2.4), not a sequence number, and nothing makes arrival order counter order: a peer
-/// that allocates the counter in one task and writes the datagram from another interleaves
-/// them. `eebus-go` does exactly this, and a receiver keeping only the highest counter it
-/// has seen reads the overtaken message as a duplicate and drops it — silently, and without
-/// the result its `ackRequest` asked for, so neither end learns the binding was never made.
+/// Nothing makes arrival order counter order: a peer that allocates the counter in one task
+/// and writes the datagram from another interleaves them, and `eebus-go` does. Dropping the
+/// overtaken one would also drop the result its `ackRequest` asked for.
 #[test]
 fn a_datagram_overtaken_by_a_later_numbered_one_is_still_processed() {
     let now = Duration::ZERO;
@@ -413,7 +409,7 @@ fn a_datagram_overtaken_by_a_later_numbered_one_is_still_processed() {
     for datagram in &sent {
         assert!(
             pump_device.handle_datagram(&round_trip(datagram), now),
-            "neither is a duplicate, so neither is dropped"
+            "a lower counter is processed as usual (§5.2.3.1)"
         );
     }
 
@@ -515,10 +511,9 @@ fn subscribers_are_notified_of_a_change() {
     assert_eq!(heartbeat.heartbeat_counter, Some(7));
 }
 
-/// `TC_SPINE_FC_001`: a binding or subscription addressed anywhere but the primary
-/// NodeManagement instance is refused.
+/// A binding on a server feature that is not there is refused.
 #[test]
-fn tc_spine_fc_001_a_binding_to_an_unknown_feature_is_refused() {
+fn a_binding_to_an_unknown_feature_is_refused() {
     let now = Duration::ZERO;
     let mut guard = control_box();
     let mut pump_device = heat_pump();
@@ -566,41 +561,6 @@ fn ig_2_1_an_incomplete_header_is_discarded_silently() {
             "and no answer is sent"
         );
     }
-}
-
-/// `TC_SPINE_DATA_007`: `ackRequest` on a read is ignored — the reply is the answer.
-#[test]
-fn tc_spine_data_007_a_read_is_answered_by_its_reply_alone() {
-    let now = Duration::ZERO;
-    let mut guard = control_box();
-    let mut pump_device = heat_pump();
-
-    let guard_nm = node_management(guard.device().address());
-    let pump_nm = node_management(pump_device.device().address());
-    let request = guard.read(
-        &pump_nm,
-        &guard_nm,
-        Function::NodeManagementDetailedDiscoveryData,
-        now,
-    );
-
-    let datagram = guard.poll_transmit().expect("the read");
-    assert_eq!(
-        datagram.header.as_ref().unwrap().ack_request,
-        None,
-        "a read does not ask for one"
-    );
-    pump_device.handle_datagram(&datagram, now);
-
-    let answers: Vec<Datagram> = core::iter::from_fn(|| pump_device.poll_transmit()).collect();
-    assert_eq!(answers.len(), 1, "exactly one message comes back");
-    let header = answers[0].header.as_ref().unwrap();
-    assert_eq!(header.cmd_classifier, Some(CmdClassifier::Reply));
-    assert_eq!(
-        header.msg_counter_reference,
-        Some(request),
-        "the reply names the read it answers"
-    );
 }
 
 /// A partial read is answered with what the filter asked for, and nothing else.
@@ -953,29 +913,6 @@ fn an_unanswered_request_times_out() {
     assert_eq!(guard.poll_timeout(), None, "and it is not waited on twice");
 }
 
-/// A duplicate datagram is dropped rather than applied twice, which for a write would
-/// mean applying the same limit change again.
-#[test]
-fn a_duplicate_datagram_is_not_processed_twice() {
-    let now = Duration::ZERO;
-    let mut guard = control_box();
-    let mut pump_device = heat_pump();
-
-    let target = pump_device.device().address_of(&[1], 1);
-    let source = guard.device().address_of(&[1], 1);
-    guard.request_binding(&source, &target, now);
-    pump(&mut guard, &mut pump_device, now);
-
-    guard.write(&target, &source, limit(3_000.0), true, now);
-    let datagram = guard.poll_transmit().expect("the write");
-
-    assert!(pump_device.handle_datagram(&datagram, now));
-    assert!(
-        !pump_device.handle_datagram(&datagram, now),
-        "the same counter is not processed twice"
-    );
-}
-
 fn limit(watts: f64) -> CmdData {
     CmdData::LoadControlLimitListData(LoadControlLimitListData {
         load_control_limit_data: Some(vec![LoadControlLimitData {
@@ -1126,85 +1063,6 @@ fn a_write_notifies_the_subscribers_of_the_feature() {
     assert_eq!(
         list.load_control_limit_data.as_ref().unwrap()[0].value,
         Some(ScaledNumber::new(3_000, 0))
-    );
-}
-
-/// `TC_SPINE_COMP_006`: a header whose `specificationVersion` breaks the implementation
-/// guide's format rule is refused with an application error rather than acted on.
-#[test]
-fn tc_spine_comp_006_a_malformed_version_is_refused() {
-    let now = Duration::ZERO;
-    let guard = control_box();
-    let source = guard.device().address_of(&[1], 1);
-
-    for version in ["TS1.3.0", "V0.3.0", "v0.3.0", "0.3.0", "2.0.0"] {
-        let mut pump_device = heat_pump();
-        let target = node_management(pump_device.device().address());
-        let accepted = pump_device.handle_datagram(
-            &Datagram {
-                header: Some(eebus::model::Header {
-                    specification_version: Some(eebus::model::SpecificationVersion::from(version)),
-                    msg_counter: Some(MsgCounter(1)),
-                    cmd_classifier: Some(CmdClassifier::Read),
-                    address_source: Some(source.clone()),
-                    address_destination: Some(target),
-                    ..Default::default()
-                }),
-                payload: Some(Payload {
-                    cmd: Some(vec![eebus::model::Cmd::read(
-                        Function::NodeManagementDetailedDiscoveryData,
-                    )]),
-                }),
-            },
-            now,
-        );
-
-        assert!(!accepted, "{version:?} was processed");
-        let answer = pump_device.poll_transmit().expect("an answer");
-        let cmd = &answer.payload.as_ref().unwrap().cmd.as_ref().unwrap()[0];
-        let Some(CmdData::ResultData(result)) = &cmd.data else {
-            panic!("expected a result for {version:?}, got {:?}", cmd.data);
-        };
-        assert_eq!(
-            result.error_number,
-            Some(ErrorNumber::General),
-            "{version:?}"
-        );
-    }
-}
-
-/// `TC_SPINE_COMP_002`: a peer one minor version ahead is served normally.
-#[test]
-fn tc_spine_comp_002_a_newer_minor_version_is_served() {
-    let now = Duration::ZERO;
-    let mut pump_device = heat_pump();
-    let guard = control_box();
-    let source = guard.device().address_of(&[1], 1);
-    let target = node_management(pump_device.device().address());
-
-    pump_device.handle_datagram(
-        &Datagram {
-            header: Some(eebus::model::Header {
-                specification_version: Some(eebus::model::SpecificationVersion::from("1.4.0")),
-                msg_counter: Some(MsgCounter(1)),
-                cmd_classifier: Some(CmdClassifier::Read),
-                address_source: Some(source),
-                address_destination: Some(target),
-                ..Default::default()
-            }),
-            payload: Some(Payload {
-                cmd: Some(vec![eebus::model::Cmd::read(
-                    Function::NodeManagementDetailedDiscoveryData,
-                )]),
-            }),
-        },
-        now,
-    );
-
-    let answer = pump_device.poll_transmit().expect("a reply");
-    assert_eq!(
-        answer.header.as_ref().unwrap().cmd_classifier,
-        Some(CmdClassifier::Reply)
     );
 }
 
@@ -2102,8 +1960,7 @@ fn a_partial_discovery_notification_keeps_what_it_does_not_mention() {
 ///
 /// `possibleOperations` carries one `partial` flag for the whole of §5.3.4, so a feature
 /// declaring `write` without it is saying it exchanges whole functions. Serving a delete
-/// on it anyway would be doing something never announced — D14's rule pointed the other
-/// way, and the answer is the same `errorNumber` 8.
+/// on it anyway would be doing something never announced, so the answer is `errorNumber` 8.
 #[test]
 fn a_delete_on_a_whole_function_only_feature_is_refused() {
     use eebus::model::Filter;
@@ -2487,71 +2344,6 @@ fn a_payload_with_two_commands_is_refused_rather_than_half_applied() {
     );
 }
 
-/// Accepting a write is a decision; storing it is the engine's job, and the two can
-/// disagree. When they do, the peer was told the error, and so is the application.
-#[test]
-fn accepting_a_write_the_engine_cannot_store_is_reported() {
-    let now = Duration::ZERO;
-    let mut guard = control_box();
-    let mut pump_device = deciding_heat_pump();
-    let (target, source) = bound_pair(&mut guard, &mut pump_device, now);
-
-    // A single write with more entries than one function may hold.
-    let entries: Vec<LoadControlLimitData> = (1..=(eebus::spine::MAX_LIST_ENTRIES as u32 + 1))
-        .map(|id| LoadControlLimitData {
-            limit_id: Some(LoadControlLimitId(id)),
-            is_limit_active: Some(true),
-            value: ScaledNumber::from_f64(1.0, 0),
-            ..Default::default()
-        })
-        .collect();
-    let too_many = CmdData::LoadControlLimitListData(LoadControlLimitListData {
-        load_control_limit_data: Some(entries),
-    });
-    guard.write(&target, &source, too_many, true, now);
-    let datagram = guard.poll_transmit().expect("the write");
-    pump_device.handle_datagram(&round_trip(&datagram), now);
-
-    let token = events(&mut pump_device)
-        .into_iter()
-        .find_map(|e| match e {
-            SpineEvent::WriteRequested(write) => Some(write.token),
-            _ => None,
-        })
-        .expect("the write was put to the application");
-
-    let outcome = pump_device.accept_write(token, now);
-    assert!(
-        matches!(
-            outcome,
-            Err(eebus::spine::WriteError::NotStored(
-                eebus::spine::FeatureError::TooManyEntries
-            ))
-        ),
-        "the application is told the write was not stored: {outcome:?}"
-    );
-    assert_eq!(
-        pump_device.accept_write(token, now),
-        Err(eebus::spine::WriteError::UnknownToken),
-        "and the token resolves once"
-    );
-    assert!(!pump_device.reject_write(token, ErrorNumber::CommandRejected, now));
-
-    // What the peer heard is the error, not an acknowledgement.
-    let answer = pump_device.poll_transmit().expect("a result");
-    guard.handle_datagram(&round_trip(&answer), now);
-    assert!(
-        events(&mut guard).iter().any(|e| matches!(
-            e,
-            SpineEvent::ResultReceived {
-                error: ErrorNumber::Overload,
-                ..
-            }
-        )),
-        "the peer was answered with the error"
-    );
-}
-
 /// Discovery is filed under the address the header carries — the one SHIP authenticated
 /// and the one every reply goes back to — not under whatever the payload claims.
 #[test]
@@ -2707,6 +2499,112 @@ fn an_entity_that_is_removed_is_announced_and_disappears_from_the_peer() {
     );
 }
 
+/// A charging point's second car sits at the address the first one had. It must not inherit
+/// the first one's readings or relations, and what it did not remove must stay.
+#[test]
+fn an_entity_a_peer_removes_takes_its_data_and_relations_with_it() {
+    // 029-audit-hardening/SR-031
+    use eebus::model::{MeasurementData, MeasurementId, MeasurementListData};
+
+    let now = Duration::ZERO;
+    let mut pump_station = heat_pump();
+    let mut manager = control_box();
+    let meter = LocalFeature::new(1, FeatureType::Measurement, eebus::model::Role::Server)
+        .with_function(Function::MeasurementListData, Operations::read());
+    pump_station
+        .device_mut()
+        .add_entity(LocalEntity::new([1, 1], EntityType::Compressor).with_feature(meter))
+        .unwrap();
+    let device = pump_station.device().address().clone();
+    let reading = feature_address(&device, &[1, 1], 1);
+    pump_station
+        .device_mut()
+        .resolve_mut(&reading)
+        .unwrap()
+        .set_data(CmdData::MeasurementListData(MeasurementListData {
+            measurement_data: Some(vec![MeasurementData {
+                measurement_id: Some(MeasurementId(1)),
+                value: Some(ScaledNumber::new(700, 0)),
+                ..Default::default()
+            }]),
+        }))
+        .unwrap();
+
+    let theirs = node_management(pump_station.device().address());
+    let ours = node_management(manager.device().address());
+    manager.read(
+        &theirs,
+        &ours,
+        Function::NodeManagementDetailedDiscoveryData,
+        now,
+    );
+    manager.request_subscription(&ours, &theirs, now);
+    pump(&mut manager, &mut pump_station, now);
+
+    let limit = feature_address(&device, &[1], 1);
+    let client = feature_address(&manager.device().address().clone(), &[1], 1);
+    manager.request_subscription(&client, &reading, now);
+    manager.request_subscription(&client, &limit, now);
+    manager.read(&reading, &client, Function::MeasurementListData, now);
+    pump(&mut manager, &mut pump_station, now);
+    assert!(
+        manager
+            .remote_data(&reading, &Function::MeasurementListData)
+            .is_some()
+    );
+    assert!(manager.relations().holds_subscription(&client, &reading));
+    assert!(manager.relations().holds_subscription(&client, &limit));
+
+    pump_station.remove_entity(&[1, 1], now).unwrap();
+    pump(&mut pump_station, &mut manager, now);
+
+    assert!(
+        manager
+            .remote_data(&reading, &Function::MeasurementListData)
+            .is_none(),
+        "the reading went with the entity that made it"
+    );
+    assert!(!manager.relations().holds_subscription(&client, &reading));
+    assert!(
+        manager.relations().holds_subscription(&client, &limit),
+        "the entity that stays keeps its relations"
+    );
+    assert!(
+        manager.relations().holds_subscription(&ours, &theirs),
+        "and so does NodeManagement"
+    );
+}
+
+/// The same from the side that grants: a client that is gone has no write permission left,
+/// and neither has the next entity at its address.
+#[test]
+fn a_client_entity_a_peer_removes_loses_its_binding() {
+    // 029-audit-hardening/SR-031
+    let now = Duration::ZERO;
+    let mut pump_station = heat_pump();
+    let mut manager = control_box();
+    let theirs = node_management(manager.device().address());
+    let ours = node_management(pump_station.device().address());
+    pump_station.read(
+        &theirs,
+        &ours,
+        Function::NodeManagementDetailedDiscoveryData,
+        now,
+    );
+    pump_station.request_subscription(&ours, &theirs, now);
+    pump(&mut pump_station, &mut manager, now);
+
+    let client = feature_address(&manager.device().address().clone(), &[1], 1);
+    let server = feature_address(&pump_station.device().address().clone(), &[1], 1);
+    manager.request_binding(&client, &server, now);
+    pump(&mut manager, &mut pump_station, now);
+    assert!(pump_station.relations().is_bound(&client, &server));
+
+    manager.remove_entity(&[1], now).unwrap();
+    pump(&mut manager, &mut pump_station, now);
+    assert!(!pump_station.relations().is_bound(&client, &server));
+}
+
 /// Removing the parent takes the sub-entity with it, on both sides.
 #[test]
 fn removing_an_entity_removes_everything_addressed_beneath_it() {
@@ -2837,6 +2735,46 @@ fn an_entity_added_at_runtime_does_not_erase_the_rest_of_the_tree() {
         remote.entity(&[1]).map(|e| e.features.len()),
         Some(2),
         "with their features"
+    );
+}
+
+/// The merge rules of discovery go by the payload. A delete addressed by a selector is
+/// answered with a read of the whole document, not with a guess that removes nothing or
+/// everything.
+#[test]
+fn a_delete_on_detailed_discovery_by_selector_is_followed_by_a_read() {
+    use eebus::model::{
+        Cmd, Filter, FilterSelectors, NodeManagementDetailedDiscoveryData,
+        NodeManagementDetailedDiscoveryDataSelectors,
+    };
+
+    let now = Duration::ZERO;
+    let pump_station = heat_pump();
+    let mut manager = control_box();
+    let theirs = node_management(pump_station.device().address());
+    let ours = node_management(manager.device().address());
+
+    let empty = CmdData::NodeManagementDetailedDiscoveryData(
+        NodeManagementDetailedDiscoveryData::default(),
+    );
+    let selectors = FilterSelectors::NodeManagementDetailedDiscoveryDataSelectors(
+        NodeManagementDetailedDiscoveryDataSelectors::default(),
+    );
+    let mut filter = Filter::delete();
+    filter.selectors = Some(vec![selectors]);
+    let cmd = Cmd::with_data(empty).with_filter(filter);
+    let notify = command(&theirs, &ours, 900, CmdClassifier::Notify, cmd);
+    manager.handle_datagram(&round_trip(&notify), now);
+
+    assert!(
+        events(&mut manager)
+            .iter()
+            .any(|e| matches!(e, SpineEvent::UpdateUnresolved { .. }))
+    );
+    let read = manager.poll_transmit().expect("a read");
+    assert_eq!(
+        read.header.unwrap().cmd_classifier,
+        Some(CmdClassifier::Read)
     );
 }
 
@@ -3224,6 +3162,12 @@ fn a_partial_use_case_read_narrows_the_answer_and_not_the_record() {
             use_case_information: Some(
                 eebus::model::NodeManagementUseCaseDataSelectorsUseCaseInformation {
                     actor: Some(UseCaseActor::from("ControllableSystem")),
+                    use_case_support: Some(
+                        eebus::model::NodeManagementUseCaseDataSelectorsUseCaseInformationUseCaseSupport {
+                            use_case_name: Some("limitationOfPowerConsumption".into()),
+                            ..Default::default()
+                        },
+                    ),
                     ..Default::default()
                 },
             ),
@@ -3237,7 +3181,19 @@ fn a_partial_use_case_read_narrows_the_answer_and_not_the_record() {
         now,
     );
     pump(&mut manager, &mut pump_station, now);
-    let _ = events(&mut manager);
+    let answered = events(&mut manager)
+        .into_iter()
+        .find_map(|event| match event {
+            SpineEvent::ReplyReceived {
+                is_partial: true,
+                data: CmdData::NodeManagementUseCaseData(data),
+                ..
+            } => data.use_case_information,
+            _ => None,
+        })
+        .expect("a partial reply");
+    let actors: Vec<_> = answered.iter().filter_map(|e| e.actor.clone()).collect();
+    assert_eq!(actors, [UseCaseActor::from("ControllableSystem")]);
 
     let remote = manager.peer(&device).expect("the heat pump");
     assert!(
@@ -3295,4 +3251,968 @@ fn a_datagram_claiming_this_node_s_own_address_is_not_a_peer() {
         "nor answered: every reply is addressed to `source`, so an error would go to this \
          node's own address — a loop, or a confirmation to an impostor"
     );
+}
+
+// ---- Addresses --------------------------------------------------------------------
+
+/// One command, addressed and numbered.
+fn command(
+    source: &FeatureAddress,
+    destination: &FeatureAddress,
+    counter: u64,
+    classifier: CmdClassifier,
+    cmd: eebus::model::Cmd,
+) -> Datagram {
+    let mut header = write_header(source, destination, MsgCounter(counter));
+    header.cmd_classifier = Some(classifier);
+    Datagram {
+        header: Some(header),
+        payload: Some(Payload {
+            cmd: Some(vec![cmd]),
+        }),
+    }
+}
+
+/// The `errorNumber` of the one result an engine has queued.
+fn answered(engine: &mut Engine) -> ErrorNumber {
+    let answers: Vec<Datagram> = core::iter::from_fn(|| engine.poll_transmit()).collect();
+    let [answer] = &answers[..] else {
+        panic!("expected one answer, saw {answers:?}");
+    };
+    match &answer.payload.as_ref().unwrap().cmd.as_ref().unwrap()[0].data {
+        Some(CmdData::ResultData(result)) => result.error_number.expect("an error number"),
+        other => panic!("expected a result, saw {other:?}"),
+    }
+}
+
+fn without_device(address: &FeatureAddress) -> FeatureAddress {
+    FeatureAddress {
+        device: None,
+        ..address.clone()
+    }
+}
+
+/// A source that names no device is nobody this engine can file, bind or answer.
+///
+/// Matched as a wildcard it is every peer at once: it would borrow the binding of whichever
+/// one holds it, and overwrite the limit that one had written.
+#[test]
+fn a_source_without_a_device_borrows_nobody_s_binding() {
+    // 029-audit-hardening/SR-021
+    let now = Duration::ZERO;
+    let mut guard = control_box();
+    let mut pump_device = heat_pump();
+    let (target, source) = bound_pair(&mut guard, &mut pump_device, now);
+
+    let write = command(
+        &without_device(&source),
+        &target,
+        900,
+        CmdClassifier::Write,
+        eebus::model::Cmd::with_data(limit(1.0)),
+    );
+    assert!(!pump_device.handle_datagram(&round_trip(&write), now));
+    assert!(pump_device.poll_transmit().is_none(), "nowhere to answer");
+    let feature = pump_device.device().resolve(&target).unwrap();
+    assert!(feature.data(&Function::LoadControlLimitListData).is_none());
+}
+
+/// A destination may leave out the device it has reached (§5.2.2.1), and so may the server
+/// address inside a request. Both are filed in full, so what was granted is what is
+/// reported, matched and notified.
+#[test]
+fn a_local_address_is_completed_once_and_filed_in_full() {
+    use eebus::model::{
+        Cmd, NodeManagementSubscriptionRequestCall,
+        NodeManagementSubscriptionRequestCallSubscriptionRequest,
+    };
+
+    let now = Duration::ZERO;
+    let guard = control_box();
+    let mut pump_device = heat_pump();
+    let server = pump_device.device().address_of(&[1], 2);
+    let client = guard.device().address_of(&[1], 1);
+
+    let request = command(
+        &node_management(guard.device().address()),
+        &without_device(&node_management(pump_device.device().address())),
+        1,
+        CmdClassifier::Call,
+        Cmd::with_data(CmdData::NodeManagementSubscriptionRequestCall(
+            NodeManagementSubscriptionRequestCall {
+                subscription_request: Some(
+                    NodeManagementSubscriptionRequestCallSubscriptionRequest {
+                        client_address: Some(without_device(&client)),
+                        server_address: Some(without_device(&server)),
+                        server_feature_type: None,
+                    },
+                ),
+            },
+        )),
+    );
+    pump_device.handle_datagram(&round_trip(&request), now);
+
+    let answer = pump_device.poll_transmit().expect("a result");
+    assert_eq!(
+        answer.header.unwrap().address_source,
+        Some(node_management(pump_device.device().address())),
+        "an answer names its device (IG §2.7)"
+    );
+    let [held] = pump_device.relations().subscriptions() else {
+        panic!("one subscription");
+    };
+    assert_eq!((&held.client, &held.server), (&client, &server));
+    assert!(events(&mut pump_device).contains(&SpineEvent::SubscriptionGranted { client, server }));
+}
+
+/// A counter this device has seen before is processed: the peer restarted (§5.2.3.1).
+#[test]
+fn a_repeated_counter_is_processed() {
+    let now = Duration::ZERO;
+    let mut guard = control_box();
+    let mut pump_device = heat_pump();
+    let (target, source) = bound_pair(&mut guard, &mut pump_device, now);
+
+    for watts in [3_000.0, 2_000.0] {
+        let write = command(
+            &source,
+            &target,
+            1,
+            CmdClassifier::Write,
+            eebus::model::Cmd::with_data(limit(watts)),
+        );
+        assert!(pump_device.handle_datagram(&round_trip(&write), now));
+        assert_eq!(answered(&mut pump_device), ErrorNumber::None);
+    }
+    let feature = pump_device.device().resolve(&target).unwrap();
+    assert_eq!(
+        feature.data(&Function::LoadControlLimitListData),
+        Some(&limit(2_000.0))
+    );
+}
+
+// ---- Deadlines --------------------------------------------------------------------
+
+/// A call acts only on the device it names. A granted binding would be write permission here,
+/// asked for from somebody else.
+#[test]
+fn a_call_for_another_device_is_not_executed() {
+    // 029-audit-hardening/SR-022
+    use eebus::model::{
+        Cmd, NodeManagementBindingRequestCall, NodeManagementBindingRequestCallBindingRequest,
+    };
+
+    let now = Duration::ZERO;
+    let guard = control_box();
+    let mut pump_device = heat_pump();
+    let elsewhere = eebus::spine::device_address("i:99999", "SomeoneElse").unwrap();
+    let request = command(
+        &node_management(guard.device().address()),
+        &node_management(&elsewhere),
+        1,
+        CmdClassifier::Call,
+        Cmd::with_data(CmdData::NodeManagementBindingRequestCall(
+            NodeManagementBindingRequestCall {
+                binding_request: Some(NodeManagementBindingRequestCallBindingRequest {
+                    client_address: Some(guard.device().address_of(&[1], 1)),
+                    server_address: Some(pump_device.device().address_of(&[1], 1)),
+                    server_feature_type: None,
+                }),
+            },
+        )),
+    );
+    pump_device.handle_datagram(&round_trip(&request), now);
+    assert_eq!(
+        answered(&mut pump_device),
+        ErrorNumber::DestinationUnreachable
+    );
+    assert!(pump_device.relations().bindings().is_empty());
+}
+
+/// The peer's `maxResponseDelay` is a claim: zero is none, and the longest is an hour.
+#[test]
+fn an_announced_delay_is_kept_within_reason() {
+    // 029-audit-hardening/SR-023
+    for (announced, held) in [
+        (Duration::ZERO, None),
+        (Duration::from_secs(60), Some(Duration::from_secs(60))),
+        (
+            Duration::from_secs(u64::from(u32::MAX)),
+            Some(eebus::spine::LONGEST_RESPONSE_DELAY),
+        ),
+    ] {
+        // The far end of the clock, where an unchecked addition panics.
+        let now = Duration::MAX;
+        let mut guard = control_box();
+        let mut device =
+            LocalDevice::new("i:67890", "SlowPump-1", DeviceType::HeatGenerationSystem).unwrap();
+        device
+            .add_entity(
+                LocalEntity::new([1], EntityType::HeatPumpAppliance).with_feature(
+                    LocalFeature::new(1, FeatureType::LoadControl, eebus::model::Role::Server)
+                        .with_function(Function::LoadControlLimitListData, Operations::read())
+                        .with_max_response_delay(announced),
+                ),
+            )
+            .unwrap();
+        let mut slow = Engine::new(device);
+        let address = slow.device().address().clone();
+        guard.discover(&address, now);
+        pump(&mut guard, &mut slow, now);
+
+        let target = slow.device().address_of(&[1], 1);
+        let feature = guard.peer(&address).unwrap().feature_at(&target).unwrap();
+        assert_eq!(feature.max_response_delay, held, "{announced:?}");
+
+        let source = guard.device().address_of(&[1], 1);
+        guard.read(&target, &source, Function::LoadControlLimitListData, now);
+        guard.handle_timeout(now);
+    }
+}
+
+// ---- Releasing relations ----------------------------------------------------------
+
+fn release_binding(client: &FeatureAddress, server: &FeatureAddress) -> eebus::model::Cmd {
+    use eebus::model::{
+        NodeManagementBindingDeleteCall, NodeManagementBindingDeleteCallBindingDelete,
+    };
+    eebus::model::Cmd::with_data(CmdData::NodeManagementBindingDeleteCall(
+        NodeManagementBindingDeleteCall {
+            binding_delete: Some(NodeManagementBindingDeleteCallBindingDelete {
+                client_address: Some(client.clone()),
+                server_address: Some(server.clone()),
+                ..Default::default()
+            }),
+        },
+    ))
+}
+
+/// §7.3.4: a release may name an entity or a device, and covers every binding beneath it.
+#[test]
+fn a_release_of_a_whole_device_releases_each_binding() {
+    let now = Duration::ZERO;
+    let mut guard = control_box();
+    let mut pump_device = heat_pump();
+    let (target, source) = bound_pair(&mut guard, &mut pump_device, now);
+    let diagnosis = pump_device.device().address_of(&[1], 2);
+    pump_device.insert_binding(&source, &diagnosis);
+
+    let whole = |engine: &Engine| FeatureAddress {
+        device: Some(engine.device().address().clone()),
+        entity: None,
+        feature: None,
+    };
+    let release = command(
+        &node_management(guard.device().address()),
+        &node_management(pump_device.device().address()),
+        900,
+        CmdClassifier::Call,
+        release_binding(&whole(&guard), &whole(&pump_device)),
+    );
+    pump_device.handle_datagram(&round_trip(&release), now);
+
+    assert_eq!(answered(&mut pump_device), ErrorNumber::None);
+    assert!(pump_device.relations().bindings().is_empty());
+    let mut released: Vec<_> = events(&mut pump_device)
+        .into_iter()
+        .filter_map(|event| match event {
+            SpineEvent::BindingReleased { client, server } => Some((client, server)),
+            _ => None,
+        })
+        .collect();
+    released.sort_by_key(|(_, server)| server.feature);
+    assert_eq!(released, [(source.clone(), target), (source, diagnosis)]);
+}
+
+/// §7.3.1 rule 6: the *server* may release a binding too, and the client hears of it.
+#[test]
+fn a_release_by_the_server_reaches_the_client_s_own_record() {
+    let now = Duration::ZERO;
+    let mut guard = control_box();
+    let mut pump_device = heat_pump();
+    let (target, source) = bound_pair(&mut guard, &mut pump_device, now);
+    assert!(guard.relations().holds_binding(&source, &target));
+
+    let release = command(
+        &node_management(pump_device.device().address()),
+        &node_management(guard.device().address()),
+        900,
+        CmdClassifier::Call,
+        release_binding(&source, &target),
+    );
+    guard.handle_datagram(&round_trip(&release), now);
+
+    assert_eq!(answered(&mut guard), ErrorNumber::None);
+    assert!(!guard.relations().holds_binding(&source, &target));
+    assert!(events(&mut guard).contains(&SpineEvent::BindingReleased {
+        client: source,
+        server: target,
+    }));
+}
+
+// ---- Received updates -------------------------------------------------------------
+
+/// A `measurementListData` of `(measurementId, value)` entries.
+fn measurements(entries: &[(Option<u32>, i64)]) -> CmdData {
+    use eebus::model::{MeasurementData, MeasurementId, MeasurementListData};
+    CmdData::MeasurementListData(MeasurementListData {
+        measurement_data: Some(
+            entries
+                .iter()
+                .map(|(id, value)| MeasurementData {
+                    measurement_id: id.map(MeasurementId),
+                    value: Some(ScaledNumber::new(*value, 0)),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+    })
+}
+
+fn measurement_selector(id: u32) -> eebus::model::FilterSelectors {
+    use eebus::model::{MeasurementId, MeasurementListDataSelectors};
+    eebus::model::FilterSelectors::MeasurementListDataSelectors(MeasurementListDataSelectors {
+        measurement_id: Some(MeasurementId(id)),
+        ..Default::default()
+    })
+}
+
+/// Sends `updates` from a meter one after the other, and returns what each one raised
+/// together with what is held of the function at the end.
+fn notified(updates: Vec<eebus::model::Cmd>) -> (Vec<SpineEvent>, Option<CmdData>) {
+    let now = Duration::ZERO;
+    let mut manager = control_box();
+    let meter = sub_meter().device().address_of(&[1], 1);
+    let client = manager.device().address_of(&[1], 1);
+    let function = Function::from(updates[0].data.as_ref().unwrap().key());
+    for (counter, cmd) in (1..).zip(updates) {
+        let notify = command(&meter, &client, counter, CmdClassifier::Notify, cmd);
+        assert!(manager.handle_datagram(&round_trip(&notify), now));
+    }
+    let held = manager.remote_data(&meter, &function).cloned();
+    (events(&mut manager), held)
+}
+
+fn resolved(event: &SpineEvent) -> &CmdData {
+    match event {
+        SpineEvent::DataNotified { resolved, .. } => resolved,
+        other => panic!("expected resolved data, saw {other:?}"),
+    }
+}
+
+/// Table 7, "partial with selectors": the entries selected are the ones updated, whether
+/// or not the update repeats their identifiers.
+#[test]
+fn a_notified_update_reaches_the_entries_its_selectors_name() {
+    use eebus::model::{Cmd, Filter};
+
+    let (events, held) = notified(vec![
+        Cmd::with_data(measurements(&[(Some(1), 10), (Some(2), 20)])),
+        Cmd::with_data(measurements(&[(None, 21)]))
+            .with_filter(Filter::partial().select(measurement_selector(2))),
+    ]);
+    let expected = measurements(&[(Some(1), 10), (Some(2), 21)]);
+    assert_eq!(resolved(&events[1]), &expected);
+    assert_eq!(held, Some(expected));
+}
+
+/// Table 7, "partial without identifiers": the update applies to every entry held.
+#[test]
+fn a_notified_update_without_identifiers_reaches_every_entry() {
+    use eebus::model::{Cmd, Filter};
+
+    let (events, _) = notified(vec![
+        Cmd::with_data(measurements(&[(Some(1), 10), (Some(2), 20)])),
+        Cmd::with_data(measurements(&[(None, 0)])).with_filter(Filter::partial()),
+    ]);
+    assert_eq!(
+        resolved(&events[1]),
+        &measurements(&[(Some(1), 0), (Some(2), 0)])
+    );
+}
+
+/// An update that cannot be applied is not reported as resolved, and costs nothing that
+/// was known before it.
+#[test]
+fn an_update_that_cannot_be_applied_says_so_and_keeps_the_baseline() {
+    // 029-audit-hardening/SR-029
+    use eebus::model::{Cmd, Filter};
+
+    let baseline = measurements(&[(Some(1), 10)]);
+    let fragment = measurements(&[(None, 99)]);
+    let (events, held) = notified(vec![
+        Cmd::with_data(baseline.clone()),
+        Cmd::with_data(fragment.clone())
+            .with_filter(Filter::partial().select(measurement_selector(7))),
+    ]);
+    assert!(
+        matches!(&events[1], SpineEvent::UpdateUnresolved { data, .. } if *data == fragment),
+        "{:?}",
+        events[1]
+    );
+    assert_eq!(held, Some(baseline));
+}
+
+/// A notification that cannot be applied leaves what is known out of date, so the engine
+/// reads the function whole: once, however many such notifications arrive.
+#[test]
+fn an_update_that_cannot_be_applied_is_followed_by_one_full_read() {
+    use eebus::model::{Cmd, Filter};
+
+    let now = Duration::ZERO;
+    let mut manager = control_box();
+    let meter = sub_meter().device().address_of(&[1], 1);
+    let client = manager.device().address_of(&[1], 1);
+    for counter in 1..=3 {
+        let lost = Cmd::with_data(measurements(&[(None, 99)]))
+            .with_filter(Filter::partial().select(measurement_selector(7)));
+        let notify = command(&meter, &client, counter, CmdClassifier::Notify, lost);
+        assert!(manager.handle_datagram(&round_trip(&notify), now));
+    }
+    let reads: Vec<_> = core::iter::from_fn(|| manager.poll_transmit())
+        .filter(|sent| sent.header.as_ref().unwrap().cmd_classifier == Some(CmdClassifier::Read))
+        .collect();
+    let [read] = &reads[..] else {
+        panic!("one read, not {}", reads.len());
+    };
+    let header = read.header.as_ref().unwrap();
+    assert_eq!(header.address_destination.as_ref(), Some(&meter));
+    assert_eq!(header.address_source.as_ref(), Some(&client));
+
+    // The answer is the new baseline, and it can be updated again.
+    let mut reply = command(
+        &meter,
+        &client,
+        4,
+        CmdClassifier::Reply,
+        Cmd::with_data(measurements(&[(Some(7), 1)])),
+    );
+    reply.header.as_mut().unwrap().msg_counter_reference = header.msg_counter;
+    assert!(manager.handle_datagram(&round_trip(&reply), now));
+    assert_eq!(
+        manager.remote_data(&meter, &Function::MeasurementListData),
+        Some(&measurements(&[(Some(7), 1)]))
+    );
+}
+
+/// A heat pump's offer of the sequences `ids`, one alternative each.
+fn offer(ids: &[u32]) -> CmdData {
+    use eebus::model::{
+        PowerSequenceId, SmartEnergyManagementPsAlternatives, SmartEnergyManagementPsData,
+        SmartEnergyManagementPsPowerSequence, SmartEnergyManagementPsPowerSequenceDescription,
+    };
+    CmdData::SmartEnergyManagementPsData(SmartEnergyManagementPsData {
+        alternatives: Some(
+            ids.iter()
+                .map(|id| SmartEnergyManagementPsAlternatives {
+                    power_sequence: Some(vec![SmartEnergyManagementPsPowerSequence {
+                        description: Some(SmartEnergyManagementPsPowerSequenceDescription {
+                            sequence_id: Some(PowerSequenceId(*id)),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    })
+}
+
+/// A compressor that notifies a new state alone keeps its other offer, and everything else it
+/// said about this one. Which offer is meant comes from the payload or from a selector.
+#[test]
+fn a_partial_offer_is_merged_by_its_sequence() {
+    use eebus::model::{
+        Cmd, Filter, FilterSelectors, PowerSequenceId, PowerSequenceState,
+        SmartEnergyManagementPsData, SmartEnergyManagementPsDataSelectors,
+        SmartEnergyManagementPsDataSelectorsPowerSequenceDescription,
+        SmartEnergyManagementPsPowerSequenceState,
+    };
+
+    let change = |id: u32, named: bool| {
+        let CmdData::SmartEnergyManagementPsData(mut data) = offer(&[id]) else {
+            unreachable!()
+        };
+        let sequence = &mut data.alternatives.as_mut().unwrap()[0]
+            .power_sequence
+            .as_mut()
+            .unwrap()[0];
+        if !named {
+            sequence.description = None;
+        }
+        sequence.state = Some(SmartEnergyManagementPsPowerSequenceState {
+            state: Some(PowerSequenceState::Running),
+            ..Default::default()
+        });
+        CmdData::SmartEnergyManagementPsData(data)
+    };
+    let states = |held: &CmdData| -> Vec<(Option<PowerSequenceId>, bool)> {
+        let CmdData::SmartEnergyManagementPsData(SmartEnergyManagementPsData {
+            alternatives: Some(alternatives),
+            ..
+        }) = held
+        else {
+            panic!("offers")
+        };
+        alternatives
+            .iter()
+            .flat_map(|a| a.power_sequence.iter().flatten())
+            .map(|s| {
+                let id = s.description.as_ref().and_then(|d| d.sequence_id);
+                (id, s.state.is_some())
+            })
+            .collect()
+    };
+    let id = |id| Some(PowerSequenceId(id));
+
+    let by_payload = Cmd::with_data(change(2, true)).with_filter(Filter::partial());
+    let selector = SmartEnergyManagementPsDataSelectors {
+        power_sequence_description: Some(
+            SmartEnergyManagementPsDataSelectorsPowerSequenceDescription { sequence_id: id(2) },
+        ),
+        ..Default::default()
+    };
+    let by_selector = Cmd::with_data(change(2, false)).with_filter(Filter::partial().select(
+        FilterSelectors::SmartEnergyManagementPsDataSelectors(selector),
+    ));
+    for update in [by_payload, by_selector] {
+        let (events, held) = notified(vec![Cmd::with_data(offer(&[1, 2])), update]);
+        assert_eq!(
+            states(resolved(&events[1])),
+            [(id(1), false), (id(2), true)]
+        );
+        assert_eq!(held.as_ref(), Some(resolved(&events[1])));
+    }
+
+    // One not seen before is one more.
+    let another = Cmd::with_data(change(3, true)).with_filter(Filter::partial());
+    let (events, _) = notified(vec![Cmd::with_data(offer(&[1])), another]);
+    assert_eq!(
+        states(resolved(&events[1])),
+        [(id(1), false), (id(3), true)]
+    );
+}
+
+/// OHPCF withdraws an offer with a delete by `sequenceId`, on a function that is no list.
+#[test]
+fn a_notified_delete_by_sequence_withdraws_that_offer_only() {
+    use eebus::model::{
+        Cmd, Filter, FilterSelectors, PowerSequenceId, SmartEnergyManagementPsData,
+        SmartEnergyManagementPsDataSelectors,
+        SmartEnergyManagementPsDataSelectorsPowerSequenceDescription,
+        SmartEnergyManagementPsDataSelectorsPowerTimeSlotSchedule,
+    };
+
+    let nothing = || {
+        Cmd::with_data(CmdData::SmartEnergyManagementPsData(
+            SmartEnergyManagementPsData::default(),
+        ))
+    };
+    let by_sequence = SmartEnergyManagementPsDataSelectors {
+        power_sequence_description: Some(
+            SmartEnergyManagementPsDataSelectorsPowerSequenceDescription {
+                sequence_id: Some(PowerSequenceId(1)),
+            },
+        ),
+        ..Default::default()
+    };
+    let delete = |selectors| {
+        nothing().with_filter(Filter::delete().select(
+            FilterSelectors::SmartEnergyManagementPsDataSelectors(selectors),
+        ))
+    };
+
+    let (events, held) = notified(vec![Cmd::with_data(offer(&[1, 2])), delete(by_sequence)]);
+    assert_eq!(resolved(&events[1]), &offer(&[2]));
+    assert_eq!(held, Some(offer(&[2])));
+
+    // A selector this device cannot match withdraws nothing, and is not taken for resolved.
+    let by_slot = SmartEnergyManagementPsDataSelectors {
+        power_time_slot_schedule: Some(SmartEnergyManagementPsDataSelectorsPowerTimeSlotSchedule {
+            slot_number: Some(eebus::model::PowerTimeSlotNumber(1)),
+        }),
+        ..Default::default()
+    };
+    let (events, held) = notified(vec![Cmd::with_data(offer(&[1, 2])), delete(by_slot)]);
+    assert!(matches!(events[1], SpineEvent::UpdateUnresolved { .. }));
+    assert_eq!(held, Some(offer(&[1, 2])));
+}
+
+// ---- Writes are whole -------------------------------------------------------------
+
+/// A write of two entries of which one cannot be stored stores neither.
+#[test]
+fn a_write_that_fails_in_part_stores_nothing() {
+    // 029-audit-hardening/SR-027
+    use eebus::model::{Cmd, Filter};
+
+    let now = Duration::ZERO;
+    let mut guard = control_box();
+    let mut meter = sub_meter_writeable();
+    let (target, source) = bound_pair(&mut guard, &mut meter, now);
+    let stored = measurements(&[(Some(1), 10)]);
+    meter
+        .device_mut()
+        .resolve_mut(&target)
+        .unwrap()
+        .set_data(stored.clone())
+        .unwrap();
+
+    // The delete addresses what is there; the update names no entry at all.
+    let cmd = Cmd::with_data(measurements(&[(None, 5)]))
+        .with_filter(Filter::delete().select(measurement_selector(1)))
+        .with_filter(Filter::partial());
+    let write = command(&source, &target, 900, CmdClassifier::Write, cmd);
+    meter.handle_datagram(&round_trip(&write), now);
+
+    assert_eq!(answered(&mut meter), ErrorNumber::CommandRejected);
+    let feature = meter.device().resolve(&target).unwrap();
+    assert_eq!(
+        feature.data(&Function::MeasurementListData),
+        Some(&stored),
+        "the delete did not happen on its own"
+    );
+}
+
+/// Accepting a write is a decision; storing it is the engine's job, and the two can
+/// disagree. When they do, the peer was told the error, and so is the application.
+#[test]
+fn accepting_a_write_the_engine_cannot_store_is_reported() {
+    use eebus::model::{Cmd, Filter};
+
+    let now = Duration::ZERO;
+    let mut guard = control_box();
+    let mut pump_device = deciding_heat_pump();
+    let (target, source) = bound_pair(&mut guard, &mut pump_device, now);
+
+    // Two updates that each fit what is stored now, and together do not.
+    let half = eebus::spine::MAX_LIST_ENTRIES as u32 / 2 + 1;
+    let tokens: Vec<_> = [0, half]
+        .into_iter()
+        .map(|first| {
+            let entries = (first..first + half)
+                .map(|id| LoadControlLimitData {
+                    limit_id: Some(LoadControlLimitId(id)),
+                    is_limit_active: Some(true),
+                    ..Default::default()
+                })
+                .collect();
+            let data = CmdData::LoadControlLimitListData(LoadControlLimitListData {
+                load_control_limit_data: Some(entries),
+            });
+            let cmd = Cmd::with_data(data).with_filter(Filter::partial());
+            let write = command(
+                &source,
+                &target,
+                900 + u64::from(first),
+                CmdClassifier::Write,
+                cmd,
+            );
+            pump_device.handle_datagram(&round_trip(&write), now);
+            events(&mut pump_device)
+                .into_iter()
+                .find_map(|event| match event {
+                    SpineEvent::WriteRequested(write) => Some(write.token),
+                    _ => None,
+                })
+                .expect("the write was put to the application")
+        })
+        .collect();
+
+    assert_eq!(pump_device.accept_write(tokens[0], now), Ok(()));
+    assert_eq!(answered(&mut pump_device), ErrorNumber::None);
+    assert_eq!(
+        pump_device.accept_write(tokens[1], now),
+        Err(eebus::spine::WriteError::NotStored(
+            eebus::spine::FeatureError::TooManyEntries
+        ))
+    );
+    assert_eq!(answered(&mut pump_device), ErrorNumber::Overload);
+    assert_eq!(
+        pump_device.accept_write(tokens[1], now),
+        Err(eebus::spine::WriteError::UnknownToken),
+        "and the token resolves once"
+    );
+}
+
+// ---- Changing an entity at runtime ------------------------------------------------
+
+/// §7.1.5 rule 6: subscribers hear of exactly the features that changed.
+#[test]
+fn a_modified_entity_announces_what_changed_and_drops_what_hung_on_it() {
+    use eebus::model::NetworkManagementStateChange as Change;
+
+    let now = Duration::ZERO;
+    let mut guard = control_box();
+    let mut pump_device = heat_pump();
+    let (target, _) = bound_pair(&mut guard, &mut pump_device, now);
+    let device = pump_device.device().address().clone();
+    guard.discover(&device, now);
+    guard.subscribe_to_discovery(&device, now);
+    pump(&mut guard, &mut pump_device, now);
+    let _ = events(&mut guard);
+
+    // Storing a value is no change of the entity.
+    pump_device
+        .modify_entity(
+            &[1],
+            |entity| {
+                entity
+                    .feature_mut(eebus::model::AddressFeature(1))
+                    .unwrap()
+                    .set_data(limit(1_000.0))
+                    .unwrap();
+            },
+            now,
+        )
+        .unwrap();
+    assert!(pump_device.poll_transmit().is_none());
+
+    pump_device
+        .modify_entity(
+            &[1],
+            |entity| {
+                entity
+                    .remove_feature(eebus::model::AddressFeature(1))
+                    .expect("the LoadControl feature");
+                entity.add_feature(LocalFeature::new(
+                    3,
+                    FeatureType::Measurement,
+                    eebus::model::Role::Server,
+                ))
+            },
+            now,
+        )
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        pump_device.relations().bindings().is_empty(),
+        "the binding went with its feature"
+    );
+    let announced = pump_device.poll_transmit().expect("the announcement");
+    let Some(CmdData::NodeManagementDetailedDiscoveryData(data)) =
+        &announced.payload.as_ref().unwrap().cmd.as_ref().unwrap()[0].data
+    else {
+        panic!("detailed discovery");
+    };
+    let mut changes: Vec<_> = data
+        .feature_information
+        .iter()
+        .flatten()
+        .filter_map(|entry| entry.description.as_ref())
+        .map(|d| {
+            let feature = d.feature_address.as_ref().and_then(|a| a.feature);
+            (feature.unwrap().get(), d.last_state_change.unwrap())
+        })
+        .collect();
+    changes.sort_by_key(|(feature, _)| *feature);
+    assert_eq!(changes, [(1, Change::Removed), (3, Change::Added)]);
+
+    guard.handle_datagram(&round_trip(&announced), now);
+    pump(&mut guard, &mut pump_device, now);
+    let remote = guard.peer(&device).unwrap();
+    assert!(remote.feature_at(&target).is_none());
+    assert!(
+        remote.entity(&[1]).unwrap().features.len() == 2,
+        "the untouched feature stayed"
+    );
+    assert!(
+        remote
+            .use_case("limitationOfPowerConsumption", "ControllableSystem")
+            .is_none(),
+        "and the use case anchored on the removed one is withdrawn"
+    );
+}
+
+// ---- Requests under more than one counter -----------------------------------------
+
+/// A retry goes out under a counter of its own, and still belongs to the first request.
+#[test]
+fn a_retry_is_traced_back_to_its_request_and_cancelled_with_it() {
+    let now = Duration::ZERO;
+    let mut guard = control_box();
+    let request = guard.discover(heat_pump().device().address(), now)[0];
+    while guard.poll_transmit().is_some() {}
+
+    let retry = loop {
+        let deadline = guard.poll_timeout().expect("a retry is due");
+        guard.handle_timeout(deadline);
+        let sent: Vec<MsgCounter> = core::iter::from_fn(|| guard.poll_transmit())
+            .filter_map(|datagram| datagram.header.unwrap().msg_counter)
+            .collect();
+        if let Some(found) = sent
+            .iter()
+            .find(|counter| guard.request_for(**counter) == Some(request))
+        {
+            break *found;
+        }
+    };
+    assert_ne!(retry, request);
+    assert_eq!(guard.request_for(request), Some(request));
+
+    guard.cancel_request(request);
+    assert_eq!(guard.request_for(retry), None);
+    assert!(
+        !exhaust_retries(&mut guard).iter().any(|event| matches!(
+            event,
+            SpineEvent::RequestTimedOut { request: gone, .. } if *gone == request
+        )),
+        "a cancelled request is not given up on later"
+    );
+}
+
+// ---- Restricted reads -------------------------------------------------------------
+
+/// §5.3.4.7.1: several selectors in one filter pick what any of them picks.
+#[test]
+fn a_read_with_two_selectors_returns_both_entries() {
+    use eebus::model::{Cmd, Filter};
+
+    let now = Duration::ZERO;
+    let guard = control_box();
+    let mut meter = sub_meter();
+    let target = meter.device().address_of(&[1], 1);
+    meter
+        .device_mut()
+        .resolve_mut(&target)
+        .unwrap()
+        .set_data(measurements(&[(Some(1), 10), (Some(2), 20), (Some(3), 30)]))
+        .unwrap();
+
+    let read = command(
+        &guard.device().address_of(&[1], 1),
+        &target,
+        1,
+        CmdClassifier::Read,
+        Cmd::read(Function::MeasurementListData).with_filter(
+            Filter::partial()
+                .select(measurement_selector(1))
+                .select(measurement_selector(3)),
+        ),
+    );
+    meter.handle_datagram(&round_trip(&read), now);
+    let answer = meter.poll_transmit().expect("a reply");
+    assert_eq!(
+        answer.payload.unwrap().cmd.unwrap()[0].data,
+        Some(measurements(&[(Some(1), 10), (Some(3), 30)]))
+    );
+}
+
+// ---- Numbers as other stacks write them -------------------------------------------
+
+/// A whole number written as a float is the whole number. One that is not whole is refused.
+#[test]
+fn an_integral_float_token_is_read_exactly() {
+    let datagram = |number: &str| {
+        format!(
+            concat!(
+                r#"{{"datagram":[{{"header":[{{"specificationVersion":"1.3.0"}},"#,
+                r#"{{"addressSource":[{{"device":"d:_i:1_Tool"}},{{"entity":[1]}},{{"feature":1}}]}},"#,
+                r#"{{"addressDestination":[{{"entity":[1]}},{{"feature":1}}]}},"#,
+                r#"{{"msgCounter":7.0}},{{"cmdClassifier":"notify"}}]}},"#,
+                r#"{{"payload":[{{"cmd":[[{{"measurementListData":[{{"measurementData":["#,
+                r#"[{{"measurementId":1e0}},{{"value":[{{"number":{}}},{{"scale":0}}]}}]]}}]}}]]}}]}}]}}"#
+            ),
+            number
+        )
+    };
+    let decoded: Datagram =
+        eebus::model::from_json_str(&datagram("9.00719925474099e+15")).expect("decodes");
+    assert_eq!(decoded.header.unwrap().msg_counter, Some(MsgCounter(7)));
+    assert_eq!(
+        decoded.payload.unwrap().cmd.unwrap()[0].data,
+        Some(measurements(&[(Some(1), 9_007_199_254_740_990)]))
+    );
+    for refused in ["4200.5", "1e19", "1e-1"] {
+        assert!(
+            eebus::model::from_json_str(&datagram(refused)).is_err(),
+            "{refused}"
+        );
+    }
+}
+
+// ---- Bounds and unions ------------------------------------------------------------
+
+/// A list at its bound still takes updates of what it holds.
+#[test]
+fn a_full_list_can_still_be_updated() {
+    use eebus::model::{Cmd, Filter};
+
+    let now = Duration::ZERO;
+    let mut guard = control_box();
+    let mut meter = sub_meter_writeable();
+    let (target, source) = bound_pair(&mut guard, &mut meter, now);
+    let full: Vec<_> = (0..eebus::spine::MAX_LIST_ENTRIES as u32)
+        .map(|id| (Some(id), 1))
+        .collect();
+    meter
+        .device_mut()
+        .resolve_mut(&target)
+        .unwrap()
+        .set_data(measurements(&full))
+        .unwrap();
+
+    let cmd = Cmd::with_data(measurements(&[(Some(3), 2)])).with_filter(Filter::partial());
+    let write = command(&source, &target, 900, CmdClassifier::Write, cmd);
+    meter.handle_datagram(&round_trip(&write), now);
+    assert_eq!(answered(&mut meter), ErrorNumber::None);
+}
+
+/// A list longer than this device keeps is refused before it is merged, so its length costs
+/// a count rather than a comparison of every entry with every other.
+#[test]
+fn an_oversized_partial_update_is_not_merged() {
+    // 029-audit-hardening/SR-030
+    use eebus::model::{Cmd, Filter};
+
+    let baseline = measurements(&[(Some(1), 10)]);
+    let entries: Vec<_> = (0..=eebus::spine::MAX_LIST_ENTRIES as u32)
+        .map(|id| (Some(id), 1))
+        .collect();
+    let (events, held) = notified(vec![
+        Cmd::with_data(baseline.clone()),
+        Cmd::with_data(measurements(&entries)).with_filter(Filter::partial()),
+    ]);
+    assert!(matches!(events[1], SpineEvent::UpdateUnresolved { .. }));
+    assert_eq!(held, Some(baseline));
+}
+
+/// The union holds for detailed discovery too: two feature types find both features.
+#[test]
+fn a_discovery_read_for_two_feature_types_returns_both() {
+    use eebus::model::{
+        Filter, FilterSelectors, NodeManagementDetailedDiscoveryDataSelectors as Selectors,
+        NodeManagementDetailedDiscoveryDataSelectorsFeatureInformation as OfFeature,
+    };
+
+    let mut pump_device = heat_pump();
+    let of_type = |feature_type| {
+        FilterSelectors::NodeManagementDetailedDiscoveryDataSelectors(Selectors {
+            feature_information: Some(OfFeature {
+                feature_type: Some(feature_type),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let read = read_with(
+        &control_box().device().address_of(&[1], 1),
+        &node_management(pump_device.device().address()),
+        Function::NodeManagementDetailedDiscoveryData,
+        Filter::partial()
+            .select(of_type(FeatureType::LoadControl))
+            .select(of_type(FeatureType::DeviceDiagnosis)),
+    );
+    pump_device.handle_datagram(&read, Duration::ZERO);
+
+    let answer = pump_device.poll_transmit().expect("a reply");
+    let Some(CmdData::NodeManagementDetailedDiscoveryData(found)) =
+        &answer.payload.as_ref().unwrap().cmd.as_ref().unwrap()[0].data
+    else {
+        panic!("expected discovery data, saw {answer:?}");
+    };
+    assert_eq!(found.feature_information.as_ref().unwrap().len(), 2);
 }

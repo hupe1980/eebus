@@ -51,7 +51,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(UseCaseInformationData => UseCaseInformationListDataSelectors { address, actor } unsupported { use_case_support: "useCaseSupport" });
+crate::eebus_selectors!(UseCaseInformationData => UseCaseInformationListDataSelectors { address, actor } unsupported { use_case_support });
 
 crate::eebus_struct! {
     /// `UseCaseInformationListDataType`.

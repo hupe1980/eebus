@@ -225,12 +225,7 @@ impl Identity {
         if public_key.as_ref() != rcgen::PublicKeyData::der_bytes(&key) {
             return Err(CertError::KeyMismatch);
         }
-        let ski = ski_from_public_key(&key);
-        // Of any length: one peer reading a 20-byte identifier and another falling back to
-        // the digest would each see a different node.
-        if ski_extension(&certificate).is_some_and(|id| id != ski.as_bytes()) {
-            return Err(CertError::SkiMismatch);
-        }
+        let ski = verified_ski(&certificate)?;
         Ok(Identity {
             ski,
             certificate: certificate_der.to_vec(),
@@ -355,6 +350,23 @@ fn subject_key_identifier_extension(ski: &Ski) -> rcgen::CustomExtension {
     rcgen::CustomExtension::from_oid_content(OID_SUBJECT_KEY_IDENTIFIER, content)
 }
 
+/// An identity whose certificate claims `ski` over a key of its own: an impostor's.
+#[cfg(test)]
+pub(crate) fn claiming(ski: Ski, name: &str) -> Identity {
+    let key = rcgen::KeyPair::generate_for(ALGORITHM).unwrap();
+    let mut certificate = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    certificate
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    certificate.custom_extensions = alloc::vec![subject_key_identifier_extension(&ski)];
+    let certificate = certificate.self_signed(&key).unwrap();
+    Identity {
+        ski,
+        certificate: certificate.der().to_vec(),
+        key,
+    }
+}
+
 /// Reads a private key back from the PKCS#8 DER [`Identity::key_der`] produced.
 ///
 /// Pair it with [`self_signed_with`] to re-issue a certificate without changing the
@@ -400,38 +412,52 @@ pub fn ski_from_public_key(key: &impl rcgen::PublicKeyData) -> Ski {
     ski_of(key.der_bytes())
 }
 
-/// Reads the SKI out of a DER-encoded certificate.
+/// The SKI of a DER-encoded certificate: the SHA-1 of its public key.
 ///
-/// The Subject Key Identifier extension is used where it is present. Where it is not,
-/// the digest is computed from the public key, which SHIP §12.2 permits and which is what
-/// lets a device whose certificate predates this rule still be identified.
+/// Always computed. A certificate may also *state* a Subject Key Identifier, and whoever
+/// signed it wrote that: a self-signed one can name any node on the network, and every
+/// node's SKI is in its mDNS record. SHIP §12.2 therefore has the receiver compute the
+/// digest and end the connection when the two differ.
+///
+/// # Errors
+///
+/// [`CertError::SkiMismatch`] if the certificate states an identifier, of any length, that
+/// is not its key's; [`CertError::Parse`] if it is not a certificate.
 pub fn ski_from_der(der: &[u8]) -> Result<Ski, CertError> {
     use x509_parser::prelude::*;
 
     let (_, certificate) =
         X509Certificate::from_der(der).map_err(|e| CertError::Parse(format!("{e}")))?;
+    verified_ski(&certificate)
+}
 
-    if let Some(id) = ski_extension(&certificate)
-        && let Ok(bytes) = <[u8; Ski::LEN]>::try_from(id)
-    {
-        return Ok(Ski::from_bytes(bytes));
+/// The SKI of the certificate's key, refused if the certificate claims a different one.
+fn verified_ski(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<Ski, CertError> {
+    let ski = ski_of(&certificate.public_key().subject_public_key.data);
+    match ski_extension(certificate)? {
+        Some(claimed) if claimed != ski.as_bytes() => Err(CertError::SkiMismatch),
+        _ => Ok(ski),
     }
-
-    Ok(ski_of(&certificate.public_key().subject_public_key.data))
 }
 
 /// The value of a certificate's Subject Key Identifier extension, of whatever length.
+///
+/// An extension that is repeated or does not decode is an error rather than an absence:
+/// read as absent, it would carry a claim past the comparison.
 fn ski_extension<'a>(
     certificate: &'a x509_parser::certificate::X509Certificate<'_>,
-) -> Option<&'a [u8]> {
+) -> Result<Option<&'a [u8]>, CertError> {
     use x509_parser::extensions::ParsedExtension;
 
     let extension = certificate
         .get_extension_unique(&x509_parser::oid_registry::OID_X509_EXT_SUBJECT_KEY_IDENTIFIER)
-        .ok()??;
-    match extension.parsed_extension() {
-        ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0),
-        _ => None,
+        .map_err(|e| CertError::Parse(format!("{e}")))?;
+    match extension.map(|extension| extension.parsed_extension()) {
+        Some(ParsedExtension::SubjectKeyIdentifier(id)) => Ok(Some(id.0)),
+        Some(_) => Err(CertError::SkiMismatch),
+        None => Ok(None),
     }
 }
 
@@ -771,6 +797,7 @@ mod tests {
     /// computes is the key's SKI, so there is nothing to disagree with.
     #[test]
     fn a_certificate_without_a_ski_extension_is_restored() {
+        // 029-audit-hardening/SR-020
         let key = p256();
         let certificate = foreign_certificate(&key, |_| {});
         let restored = Identity::from_der(&certificate, &key.serialize_der()).unwrap();

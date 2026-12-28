@@ -27,7 +27,7 @@
 //! use eebus::usecases::monitoring::{Measurand, MonitoredUnit, Quantity, Readings};
 //!
 //! // A car reporting what it is drawing on each phase, and what it has taken so far.
-//! let mut car = evcem::monitored_unit(1)
+//! let mut car = evcem::monitored_unit()
 //!     .with(Measurand::on(Quantity::Current, Phase::A))
 //!     .with(Measurand::unphased(Quantity::EnergyCharged));
 //! car.set(&Measurand::on(Quantity::Current, Phase::A), 15.8);
@@ -47,6 +47,7 @@ use crate::model::{EntityType, FeatureType, Function};
 use crate::usecases::descriptor::{ActorRole, FunctionUse, Scenario, Support, UseCaseDescriptor};
 use crate::usecases::monitoring::{MonitoredUnit, Naming};
 
+use super::charging::ELECTRICAL_CONNECTION;
 use super::{actors, names};
 
 /// The version this implementation speaks.
@@ -57,11 +58,10 @@ pub const NAMING: Naming = Naming::EvCharging;
 
 /// A [`MonitoredUnit`] set up to publish a car's charging measurements.
 ///
-/// `connection` is the `electricalConnectionId`, which SHALL be the same one the car uses
-/// for [`opev`](super::opev): the limits and the measurements describe one connection, and
-/// a manager that saw two would not know which current belonged to which limit.
-pub fn monitored_unit(connection: u32) -> MonitoredUnit {
-    MonitoredUnit::new(connection).naming(NAMING)
+/// On the car's one electrical connection, with the identifiers [`opev`](super::opev) uses:
+/// the current measured on a phase is the one the limit applies to.
+pub fn monitored_unit() -> MonitoredUnit {
+    MonitoredUnit::new(ELECTRICAL_CONNECTION.get()).naming(NAMING)
 }
 
 const EV_ENTITIES: &[EntityType] = &[EntityType::EV];
@@ -195,7 +195,7 @@ mod tests {
     /// Table 6: the three descriptions, each with the scope its scenario fixes.
     #[test]
     fn the_three_scenarios_describe_themselves_as_the_specification_asks() {
-        let unit = monitored_unit(1)
+        let unit = monitored_unit()
             .with(Measurand::on(Quantity::Current, Phase::A))
             .with(Measurand::on(Quantity::Power, Phase::A))
             .with(Measurand::unphased(Quantity::EnergyCharged));
@@ -253,7 +253,7 @@ mod tests {
     fn a_manager_can_read_back_what_each_phase_drew() {
         use crate::usecases::monitoring::Readings;
 
-        let mut car = monitored_unit(1)
+        let mut car = monitored_unit()
             .with(Measurand::on(Quantity::Current, Phase::A))
             .with(Measurand::on(Quantity::Current, Phase::B));
         car.set(&Measurand::on(Quantity::Current, Phase::A), 16.0);

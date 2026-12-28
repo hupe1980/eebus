@@ -32,3 +32,6 @@ pub use node::*;
 
 mod reconnect;
 pub use reconnect::*;
+
+mod trust;
+pub use trust::*;

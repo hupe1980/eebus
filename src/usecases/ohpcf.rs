@@ -51,14 +51,15 @@
 //! use core::time::Duration;
 //! use eebus::usecases::ohpcf::{self, CompressorOffer, Durations, Flexibility, Interrupt};
 //!
-//! // The compressor could run at 2.4 kW; the CEM may stop it, and it needs 20 minutes
-//! // once it starts.
-//! let offer = Flexibility::offered(2_400.0)
+//! // The compressor could run at 2.4 kW some time in the next eight hours; the CEM may stop
+//! // it, and it needs 20 minutes once it starts.
+//! let now = Duration::ZERO;
+//! let offer = Flexibility::offered(2_400.0, now..now + Duration::from_secs(8 * 3_600))
 //!     .interruptible(Interrupt::Stoppable)
 //!     .lasting(Durations::new().at_least(Duration::from_secs(20 * 60)));
 //!
 //! // What the CEM makes of it.
-//! let read = CompressorOffer::read(&offer.data()).expect("an offer");
+//! let read = CompressorOffer::read(&offer.data(now)).expect("an offer");
 //! assert!(read.is_available(), "inactive and unscheduled: it is on offer");
 //! assert_eq!(read.power_watts, Some(2_400.0));
 //! assert!(read.is_stoppable);
@@ -113,6 +114,7 @@
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::time::Duration;
 
 use crate::model::{
@@ -123,9 +125,10 @@ use crate::model::{
     SmartEnergyManagementPsPowerSequence, SmartEnergyManagementPsPowerSequenceDescription,
     SmartEnergyManagementPsPowerSequenceOperatingConstraintsDuration,
     SmartEnergyManagementPsPowerSequenceOperatingConstraintsInterrupt,
-    SmartEnergyManagementPsPowerSequenceSchedule, SmartEnergyManagementPsPowerSequenceState,
-    SmartEnergyManagementPsPowerTimeSlot, SmartEnergyManagementPsPowerTimeSlotSchedule,
-    SmartEnergyManagementPsPowerTimeSlotValueList,
+    SmartEnergyManagementPsPowerSequenceSchedule,
+    SmartEnergyManagementPsPowerSequenceScheduleConstraints,
+    SmartEnergyManagementPsPowerSequenceState, SmartEnergyManagementPsPowerTimeSlot,
+    SmartEnergyManagementPsPowerTimeSlotSchedule, SmartEnergyManagementPsPowerTimeSlotValueList,
     SmartEnergyManagementPsPowerTimeSlotValueListValue, UnitOfMeasurement,
 };
 use crate::spine::{LocalFeature, Operations};
@@ -311,7 +314,13 @@ impl Durations {
 /// The compressor's optional power consumption process, as it stands.
 ///
 /// Hold one, render it with [`data`](Self::data) whenever a peer reads or subscribes, and
-/// feed it every write the CEM makes with [`apply`](Self::apply). It is a state machine of
+/// feed it every write the CEM makes with [`apply`](Self::apply).
+///
+/// Its times are instants on the clock `now` is taken from; the wire carries what is left of
+/// them, because every time in this feature is relative to the message. A document stored on
+/// the feature therefore ages: [`publish`](Self::publish) it again whenever the engine is
+/// driven, which sends nothing and keeps a peer's next read correct.
+/// It is a state machine of
 /// six states, and it refuses what the specification does not allow rather than accepting
 /// it and doing nothing — a CEM that pauses a process which is not running has made a
 /// mistake, and being told so is more use than an acknowledgement that changes nothing.
@@ -324,13 +333,20 @@ pub struct Flexibility {
     interrupt: Interrupt,
     durations: Durations,
     state: PowerSequenceState,
+    /// The earliest start and the latest end, as instants.
+    window: Range<Duration>,
+    /// The scheduled start, as an instant.
     start_time: Option<Duration>,
     /// Whether there is a process at all. `false` is phase D, [OHPCF-003].
     offered: bool,
 }
 
 impl Flexibility {
-    /// An offer: the compressor could run at this many watts, and will not start by itself.
+    /// An offer: the compressor could run at this many watts within `window`, and will not
+    /// start by itself.
+    ///
+    /// `window` runs from the earliest start to the latest end, as instants on the clock
+    /// `now` is taken from. Table 11 makes both mandatory (`scheduleConstraints`).
     ///
     /// Phase A. `state: inactive`, no `schedule` — which is exactly what [OHPCF-011/3]
     /// means by "will not be started autonomously by the server", since Table 11 says an
@@ -339,7 +355,7 @@ impl Flexibility {
     /// The default interrupt is [`Interrupt::Stoppable`], the weaker of the two that
     /// satisfies [OHPCF-011/7]; say otherwise with
     /// [`interruptible`](Self::interruptible).
-    pub fn offered(power_watts: f64) -> Self {
+    pub fn offered(power_watts: f64, window: Range<Duration>) -> Self {
         Self {
             sequence: SEQUENCE_ID,
             alternatives: ALTERNATIVES_ID,
@@ -348,6 +364,7 @@ impl Flexibility {
             interrupt: Interrupt::Stoppable,
             durations: Durations::new(),
             state: PowerSequenceState::Inactive,
+            window,
             start_time: None,
             offered: true,
         }
@@ -390,15 +407,12 @@ impl Flexibility {
         self.state.clone()
     }
 
-    /// How long from now the process is due to start, once the CEM has said.
+    /// The instant the process is due to start, once the CEM has said: the time to call
+    /// [`start`](Self::start).
     ///
-    /// A **span**, not an instant, and that is the schema's doing rather than a
-    /// simplification: `SmartEnergyManagementPs` restricts `schedule.startTime` to
-    /// `xs:duration` (SPINE 1.3.0 `EEBus_SPINE_TS_SmartEnergyManagementPs.xsd`), where the
-    /// generic `PowerSequences` feature it derives from allows the
-    /// `AbsoluteOrRelativeTimeType` union. So `PT0S` is "now" and `PT2H` is "in two hours",
-    /// and a wall-clock instant is not expressible here at all — which is the right answer
-    /// for a compressor that may have no clock to read one against.
+    /// The CEM names it as a span from its message, since `SmartEnergyManagementPs`
+    /// restricts `schedule.startTime` to `xs:duration`. [`apply`](Self::apply) fixes that
+    /// span to the clock, so a schedule does not move when it is announced again.
     pub fn start_time(&self) -> Option<Duration> {
         self.start_time
     }
@@ -427,9 +441,10 @@ impl Flexibility {
         self.start_time = None;
     }
 
-    /// Offers it again, from `inactive` with no schedule (phase A).
-    pub fn offer_again(&mut self) {
+    /// Offers it again within `window`, from `inactive` with no schedule (phase A).
+    pub fn offer_again(&mut self, window: Range<Duration>) {
         self.offered = true;
+        self.window = window;
         self.state = PowerSequenceState::Inactive;
         self.start_time = None;
     }
@@ -459,12 +474,13 @@ impl Flexibility {
         self.start_time = None;
     }
 
-    /// Renders the whole `smartEnergyManagementPsData`.
+    /// Renders the whole `smartEnergyManagementPsData`, with every time as what is left of
+    /// it at `now`. One that has passed is `PT0S`.
     ///
     /// `nodeScheduleInformation` is always here, even in phase D: Table 11's note says
     /// those elements "SHALL always be set properly even if currently no optional or
     /// scheduled power consumption process is available".
-    pub fn data(&self) -> CmdData {
+    pub fn data(&self, now: Duration) -> CmdData {
         CmdData::SmartEnergyManagementPsData(SmartEnergyManagementPsData {
             node_schedule_information: Some(SmartEnergyManagementPsDataNodeScheduleInformation {
                 // Table 11 fixes all three of these values for this use case.
@@ -476,7 +492,7 @@ impl Flexibility {
             }),
             // [OHPCF-003]: no alternatives at all is "there is no process".
             alternatives: Some(if self.offered {
-                vec![self.alternative()]
+                vec![self.alternative(now)]
             } else {
                 Vec::new()
             }),
@@ -498,10 +514,11 @@ impl Flexibility {
         &self,
         engine: &mut crate::spine::Engine,
         feature: &crate::model::FeatureAddress,
+        now: Duration,
     ) {
         let address = feature.clone();
         if let Some(feature) = engine.device_mut().resolve_mut(&address) {
-            let _ = feature.set_data(self.data());
+            let _ = feature.set_data(self.data(now));
         }
     }
 
@@ -520,11 +537,12 @@ impl Flexibility {
         feature: &crate::model::FeatureAddress,
         now: Duration,
     ) {
-        self.publish(engine, feature);
+        self.publish(engine, feature, now);
         engine.notify(feature, &Function::SmartEnergyManagementPsData, now);
     }
 
-    fn alternative(&self) -> SmartEnergyManagementPsAlternatives {
+    fn alternative(&self, now: Duration) -> SmartEnergyManagementPsAlternatives {
+        let left = |at: Duration| crate::model::format_iso8601_duration(at.saturating_sub(now));
         SmartEnergyManagementPsAlternatives {
             relation: Some(SmartEnergyManagementPsAlternativesRelation {
                 alternatives_id: Some(self.alternatives),
@@ -549,10 +567,16 @@ impl Flexibility {
                 // An absent `schedule` is [OHPCF-011/3]: not started autonomously.
                 schedule: self.start_time.map(|start| {
                     SmartEnergyManagementPsPowerSequenceSchedule {
-                        start_time: Some(crate::model::format_iso8601_duration(start)),
+                        start_time: Some(left(start)),
                         ..Default::default()
                     }
                 }),
+                schedule_constraints: Some(
+                    SmartEnergyManagementPsPowerSequenceScheduleConstraints {
+                        earliest_start_time: Some(left(self.window.start)),
+                        latest_end_time: Some(left(self.window.end)),
+                    },
+                ),
                 operating_constraints_interrupt: Some(
                     SmartEnergyManagementPsPowerSequenceOperatingConstraintsInterrupt {
                         // Table 11 has each flag present only when it is true, and
@@ -606,6 +630,8 @@ impl Flexibility {
     /// * a schedule for a process that has already started — §2.5.2 permits a re-schedule
     ///   "as long as the scheduled process did not start", and after that only the state
     ///   commands apply;
+    /// * a start outside the announced window, or one so late that the least running time
+    ///   does not fit before its end;
     /// * a stop on a process the compressor did not announce as stoppable, and a pause on
     ///   one it did not announce as pausable ([OHPCF-011/5], [OHPCF-011/6]);
     /// * a pause on something that is not running, and a resume on something that is not
@@ -614,7 +640,7 @@ impl Flexibility {
     ///
     /// On success the state has already moved: an accepted write is a change, and the
     /// caller's next [`data`](Self::data) reflects it.
-    pub fn apply(&mut self, resolved: &CmdData) -> Result<Request, Refused> {
+    pub fn apply(&mut self, resolved: &CmdData, now: Duration) -> Result<Request, Refused> {
         let CmdData::SmartEnergyManagementPsData(data) = resolved else {
             return Err(Refused::NotThisFunction);
         };
@@ -646,12 +672,12 @@ impl Flexibility {
             .as_ref()
             .and_then(|schedule| schedule.start_time.as_ref())
         {
-            return self.schedule(start);
+            return self.schedule(start, now);
         }
         Err(Refused::NothingAsked)
     }
 
-    fn schedule(&mut self, start: &str) -> Result<Request, Refused> {
+    fn schedule(&mut self, start: &str, now: Duration) -> Result<Request, Refused> {
         // The schema restricts this element to `xs:duration`, so a value that is not one
         // is refused rather than stored and echoed back. A compressor that accepted
         // `2026-09-04T13:00:00Z` here — the shape the *generic* PowerSequences feature
@@ -659,9 +685,15 @@ impl Flexibility {
         // `scheduled` and start at a time neither side agrees on.
         let start =
             crate::model::parse_iso8601_duration(start).ok_or(Refused::UnreadableStartTime)?;
+        // A peer chose the span, so the sum may not fit.
+        let start = now.saturating_add(start);
         match self.state {
             // §2.5.2 A: a re-schedule is the same command, and only before it starts.
             PowerSequenceState::Inactive | PowerSequenceState::Scheduled => {
+                let run = self.durations.active_min.unwrap_or_default();
+                if start < self.window.start || start.saturating_add(run) > self.window.end {
+                    return Err(Refused::OutsideTheWindow);
+                }
                 self.start_time = Some(start);
                 self.state = PowerSequenceState::Scheduled;
                 Ok(Request::Schedule { start_time: start })
@@ -722,7 +754,7 @@ impl Flexibility {
 pub enum Request {
     /// [OHPCF-021]: run the announced process, starting then.
     Schedule {
-        /// How long from now the CEM asked it to start — `PT0S` for immediately.
+        /// The instant to start at, on the clock [`Flexibility::apply`] was given.
         start_time: Duration,
     },
     /// [OHPCF-022/1]: abort it.
@@ -757,6 +789,10 @@ pub enum Refused {
     /// on.
     #[error("`startTime` here is an ISO 8601 duration, such as `PT0S` or `PT2H`")]
     UnreadableStartTime,
+    /// The start lies outside the announced `scheduleConstraints`, or leaves less than the
+    /// least running time before their end.
+    #[error("the process cannot run at that time; keep to the announced window")]
+    OutsideTheWindow,
     /// A schedule arrived for a process that has already started (§2.5.2).
     #[error("the process has already started; only stop, pause and resume apply now")]
     AlreadyStarted,
@@ -806,10 +842,12 @@ impl crate::usecases::signals::Signals for Flexibility {
     /// message, and there is nothing on the wire to observe it by.
     ///
     /// ```
+    /// use core::time::Duration;
     /// use eebus::usecases::ohpcf::{Flexibility, Interrupt};
     /// use eebus::usecases::signals::Signals;
     ///
-    /// let offer = Flexibility::offered(2_400.0).interruptible(Interrupt::Either);
+    /// let offer = Flexibility::offered(2_400.0, Duration::ZERO..Duration::from_secs(3_600))
+    ///     .interruptible(Interrupt::Either);
     /// let signals = offer.signals(());
     /// assert_eq!(signals.get("ohpcf:state").and_then(|v| v.as_str()), Some("inactive"));
     /// assert_eq!(signals.get("ohpcf:power").and_then(|v| v.as_f64()), Some(2_400.0));
@@ -843,8 +881,7 @@ impl crate::usecases::signals::Signals for Flexibility {
             .with(Signal::new(
                 "ohpcf:startTime",
                 match self.start_time {
-                    // Seconds from now, as the element itself is a span. The other two
-                    // durations in this set are reported the same way.
+                    // Seconds on the device's clock: the instant it will start at.
                     Some(start) => SignalValue::Number(start.as_secs_f64()),
                     None => SignalValue::Absent,
                 },
@@ -901,6 +938,10 @@ pub struct CompressorOffer {
     /// here has broken the schema, and this reads [`None`] for it rather than a number
     /// nobody sent.
     pub start_time: Option<Duration>,
+    /// How long from now it may start at the earliest (`scheduleConstraints`).
+    pub earliest_start: Option<Duration>,
+    /// How long from now it has to have ended (`scheduleConstraints`).
+    pub latest_end: Option<Duration>,
     /// Whether the CEM may abort it.
     pub is_stoppable: bool,
     /// Whether the CEM may pause and resume it.
@@ -933,6 +974,7 @@ impl CompressorOffer {
         let description = sequence.description.as_ref();
         let interrupt = sequence.operating_constraints_interrupt.as_ref();
         let durations = sequence.operating_constraints_duration.as_ref();
+        let constraints = sequence.schedule_constraints.as_ref();
         let state = sequence.state.as_ref();
 
         let value = sequence
@@ -963,6 +1005,12 @@ impl CompressorOffer {
                 .schedule
                 .as_ref()
                 .and_then(|schedule| schedule.start_time.as_deref())
+                .and_then(crate::model::parse_iso8601_duration),
+            earliest_start: constraints
+                .and_then(|c| c.earliest_start_time.as_deref())
+                .and_then(crate::model::parse_iso8601_duration),
+            latest_end: constraints
+                .and_then(|c| c.latest_end_time.as_deref())
                 .and_then(crate::model::parse_iso8601_duration),
             is_stoppable: interrupt.and_then(|i| i.is_stoppable) == Some(true),
             is_pausable: interrupt.and_then(|i| i.is_pausable) == Some(true),
@@ -1330,8 +1378,14 @@ pub static CEM: UseCaseDescriptor = UseCaseDescriptor {
 mod tests {
     use super::*;
 
+    const NOW: Duration = Duration::from_secs(1_000);
+
+    fn window() -> Range<Duration> {
+        NOW..NOW + Duration::from_secs(8 * 3_600)
+    }
+
     fn an_offer() -> Flexibility {
-        Flexibility::offered(2_400.0)
+        Flexibility::offered(2_400.0, window())
             .interruptible(Interrupt::Either)
             .lasting(
                 Durations::new()
@@ -1344,7 +1398,7 @@ mod tests {
     #[test]
     fn an_offer_says_it_will_not_start_by_itself() {
         let offer = an_offer();
-        let read = CompressorOffer::read(&offer.data()).expect("an offer");
+        let read = CompressorOffer::read(&offer.data(NOW)).expect("an offer");
 
         assert_eq!(read.state, PowerSequenceState::Inactive);
         assert_eq!(
@@ -1368,21 +1422,67 @@ mod tests {
         let write = activate(SEQUENCE_ID, Duration::from_secs(2 * 3_600));
 
         assert_eq!(
-            compressor.apply(&write),
+            compressor.apply(&write, NOW),
             Ok(Request::Schedule {
-                start_time: Duration::from_secs(7_200)
+                start_time: NOW + Duration::from_secs(7_200)
             })
         );
         assert_eq!(compressor.state(), PowerSequenceState::Scheduled);
 
-        let read = CompressorOffer::read(&compressor.data()).expect("a process");
+        let read = CompressorOffer::read(&compressor.data(NOW)).expect("a process");
         assert!(read.is_active() && !read.is_available());
         assert_eq!(read.start_time, Some(Duration::from_secs(7_200)));
 
         // [OHPCF-012/4]: the compressor begins on its own, and the CEM hears about it.
         compressor.start();
-        let read = CompressorOffer::read(&compressor.data()).expect("a process");
+        let read = CompressorOffer::read(&compressor.data(NOW)).expect("a process");
         assert_eq!(read.state, PowerSequenceState::Running);
+    }
+
+    /// A schedule is an instant: announced an hour later, there is an hour less to wait.
+    #[test]
+    fn an_announced_time_counts_down() {
+        let mut compressor = an_offer();
+        let hour = Duration::from_secs(3_600);
+        compressor
+            .apply(&activate(SEQUENCE_ID, 2 * hour), NOW)
+            .expect("scheduled");
+
+        let read = CompressorOffer::read(&compressor.data(NOW + hour)).expect("a process");
+        assert_eq!(read.start_time, Some(hour));
+        assert_eq!(read.earliest_start, Some(Duration::ZERO), "it has passed");
+        assert_eq!(read.latest_end, Some(7 * hour));
+        assert_eq!(compressor.start_time(), Some(NOW + 2 * hour));
+    }
+
+    /// Table 11 marks `scheduleConstraints` and both of its elements `M`, and a compressor
+    /// that announces a window keeps to it.
+    #[test]
+    fn a_start_outside_the_announced_window_is_refused() {
+        let hour = Duration::from_secs(3_600);
+        let mut compressor = Flexibility::offered(2_400.0, NOW + hour..NOW + 3 * hour)
+            .lasting(Durations::new().at_least(hour));
+        let read = CompressorOffer::read(&compressor.data(NOW)).expect("an offer");
+        assert_eq!(read.earliest_start, Some(hour));
+        assert_eq!(read.latest_end, Some(3 * hour));
+
+        for start in [
+            Duration::ZERO,
+            2 * hour + Duration::from_secs(1),
+            Duration::from_secs(u64::MAX),
+        ] {
+            assert_eq!(
+                compressor.apply(&activate(SEQUENCE_ID, start), NOW),
+                Err(Refused::OutsideTheWindow),
+                "{start:?}"
+            );
+        }
+        assert_eq!(compressor.state(), PowerSequenceState::Inactive);
+        assert!(
+            compressor
+                .apply(&activate(SEQUENCE_ID, 2 * hour), NOW)
+                .is_ok()
+        );
     }
 
     /// §2.5.2 A: a re-schedule is allowed until it starts, and not afterwards.
@@ -1390,18 +1490,18 @@ mod tests {
     fn a_reschedule_is_refused_once_the_process_has_started() {
         let mut compressor = an_offer();
         compressor
-            .apply(&activate(SEQUENCE_ID, Duration::from_secs(3_600)))
+            .apply(&activate(SEQUENCE_ID, Duration::from_secs(3_600)), NOW)
             .expect("scheduled");
         assert!(
             compressor
-                .apply(&activate(SEQUENCE_ID, Duration::from_secs(7_200)))
+                .apply(&activate(SEQUENCE_ID, Duration::from_secs(7_200)), NOW)
                 .is_ok(),
             "a re-schedule before it starts is the same command again"
         );
 
         compressor.start();
         assert_eq!(
-            compressor.apply(&activate(SEQUENCE_ID, Duration::from_secs(10_800))),
+            compressor.apply(&activate(SEQUENCE_ID, Duration::from_secs(10_800)), NOW),
             Err(Refused::AlreadyStarted)
         );
     }
@@ -1429,7 +1529,7 @@ mod tests {
         });
 
         assert_eq!(
-            compressor.apply(&timestamp),
+            compressor.apply(&timestamp, NOW),
             Err(Refused::UnreadableStartTime)
         );
         assert_eq!(
@@ -1440,15 +1540,13 @@ mod tests {
         assert_eq!(compressor.start_time(), None);
 
         // The same value read off a compressor that did store it: `None`, not a guess.
-        let offer = CompressorOffer::read(&compressor.data()).expect("an offer");
+        let offer = CompressorOffer::read(&compressor.data(NOW)).expect("an offer");
         assert_eq!(offer.start_time, None);
 
         // `PT0S` — start now — is a duration and is accepted.
         assert_eq!(
-            compressor.apply(&activate(SEQUENCE_ID, Duration::ZERO)),
-            Ok(Request::Schedule {
-                start_time: Duration::ZERO
-            })
+            compressor.apply(&activate(SEQUENCE_ID, Duration::ZERO), NOW),
+            Ok(Request::Schedule { start_time: NOW })
         );
     }
 
@@ -1457,29 +1555,35 @@ mod tests {
     fn the_state_commands_apply_only_in_the_states_they_are_defined_for() {
         let mut compressor = an_offer();
         compressor
-            .apply(&activate(SEQUENCE_ID, Duration::ZERO))
+            .apply(&activate(SEQUENCE_ID, Duration::ZERO), NOW)
             .expect("scheduled");
 
         assert_eq!(
-            compressor.apply(&pause(SEQUENCE_ID)),
+            compressor.apply(&pause(SEQUENCE_ID), NOW),
             Err(Refused::NotRunning),
             "[OHPCF-022/2] applies to a running process"
         );
         compressor.start();
-        assert_eq!(compressor.apply(&pause(SEQUENCE_ID)), Ok(Request::Pause));
+        assert_eq!(
+            compressor.apply(&pause(SEQUENCE_ID), NOW),
+            Ok(Request::Pause)
+        );
         assert_eq!(compressor.state(), PowerSequenceState::Paused);
 
         assert_eq!(
-            compressor.apply(&pause(SEQUENCE_ID)),
+            compressor.apply(&pause(SEQUENCE_ID), NOW),
             Err(Refused::NotRunning),
             "pausing a paused process asks for nothing"
         );
-        assert_eq!(compressor.apply(&resume(SEQUENCE_ID)), Ok(Request::Resume));
+        assert_eq!(
+            compressor.apply(&resume(SEQUENCE_ID), NOW),
+            Ok(Request::Resume)
+        );
         assert_eq!(compressor.state(), PowerSequenceState::Running);
 
-        assert_eq!(compressor.apply(&stop(SEQUENCE_ID)), Ok(Request::Stop));
+        assert_eq!(compressor.apply(&stop(SEQUENCE_ID), NOW), Ok(Request::Stop));
         assert_eq!(compressor.state(), PowerSequenceState::Invalid);
-        let read = CompressorOffer::read(&compressor.data()).expect("a process");
+        let read = CompressorOffer::read(&compressor.data(NOW)).expect("a process");
         assert!(read.has_ended());
     }
 
@@ -1492,36 +1596,36 @@ mod tests {
         ] {
             let mut compressor = an_offer();
             compressor
-                .apply(&activate(SEQUENCE_ID, Duration::ZERO))
+                .apply(&activate(SEQUENCE_ID, Duration::ZERO), NOW)
                 .unwrap();
             compressor.start();
             ending(&mut compressor);
 
             assert_eq!(
-                compressor.apply(&stop(SEQUENCE_ID)),
+                compressor.apply(&stop(SEQUENCE_ID), NOW),
                 Err(Refused::AlreadyEnded),
                 "a second stop reported as success would tell the CEM it did something"
             );
             assert_eq!(
-                compressor.apply(&pause(SEQUENCE_ID)),
+                compressor.apply(&pause(SEQUENCE_ID), NOW),
                 Err(Refused::AlreadyEnded)
             );
             assert_eq!(
-                compressor.apply(&activate(SEQUENCE_ID, Duration::from_secs(3_600))),
+                compressor.apply(&activate(SEQUENCE_ID, Duration::from_secs(3_600)), NOW),
                 Err(Refused::AlreadyEnded),
                 "and a new run starts from a new offer, not from the old one"
             );
 
             // Which the compressor announces when it is ready to run again.
-            compressor.offer_again();
+            compressor.offer_again(window());
             assert!(
-                CompressorOffer::read(&compressor.data())
+                CompressorOffer::read(&compressor.data(NOW))
                     .expect("an offer")
                     .is_available()
             );
             assert!(
                 compressor
-                    .apply(&activate(SEQUENCE_ID, Duration::from_secs(3_600)))
+                    .apply(&activate(SEQUENCE_ID, Duration::from_secs(3_600)), NOW)
                     .is_ok()
             );
         }
@@ -1530,27 +1634,35 @@ mod tests {
     /// [OHPCF-011/5], [OHPCF-011/6]: an interrupt the compressor did not offer is refused.
     #[test]
     fn an_interrupt_the_compressor_never_offered_is_refused() {
-        let mut only_stoppable = Flexibility::offered(2_400.0).interruptible(Interrupt::Stoppable);
+        let mut only_stoppable =
+            Flexibility::offered(2_400.0, window()).interruptible(Interrupt::Stoppable);
         only_stoppable
-            .apply(&activate(SEQUENCE_ID, Duration::ZERO))
+            .apply(&activate(SEQUENCE_ID, Duration::ZERO), NOW)
             .unwrap();
         only_stoppable.start();
         assert_eq!(
-            only_stoppable.apply(&pause(SEQUENCE_ID)),
+            only_stoppable.apply(&pause(SEQUENCE_ID), NOW),
             Err(Refused::NotPausable)
         );
-        assert_eq!(only_stoppable.apply(&stop(SEQUENCE_ID)), Ok(Request::Stop));
+        assert_eq!(
+            only_stoppable.apply(&stop(SEQUENCE_ID), NOW),
+            Ok(Request::Stop)
+        );
 
-        let mut only_pausable = Flexibility::offered(2_400.0).interruptible(Interrupt::Pausable);
+        let mut only_pausable =
+            Flexibility::offered(2_400.0, window()).interruptible(Interrupt::Pausable);
         only_pausable
-            .apply(&activate(SEQUENCE_ID, Duration::ZERO))
+            .apply(&activate(SEQUENCE_ID, Duration::ZERO), NOW)
             .unwrap();
         only_pausable.start();
         assert_eq!(
-            only_pausable.apply(&stop(SEQUENCE_ID)),
+            only_pausable.apply(&stop(SEQUENCE_ID), NOW),
             Err(Refused::NotStoppable)
         );
-        assert_eq!(only_pausable.apply(&pause(SEQUENCE_ID)), Ok(Request::Pause));
+        assert_eq!(
+            only_pausable.apply(&pause(SEQUENCE_ID), NOW),
+            Ok(Request::Pause)
+        );
     }
 
     /// [OHPCF-011/7]: a compressor always offers at least one way out, and a peer that
@@ -1564,8 +1676,8 @@ mod tests {
 
         // Every `Flexibility` this crate builds satisfies the rule by construction.
         for interrupt in [Interrupt::Stoppable, Interrupt::Pausable, Interrupt::Either] {
-            let offer = Flexibility::offered(1.0).interruptible(interrupt);
-            let read = CompressorOffer::read(&offer.data()).expect("an offer");
+            let offer = Flexibility::offered(1.0, window()).interruptible(interrupt);
+            let read = CompressorOffer::read(&offer.data(NOW)).expect("an offer");
             assert_eq!(read.interrupt(), Some(interrupt));
         }
     }
@@ -1575,12 +1687,12 @@ mod tests {
     fn an_absent_process_is_told_apart_from_an_unreadable_one() {
         let mut compressor = an_offer();
         compressor.withdraw();
-        let data = compressor.data();
+        let data = compressor.data(NOW);
 
         assert!(is_absent(&data), "[OHPCF-003]");
         assert_eq!(CompressorOffer::read(&data), None);
         assert_eq!(
-            compressor.apply(&activate(SEQUENCE_ID, Duration::ZERO)),
+            compressor.apply(&activate(SEQUENCE_ID, Duration::ZERO), NOW),
             Err(Refused::NothingOffered),
             "there is nothing to schedule"
         );
@@ -1597,8 +1709,8 @@ mod tests {
         assert_eq!(node.supports_reselection, Some(false));
         assert_eq!(node.alternatives_count, Some(0));
 
-        compressor.offer_again();
-        assert!(!is_absent(&compressor.data()));
+        compressor.offer_again(window());
+        assert!(!is_absent(&compressor.data(NOW)));
     }
 
     /// A write addressed to somebody else's sequence changes nothing.
@@ -1606,7 +1718,7 @@ mod tests {
     fn a_write_to_an_unknown_sequence_is_refused() {
         let mut compressor = an_offer();
         assert_eq!(
-            compressor.apply(&stop(PowerSequenceId(9))),
+            compressor.apply(&stop(PowerSequenceId(9)), NOW),
             Err(Refused::UnknownSequence)
         );
         assert_eq!(compressor.state(), PowerSequenceState::Inactive);
@@ -1615,7 +1727,7 @@ mod tests {
     /// Table 11 fixes what the wire carries; a client filters on these.
     #[test]
     fn the_wire_says_watts_and_one_slot() {
-        let CmdData::SmartEnergyManagementPsData(data) = an_offer().data() else {
+        let CmdData::SmartEnergyManagementPsData(data) = an_offer().data(NOW) else {
             panic!("expected the function");
         };
         let alternatives = data.alternatives.as_ref().expect("one alternative");
@@ -1650,7 +1762,7 @@ mod tests {
     #[test]
     fn the_active_slot_appears_only_while_the_process_is_under_way() {
         let slot = |flexibility: &Flexibility| {
-            let CmdData::SmartEnergyManagementPsData(data) = flexibility.data() else {
+            let CmdData::SmartEnergyManagementPsData(data) = flexibility.data(NOW) else {
                 panic!("expected the function");
             };
             data.alternatives.as_ref().unwrap()[0]
@@ -1666,12 +1778,12 @@ mod tests {
         let mut compressor = an_offer();
         assert_eq!(slot(&compressor), None, "inactive");
         compressor
-            .apply(&activate(SEQUENCE_ID, Duration::ZERO))
+            .apply(&activate(SEQUENCE_ID, Duration::ZERO), NOW)
             .unwrap();
         assert_eq!(slot(&compressor), None, "scheduled but not started");
         compressor.start();
         assert_eq!(slot(&compressor), Some(SLOT_NUMBER));
-        compressor.apply(&pause(SEQUENCE_ID)).unwrap();
+        compressor.apply(&pause(SEQUENCE_ID), NOW).unwrap();
         assert_eq!(slot(&compressor), Some(SLOT_NUMBER));
         compressor.complete();
         assert_eq!(slot(&compressor), None);

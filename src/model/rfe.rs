@@ -53,39 +53,30 @@ use alloc::vec::Vec;
 
 use crate::codec::Merge;
 
-/// A command carried a payload for a different function than the one stored.
-///
-/// SPINE addresses a function by name, so this is a routing error rather than a merge
-/// that failed: the recipient answers with `errorNumber` 6, "command not supported".
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("expected a `{stored}` payload, received `{received}`")]
-pub struct FunctionMismatch {
-    /// The function the stored data belongs to.
-    pub stored: &'static str,
-    /// The function the received payload belongs to.
-    pub received: &'static str,
-}
-
 /// A list entry that can be told apart from its siblings.
 pub trait Identified {
     /// The Rust names of the elements that identify an entry, in schema order.
+    #[doc(hidden)]
     const IDENTIFIER_FIELDS: &'static [&'static str];
 
-    /// True when every identifying element is present.
+    /// True when the entry says which one it is.
     ///
     /// The use-case implementation guide §3.1 requires all primary and sub identifiers
-    /// in every message, "regardless of being writeable or not", so an entry without
-    /// them cannot be addressed and is a protocol error rather than a new entry.
+    /// in every message, "regardless of being writeable or not". A sub identifier the
+    /// Resource Specification gives a default — `valueType` of a measurement — may be
+    /// absent, and then has that default.
     fn has_identity(&self) -> bool;
+
+    /// True when the entry carries no identifier at all, not even a defaulted one.
+    ///
+    /// §5.3.4.3 gives such an entry a meaning of its own: it applies to every entry the
+    /// command addresses.
+    fn is_anonymous(&self) -> bool;
 
     /// True when `self` and `other` identify the same entry.
     fn same_entry(&self, other: &Self) -> bool;
 
-    /// Copies the identifying elements back from `from`.
-    ///
-    /// Used after an `elements` filter has cut an entry down: the identifiers are how
-    /// the peer knows which entry it is looking at, so they are restored whether or not
-    /// the filter named them.
+    /// Copies the identifying elements from `from`.
     fn restore_identity(&mut self, from: &Self);
 }
 
@@ -115,33 +106,91 @@ pub trait Elements {
 }
 
 /// A *selectors* filter: which entries of a list a command addresses.
+///
+/// Several of them in one filter select the entries that match *any* (§5.3.4.7.1), which
+/// is why the functions below take a slice.
 pub trait Selectors {
     /// The entry type this filter selects from.
     type Target;
 
-    /// Elements of this filter that cannot be matched by direct comparison, such as the
-    /// interval selectors.
-    ///
-    /// A command using one of them must be answered with SPINE `errorNumber` 8 rather
-    /// than served incorrectly.
-    const UNSUPPORTED_FIELDS: &'static [&'static str];
-
     /// True when `target` satisfies every element the filter sets.
     ///
-    /// Elements listed in [`UNSUPPORTED_FIELDS`](Self::UNSUPPORTED_FIELDS) are not
-    /// considered, so a filter that sets one must be refused before this is consulted —
-    /// see [`uses_unsupported`](Self::uses_unsupported).
+    /// Elements that cannot be matched by comparison are not considered, so a filter that
+    /// [uses one](Self::uses_unsupported) must be refused before this is consulted.
     fn matches(&self, target: &Self::Target) -> bool;
 
-    /// True when the filter constrains nothing, and therefore selects every entry.
-    fn is_empty(&self) -> bool;
-
-    /// True when the filter sets an element that cannot be matched by comparison.
+    /// True when the filter sets an element that cannot be matched by comparison, such as
+    /// an interval.
     ///
     /// The answer is SPINE `errorNumber` 8, "restricted function exchange combination
     /// not supported". Serving such a request as though the element were absent would
     /// return entries the peer explicitly excluded, which is worse than refusing.
     fn uses_unsupported(&self) -> bool;
+}
+
+/// A *selectors* filter of a function that is one value rather than a list: which parts of
+/// the value a command addresses.
+///
+/// The schemas give each of these functions a selectors type of its own shape, so each
+/// says for itself what its selectors do.
+pub trait PartSelectors: Sized {
+    /// The function's data type.
+    type Target;
+
+    /// Cuts `target` down to the parts any of `selectors` picks, for a partial read.
+    fn retain(selectors: &[&Self], target: &mut Self::Target) -> Result<(), RestrictError>;
+
+    /// Removes the parts any of `selectors` picks.
+    fn remove(selectors: &[&Self], target: &mut Self::Target) -> Result<(), RestrictError> {
+        let _ = (selectors, target);
+        Err(RestrictError::Unsupported)
+    }
+
+    /// Rewrites `update` so that it names the parts of `stored` that `selectors` pick.
+    fn address(
+        selectors: &[&Self],
+        stored: &Self::Target,
+        update: &mut Self::Target,
+    ) -> Result<(), RestrictError> {
+        let _ = (selectors, stored, update);
+        Err(RestrictError::Unsupported)
+    }
+}
+
+/// The filter of a function the schemas give none: a type with no values.
+#[derive(Clone, Copy, Debug)]
+pub struct NoFilter<T>(core::convert::Infallible, core::marker::PhantomData<T>);
+
+impl<T> Selectors for NoFilter<T> {
+    type Target = T;
+
+    fn matches(&self, _: &T) -> bool {
+        match self.0 {}
+    }
+
+    fn uses_unsupported(&self) -> bool {
+        match self.0 {}
+    }
+}
+
+impl<T> Elements for NoFilter<T> {
+    type Target = T;
+
+    fn clear_from(&self, _: &mut T) {
+        match self.0 {}
+    }
+
+    fn retain_in(&self, _: &mut T) {
+        match self.0 {}
+    }
+}
+
+impl<T> PartSelectors for NoFilter<T> {
+    type Target = T;
+
+    fn retain(_: &[&Self], _: &mut T) -> Result<(), RestrictError> {
+        Ok(())
+    }
 }
 
 /// Why a Restricted Function Exchange filter could not be applied.
@@ -155,28 +204,47 @@ pub enum RestrictError {
     /// interval selector.
     #[error("the filter uses a selector that cannot be matched by comparison")]
     Unsupported,
+    /// The update names no stored entry: its selectors match none, or its entries carry
+    /// incomplete identifiers.
+    #[error("the update does not say which stored entries it applies to")]
+    Unaddressed,
 }
 
 impl RestrictError {
-    /// The SPINE `errorNumber` this failure is reported with.
+    /// The SPINE `errorNumber` this failure is reported with (§5.2.5.2).
     ///
-    /// Both are §5.2.5.2's number 8: a filter naming the wrong function and one naming
-    /// an element that cannot be matched are the same thing to the peer — a restricted
-    /// exchange combination this node does not support.
+    /// Number 8 where the *combination* is one this node does not support, number 7 where
+    /// it is supported and this command does not fit the stored data.
     pub fn error_number(self) -> crate::model::ErrorNumber {
-        crate::model::ErrorNumber::RestrictedExchangeNotSupported
+        match self {
+            Self::Mismatch | Self::Unsupported => {
+                crate::model::ErrorNumber::RestrictedExchangeNotSupported
+            }
+            Self::Unaddressed => crate::model::ErrorNumber::CommandRejected,
+        }
     }
+}
+
+fn supported<S: Selectors>(selectors: &[&S]) -> Result<(), RestrictError> {
+    if selectors.iter().any(|s| s.uses_unsupported()) {
+        return Err(RestrictError::Unsupported);
+    }
+    Ok(())
+}
+
+/// Whether any of `selectors` picks `item`; none given picks everything.
+fn selected<S: Selectors>(selectors: &[&S], item: &S::Target) -> bool {
+    selectors.is_empty() || selectors.iter().any(|s| s.matches(item))
 }
 
 /// Answers a partial read of a list: the entries the selectors pick, cut down to the
 /// elements the filter keeps.
 ///
-/// Identifiers survive an `elements` filter whether or not it names them, because
-/// SPINE addresses an entry by them: a reply whose entries cannot be told apart is not
-/// a smaller answer, it is an unusable one (implementation guide §3.1).
+/// Identifiers survive an `elements` filter whether or not it names them, which §5.3.4.5
+/// requires: "identifiers of each list item in the reply SHALL be full".
 pub fn restrict_list<L, S, E>(
     stored: &L,
-    selectors: Option<&S>,
+    selectors: &[&S],
     elements: Option<&E>,
 ) -> Result<L, RestrictError>
 where
@@ -185,82 +253,113 @@ where
     S: Selectors<Target = L::Item>,
     E: Elements<Target = L::Item>,
 {
-    if let Some(selectors) = selectors
-        && selectors.uses_unsupported()
-    {
-        return Err(RestrictError::Unsupported);
-    }
-
-    let mut kept: Vec<L::Item> = stored
-        .entries()
-        .unwrap_or_default()
-        .iter()
-        .filter(|item| selectors.is_none_or(|s| s.matches(item)))
-        .cloned()
-        .collect();
-
-    if let Some(elements) = elements {
-        for entry in &mut kept {
-            let identity = entry.clone();
-            elements.retain_in(entry);
-            entry.restore_identity(&identity);
+    supported(selectors)?;
+    let cut_down = |item: &L::Item| {
+        let mut entry = item.clone();
+        if let Some(elements) = elements {
+            elements.retain_in(&mut entry);
+            entry.restore_identity(item);
         }
-    }
-
+        entry
+    };
     let mut out = L::default();
-    *out.entries_mut() = Some(kept);
+    *out.entries_mut() = stored.entries().map(|entries| {
+        entries
+            .iter()
+            .filter(|item| selected(selectors, item))
+            .map(cut_down)
+            .collect()
+    });
     Ok(out)
-}
-
-/// [`restrict_list`] for a list whose entries have no elements filter of their own.
-pub fn restrict_list_by_selectors<L, S>(stored: &L, selectors: &S) -> Result<L, RestrictError>
-where
-    L: ListData + Default,
-    L::Item: Clone,
-    S: Selectors<Target = L::Item>,
-{
-    if selectors.uses_unsupported() {
-        return Err(RestrictError::Unsupported);
-    }
-    let kept: Vec<L::Item> = stored
-        .entries()
-        .unwrap_or_default()
-        .iter()
-        .filter(|item| selectors.matches(item))
-        .cloned()
-        .collect();
-    let mut out = L::default();
-    *out.entries_mut() = Some(kept);
-    Ok(out)
-}
-
-/// [`restrict_list`] for a list the schemas give no selectors filter.
-pub fn restrict_list_by_elements<L, E>(stored: &L, elements: &E) -> L
-where
-    L: ListData + Default,
-    L::Item: Identified + Clone,
-    E: Elements<Target = L::Item>,
-{
-    let mut kept: Vec<L::Item> = stored.entries().unwrap_or_default().to_vec();
-    for entry in &mut kept {
-        let identity = entry.clone();
-        elements.retain_in(entry);
-        entry.restore_identity(&identity);
-    }
-    let mut out = L::default();
-    *out.entries_mut() = Some(kept);
-    out
 }
 
 /// Answers a partial read of a function that is not a list.
-pub fn restrict_plain<T, E>(stored: &T, elements: &E) -> T
+pub fn restrict_value<T, S, E>(
+    stored: &T,
+    selectors: &[&S],
+    elements: Option<&E>,
+) -> Result<T, RestrictError>
 where
     T: Clone,
+    S: PartSelectors<Target = T>,
     E: Elements<Target = T>,
 {
     let mut out = stored.clone();
-    elements.retain_in(&mut out);
-    out
+    if !selectors.is_empty() {
+        S::retain(selectors, &mut out)?;
+    }
+    if let Some(elements) = elements {
+        elements.retain_in(&mut out);
+    }
+    Ok(out)
+}
+
+/// Rewrites a partial update so that every entry it carries names itself.
+///
+/// §5.3.4.2 lets an update say where it applies in three ways: by the identifiers in its
+/// entries, by a selectors filter over an entry that carries none, or — with neither — by
+/// meaning every stored entry. The last two come out as the first, one copy per entry they
+/// address, so nothing downstream has to know which was used.
+///
+/// The specification forbids identifiers beside selectors; `TC_SPINE_RTS_004` sends both.
+/// That is accepted where the two agree.
+pub fn address_list<L, S>(stored: &L, update: &mut L, selectors: &[&S]) -> Result<(), RestrictError>
+where
+    L: ListData,
+    L::Item: Identified + Clone,
+    S: Selectors<Target = L::Item>,
+{
+    supported(selectors)?;
+    let held = stored.entries().unwrap_or_default();
+    let Some(items) = update.entries_mut() else {
+        return Ok(());
+    };
+    if items.iter().all(Identified::has_identity) {
+        let agrees = |item: &L::Item| {
+            selected(selectors, item)
+                || held
+                    .iter()
+                    .any(|entry| entry.same_entry(item) && selected(selectors, entry))
+        };
+        return match items.iter().all(agrees) {
+            true => Ok(()),
+            false => Err(RestrictError::Unaddressed),
+        };
+    }
+    // §5.3.4.6 rule 3 has all entries identified or none, and an entry for everything
+    // leaves nothing for a second one to say.
+    let [everywhere] = items.as_slice() else {
+        return Err(RestrictError::Unaddressed);
+    };
+    if !everywhere.is_anonymous() {
+        return Err(RestrictError::Unaddressed);
+    }
+    let addressed: Vec<L::Item> = held
+        .iter()
+        .filter(|entry| entry.has_identity() && selected(selectors, entry))
+        .map(|entry| {
+            let mut item = everywhere.clone();
+            item.restore_identity(entry);
+            item
+        })
+        .collect();
+    if addressed.is_empty() {
+        return Err(RestrictError::Unaddressed);
+    }
+    *items = addressed;
+    Ok(())
+}
+
+/// [`address_list`] for a function that is not a list.
+pub fn address_value<S: PartSelectors>(
+    stored: &S::Target,
+    update: &mut S::Target,
+    selectors: &[&S],
+) -> Result<(), RestrictError> {
+    if selectors.is_empty() {
+        return Ok(());
+    }
+    S::address(selectors, stored, update)
 }
 
 /// Applies a full (non-partial) update: the list is replaced.
@@ -290,67 +389,74 @@ where
     }
 }
 
-/// Deletes whole entries: those the update identifies are removed from the list.
-pub fn delete_entries<L>(stored: &mut L, update: &L)
-where
-    L: ListData,
-    L::Item: Identified,
-{
-    let Some(targets) = update.entries() else {
-        return;
-    };
-    if let Some(entries) = stored.entries_mut() {
-        entries.retain(|existing| !targets.iter().any(|t| t.same_entry(existing)));
-    }
-}
-
-/// Which entries a delete command addresses when it carries no selectors filter: the
-/// ones its payload identifies, or — when the payload names none — all of them.
-pub fn addresses_named<I: Identified>(named: &[I]) -> impl Fn(&I) -> bool + '_ {
-    move |item| named.is_empty() || named.iter().any(|target| target.same_entry(item))
-}
-
-/// Which entries a selectors filter addresses.
-pub fn addresses_selected<'a, I, S>(selectors: &'a S) -> impl Fn(&I) -> bool + 'a
-where
-    S: Selectors<Target = I>,
-{
-    move |item| selectors.matches(item)
-}
-
-/// Removes the entries `addressed` picks.
-pub fn delete_addressed<L>(stored: &mut L, addressed: impl Fn(&L::Item) -> bool)
-where
-    L: ListData,
-{
-    if let Some(entries) = stored.entries_mut() {
-        entries.retain(|entry| !addressed(entry));
-    }
-}
-
-/// Deletes elements *within* the entries `addressed` picks: the entries stay, the
-/// elements the filter names go.
+/// Applies one `cmdControl: delete` filter to a list.
 ///
-/// This is the shape LPC UC TS §3.4.1.4 uses to withdraw a limit's `endTime` while
-/// writing a new value in the same command — deleting the whole entry would drop the
-/// limit, which is a curtailment lifted rather than one shortened.
+/// The selectors say which entries, and without any the entries `update` identifies are
+/// meant — all of them, where it identifies none. An elements filter removes those
+/// elements *within* the addressed entries and leaves the entries standing, identifiers
+/// included; without one the entries go.
 ///
-/// Identifiers survive whether or not the filter names them, for the same reason they
-/// survive a partial read: an entry that can no longer be told from its siblings is not
-/// a smaller entry, it is a lost one (use-case implementation guide §3.1).
-pub fn clear_addressed<L, E>(stored: &mut L, addressed: impl Fn(&L::Item) -> bool, elements: &E)
+/// LPC UC TS §3.4.1.4 withdraws a limit's `endTime` the first way: deleting the entry would
+/// lift the curtailment rather than leave it open-ended.
+pub fn delete_from_list<L, S, E>(
+    stored: &mut L,
+    update: &L,
+    selectors: &[&S],
+    elements: Option<&E>,
+) -> Result<(), RestrictError>
 where
     L: ListData,
     L::Item: Identified + Clone,
+    S: Selectors<Target = L::Item>,
     E: Elements<Target = L::Item>,
 {
-    if let Some(entries) = stored.entries_mut() {
-        for entry in entries.iter_mut().filter(|e| addressed(e)) {
-            let identity = entry.clone();
-            elements.clear_from(entry);
-            entry.restore_identity(&identity);
+    supported(selectors)?;
+    let named = update.entries().unwrap_or_default();
+    // Without a filter of either kind the payload is all there is to go by, and one that
+    // names nothing deletes nothing.
+    let nothing_named = named.is_empty() && elements.is_some();
+    let addressed = |item: &L::Item| {
+        if selectors.is_empty() {
+            nothing_named || named.iter().any(|target| target.same_entry(item))
+        } else {
+            selected(selectors, item)
+        }
+    };
+    let Some(entries) = stored.entries_mut() else {
+        return Ok(());
+    };
+    match elements {
+        None => entries.retain(|entry| !addressed(entry)),
+        Some(elements) => {
+            for entry in entries.iter_mut().filter(|entry| addressed(entry)) {
+                let identity = entry.clone();
+                elements.clear_from(entry);
+                entry.restore_identity(&identity);
+            }
         }
     }
+    Ok(())
+}
+
+/// Applies one `cmdControl: delete` filter to a function that is not a list: the parts the
+/// selectors pick go, or the elements the filter names, or — with neither — all of it.
+pub fn delete_from_value<S, E>(
+    stored: &mut S::Target,
+    selectors: &[&S],
+    elements: Option<&E>,
+) -> Result<(), RestrictError>
+where
+    S: PartSelectors,
+    S::Target: Default,
+    E: Elements<Target = S::Target>,
+{
+    match (selectors, elements) {
+        ([], None) => *stored = Default::default(),
+        ([], Some(elements)) => elements.clear_from(stored),
+        (_, None) => S::remove(selectors, stored)?,
+        (_, Some(_)) => return Err(RestrictError::Unsupported),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -373,15 +479,50 @@ mod tests {
         }
     }
 
+    const NO_SELECTORS: &[&LoadControlLimitListDataSelectors] = &[];
+
+    fn by_id(id: u32) -> LoadControlLimitListDataSelectors {
+        LoadControlLimitListDataSelectors {
+            limit_id: Some(LoadControlLimitId(id)),
+        }
+    }
+
     fn stored() -> LoadControlLimitListData {
         LoadControlLimitListData {
             load_control_limit_data: Some(vec![limit(1, 4200), limit(2, 11_000)]),
         }
     }
 
-    /// `TC_SPINE_RTS_005`: the implementation guide's merge table for `scaledNumber`.
+    /// A delete with neither filter removes what its payload names. Naming nothing, it
+    /// removes nothing.
     #[test]
-    fn tc_spine_rts_005_scaled_number_merge_table() {
+    fn a_delete_without_filters_goes_by_the_payload() {
+        let none: Option<&LoadControlLimitDataElements> = None;
+        let mut list = stored();
+        let empty = LoadControlLimitListData::default();
+        delete_from_list(&mut list, &empty, NO_SELECTORS, none).unwrap();
+        assert_eq!(list, stored());
+
+        // An elements filter clears its element in the entries named, and no other.
+        let named = LoadControlLimitListData {
+            load_control_limit_data: Some(vec![LoadControlLimitData {
+                limit_id: Some(LoadControlLimitId(1)),
+                ..Default::default()
+            }]),
+        };
+        let value = LoadControlLimitDataElements {
+            value: Some(Default::default()),
+            ..Default::default()
+        };
+        delete_from_list(&mut list, &named, NO_SELECTORS, Some(&value)).unwrap();
+        let entries = list.load_control_limit_data.unwrap();
+        assert_eq!(entries[0].value, None);
+        assert!(entries[1].value.is_some());
+    }
+
+    /// The implementation guide's merge table for `scaledNumber`.
+    #[test]
+    fn scaled_number_merge_table() {
         let cases: [(Option<i64>, Option<i16>, f64); 4] = [
             (Some(30), Some(1), 300.0), // both present: both update
             (Some(30), None, 3000.0),   // number only: the stored scale (2) is kept
@@ -472,7 +613,7 @@ mod tests {
     #[test]
     fn deleting_an_entry_removes_only_that_entry() {
         let mut list = stored();
-        delete_entries(
+        delete_from_list(
             &mut list,
             &LoadControlLimitListData {
                 load_control_limit_data: Some(vec![LoadControlLimitData {
@@ -480,7 +621,10 @@ mod tests {
                     ..Default::default()
                 }]),
             },
-        );
+            NO_SELECTORS,
+            None::<&LoadControlLimitDataElements>,
+        )
+        .unwrap();
         let entries = list.load_control_limit_data.as_ref().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].limit_id, Some(LoadControlLimitId(2)));
@@ -509,11 +653,13 @@ mod tests {
             }),
             ..Default::default()
         };
-        clear_addressed(
+        delete_from_list(
             &mut list,
-            |e| e.limit_id == Some(LoadControlLimitId(1)),
-            &elements,
-        );
+            &Default::default(),
+            &[&by_id(1)],
+            Some(&elements),
+        )
+        .unwrap();
 
         let entry = &list.load_control_limit_data.as_ref().unwrap()[0];
         let period = entry.time_period.as_ref().expect("the period survives");
@@ -539,7 +685,13 @@ mod tests {
             time_period: Some(TimePeriodElements::default()),
             ..Default::default()
         };
-        clear_addressed(&mut list, |_| true, &elements);
+        delete_from_list(
+            &mut list,
+            &Default::default(),
+            NO_SELECTORS,
+            Some(&elements),
+        )
+        .unwrap();
         assert!(
             list.load_control_limit_data.as_ref().unwrap()[0]
                 .time_period
@@ -547,24 +699,59 @@ mod tests {
         );
     }
 
+    /// Several selectors are a logical OR (§5.3.4.7.1), and an empty one constrains nothing.
     #[test]
     fn selectors_pick_out_matching_entries() {
-        let list = stored();
-        let selector = LoadControlLimitListDataSelectors {
-            limit_id: Some(LoadControlLimitId(2)),
+        let mut list = stored();
+        list.load_control_limit_data
+            .as_mut()
+            .unwrap()
+            .push(limit(3, 1));
+        let picked = |selectors: &[&LoadControlLimitListDataSelectors]| {
+            restrict_list(&list, selectors, None::<&LoadControlLimitDataElements>)
+                .expect("a matchable selector")
+                .load_control_limit_data
+                .expect("entries")
+                .iter()
+                .map(|e| e.limit_id.unwrap().get())
+                .collect::<Vec<_>>()
         };
-        let picked = restrict_list_by_selectors(&list, &selector).expect("a matchable selector");
-        let picked = picked.load_control_limit_data.expect("entries");
-        assert_eq!(picked.len(), 1);
-        assert_eq!(picked[0].limit_id, Some(LoadControlLimitId(2)));
+        assert_eq!(picked(&[&by_id(2)]), [2]);
+        assert_eq!(picked(&[&by_id(3), &by_id(1)]), [1, 3]);
+        assert_eq!(picked(&[&Default::default()]), [1, 2, 3]);
+    }
 
-        let all = restrict_list_by_selectors(&list, &LoadControlLimitListDataSelectors::default())
-            .expect("a matchable selector");
-        assert_eq!(
-            all.load_control_limit_data.expect("entries").len(),
-            2,
-            "an empty selector selects everything"
-        );
+    /// §5.3.4.2 and §5.3.4.3: an update may name its entries, select them, or mean all.
+    #[test]
+    fn an_update_is_addressed_by_identifier_by_selector_or_everywhere() {
+        let list = |items| LoadControlLimitListData {
+            load_control_limit_data: Some(items),
+        };
+        let anonymous = || LoadControlLimitData {
+            is_limit_active: Some(false),
+            ..Default::default()
+        };
+        let addressed = |items, selectors: &[&LoadControlLimitListDataSelectors]| {
+            let mut update = list(items);
+            address_list(&stored(), &mut update, selectors).map(|()| {
+                let items = update.load_control_limit_data.unwrap();
+                items
+                    .iter()
+                    .map(|e| e.limit_id.unwrap().get())
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        assert_eq!(addressed(vec![anonymous()], &[&by_id(2)]), Ok(vec![2]));
+        assert_eq!(addressed(vec![anonymous()], &[]), Ok(vec![1, 2]));
+        assert_eq!(addressed(vec![limit(1, 5)], &[]), Ok(vec![1]));
+        assert_eq!(addressed(vec![limit(1, 5)], &[&by_id(1)]), Ok(vec![1]));
+
+        let refused = Err(RestrictError::Unaddressed);
+        assert_eq!(addressed(vec![anonymous()], &[&by_id(9)]), refused);
+        assert_eq!(addressed(vec![limit(1, 5)], &[&by_id(2)]), refused);
+        assert_eq!(addressed(vec![anonymous(), limit(1, 5)], &[]), refused);
+        assert_eq!(addressed(vec![anonymous(), anonymous()], &[]), refused);
     }
 
     /// SPINE §5.3.4.3: a delete carries the same filters a read does.
@@ -595,14 +782,26 @@ mod tests {
 
         // Selectors alone: the entry goes.
         let mut entries_only = list.clone();
-        delete_addressed(&mut entries_only, addresses_selected(&only_two));
+        delete_from_list(
+            &mut entries_only,
+            &Default::default(),
+            &[&only_two],
+            None::<&LoadControlLimitDataElements>,
+        )
+        .unwrap();
         let kept = entries_only.load_control_limit_data.expect("entries");
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].limit_id, Some(LoadControlLimitId(1)));
 
         // Selectors and elements: the entry stays and the element goes, from that entry
         // and no other.
-        clear_addressed(&mut list, addresses_selected(&only_two), &elements);
+        delete_from_list(
+            &mut list,
+            &Default::default(),
+            &[&only_two],
+            Some(&elements),
+        )
+        .unwrap();
         let kept = list.load_control_limit_data.expect("entries");
         assert_eq!(kept.len(), 2, "no entry was removed");
         let two = kept

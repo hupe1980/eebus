@@ -159,7 +159,7 @@ pub const SUBJECT: Subject = Subject::temperature(DHW, TEMPERATURE_SCOPE);
 /// use case omits the element rather than inventing a link that leads nowhere. Use
 /// [`setpoint_description_measuring`] where the two are served together.
 pub fn setpoint_description(unit: UnitOfMeasurement) -> CmdData {
-    setpoint::description(SETPOINT_ID, TEMPERATURE_SCOPE, unit, None)
+    setpoint::descriptions(&[(SETPOINT_ID, TEMPERATURE_SCOPE, unit, None)])
 }
 
 /// The same, for a circuit that also serves [`mdt`](super::mdt).
@@ -184,17 +184,17 @@ pub fn setpoint_description_measuring(
     unit: UnitOfMeasurement,
     measurement: crate::model::MeasurementId,
 ) -> CmdData {
-    setpoint::description(SETPOINT_ID, TEMPERATURE_SCOPE, unit, Some(measurement))
+    setpoint::descriptions(&[(SETPOINT_ID, TEMPERATURE_SCOPE, unit, Some(measurement))])
 }
 
 /// What the circuit will accept (Table 8).
 pub fn setpoint_constraints(min: f64, max: f64, step: Option<f64>) -> CmdData {
-    setpoint::constraints(SETPOINT_ID, min, max, step)
+    setpoint::constraints_of(&[(SETPOINT_ID, min, max, step)])
 }
 
 /// The current setpoint (Table 9), in the unit the description named.
 pub fn setpoint_value(degrees: f64) -> CmdData {
-    setpoint::value(SETPOINT_ID, degrees)
+    setpoint::values(&[(SETPOINT_ID, degrees)])
 }
 
 /// Which setpoints each operation mode uses (Table 10).
@@ -206,7 +206,7 @@ pub fn setpoint_value(degrees: f64) -> CmdData {
 pub fn system_function_relations(
     relations: &[(HvacOperationModeId, HvacOperationModeType, Vec<SetpointId>)],
 ) -> Option<CmdData> {
-    setpoint::relations(SYSTEM_FUNCTION_ID, relations)
+    setpoint::relations_of(&[(SYSTEM_FUNCTION_ID, relations)])
 }
 
 /// Reads a `setpointListData` write as a temperature.
@@ -383,12 +383,12 @@ mod tests {
     #[test]
     fn only_the_dhw_scope_is_collected() {
         let mut known = reader();
-        known.learn(&setpoint::description(
+        known.learn(&setpoint::descriptions(&[(
             SetpointId(7),
             ScopeType::RoomAirTemperature,
             UnitOfMeasurement::DegC,
             None,
-        ));
+        )]));
         assert_eq!(
             known.temperature_setpoints().count(),
             0,

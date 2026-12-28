@@ -30,6 +30,7 @@ fn new_cs() -> ControllableSystem {
         CsConfig::new(FAILSAFE_WATTS, FAILSAFE_DURATION).with_nominal_max(11_000.0),
         Duration::ZERO,
     )
+    .unwrap()
 }
 
 /// Runs the opening sequence — heartbeat, then limit — and returns the clock.
@@ -145,7 +146,8 @@ fn lpc_908_limited_to_unlimited_controlled_when_the_duration_expires() {
     assert_eq!(cs.effective_limit(), EffectiveLimit::None);
 }
 
-/// Transition 6, [LPC-909]: a deactivated limit has the same effect, immediately.
+/// Transition 6, [LPC-909]: a deactivated limit has the same effect, immediately
+/// ([LPC-008], [LPC-009]).
 #[test]
 fn lpc_909_limited_to_unlimited_controlled_on_deactivation() {
     let mut cs = new_cs();
@@ -159,7 +161,7 @@ fn lpc_909_limited_to_unlimited_controlled_on_deactivation() {
     assert_eq!(cs.state(), LimitationState::UnlimitedControlled);
 }
 
-/// Transition 7, [LPC-912]: a limited system falls back to the failsafe when the
+/// Transition 7, [LPC-912], for want of the heartbeat of [LPC-031]: a limited system falls back to the failsafe when the
 /// heartbeat stops — which is also what a lost connection looks like.
 #[test]
 fn lpc_912_limited_to_failsafe() {
@@ -245,7 +247,7 @@ fn lpc_921_failsafe_to_unlimited_autonomous_when_no_limit_follows() {
     assert_eq!(cs.state(), LimitationState::UnlimitedAutonomous);
 }
 
-/// Transitions 11 and 12, [LPC-918] to [LPC-920]: the autonomous state is left the same
+/// Transitions 11 and 12, [LPC-918], [LPC-919], [LPC-920]: the autonomous state is left the same
 /// way the failsafe state is.
 #[test]
 fn lpc_919_unlimited_autonomous_to_limited() {
@@ -414,23 +416,23 @@ fn ig_2_15_failsafe_values_are_writeable() {
 }
 
 /// [LPC-022/4] and implementation guide §3.1: a failsafe duration outside two to
-/// twenty-four hours is refused rather than silently clamped.
+/// twenty-four hours is refused. [LPC-022/5]: one above the device's maximum also sets the
+/// device to that maximum, one below the minimum changes nothing.
 #[test]
 fn lpc_022_4_a_duration_out_of_range_is_refused() {
     let mut cs = new_cs();
     let now = commission(&mut cs, LimitWrite::active(3_000.0));
 
-    for bad in [secs(3_600), secs(25 * 3_600)] {
+    for (asked, held) in [
+        (secs(3_600), FAILSAFE_DURATION),
+        (secs(25 * 3_600), secs(24 * 3_600)),
+    ] {
         assert_eq!(
-            cs.on_failsafe_duration_write(bad, now),
+            cs.on_failsafe_duration_write(asked, now),
             WriteOutcome::Rejected(NackReason::DurationOutOfRange)
         );
+        assert_eq!(cs.config().failsafe_duration, held, "{asked:?}");
     }
-    assert_eq!(
-        cs.config().failsafe_duration,
-        FAILSAFE_DURATION,
-        "unchanged"
-    );
 }
 
 /// Implementation guide §3.6: a limit below zero is refused. Sign conventions make a
@@ -625,7 +627,7 @@ fn lpc_923_the_system_may_interrupt_a_limitation_for_a_permitted_reason() {
     );
 }
 
-/// `uncontrolledLoads` is a reason an energy manager may give and a device may not: a
+/// [LPC-901/2]: `uncontrolledLoads` is a reason an energy manager may give and a device may not: a
 /// device has no loads but its own.
 #[test]
 fn lpc_923_uncontrolled_loads_is_a_reason_only_an_energy_manager_has() {
@@ -637,7 +639,8 @@ fn lpc_923_uncontrolled_loads_is_a_reason_only_an_energy_manager_has() {
     let mut manager = ControllableSystem::new(
         CsConfig::new(FAILSAFE_WATTS, FAILSAFE_DURATION).on_cem(),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     commission(&mut manager, LimitWrite::active(3_000.0));
     assert!(manager.interrupt(RejectReason::UncontrolledLoads, Duration::from_secs(20)));
     assert_eq!(manager.state(), LimitationState::UnlimitedControlled);
@@ -657,7 +660,7 @@ fn an_interruption_outside_limited_does_nothing() {
 #[test]
 fn lpc_042_the_contractual_maximum_caps_everything() {
     let config = CsConfig::new(FAILSAFE_WATTS, FAILSAFE_DURATION).with_contractual_max(11_000.0);
-    let mut cs = ControllableSystem::new(config, Duration::ZERO);
+    let mut cs = ControllableSystem::new(config, Duration::ZERO).unwrap();
 
     // In `init` the failsafe is the smaller of the two.
     assert_eq!(cs.power_ceiling(), Some(4_200.0));
@@ -689,7 +692,7 @@ fn without_a_contract_the_ceiling_is_the_limit_itself() {
     assert_eq!(cs.power_ceiling(), None, "genuinely unbounded");
 }
 
-/// Table 1 asks whether the heartbeat arrived *in time*, which is a question about the
+/// [LPC-914]: Table 1 asks whether the heartbeat arrived *in time*, which is a question about the
 /// clock. The answer must not depend on how punctually the caller ticked.
 #[test]
 fn lpc_914_a_stale_heartbeat_is_stale_even_if_no_timer_was_run() {
@@ -799,7 +802,7 @@ fn the_heartbeat_gate_wins_over_any_decision() {
     }
 }
 
-/// The operator's failsafe figure is published and applied exactly as configured.
+/// [LPC-021]: the operator's failsafe figure is published and applied exactly as configured.
 ///
 /// It is a configured figure, not a measurement: an `f64` in between would make it
 /// approximate before the state machine ever held it, and the device used to publish it
@@ -813,19 +816,174 @@ fn a_failsafe_configured_exactly_is_published_and_applied_exactly() {
     let cs = limitation::ControllableSystem::new(
         CsConfig::new(exact, Duration::from_secs(2 * 3_600)),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     assert_eq!(cs.effective_limit(), EffectiveLimit::Failsafe(exact));
 
-    let CmdData::DeviceConfigurationKeyValueListData(list) = limitation::failsafe_values(&cs)
-    else {
+    let CmdData::DeviceConfigurationKeyValueListData(list) = limitation::failsafe_values(
+        &limitation::Systems::one(eebus::usecases::lpc::DIRECTION, cs),
+    ) else {
         panic!("the failsafe values are a key-value list");
     };
     let published = list
         .device_configuration_key_value_data
         .iter()
         .flatten()
-        .find(|e| e.key_id == Some(limitation::FAILSAFE_LIMIT_KEY))
+        .find(|e| {
+            e.key_id
+                == Some(limitation::failsafe_limit_key_id(
+                    eebus::usecases::lpc::DIRECTION,
+                ))
+        })
         .and_then(|e| e.value.as_ref())
         .and_then(|v| v.scaled_number);
     assert_eq!(published, Some(exact), "4200.5 W, not 4201 W");
+}
+
+/// [LPC-921]: the two minutes run from the first heartbeat after the silence. A guard that
+/// keeps beating and never writes does not extend them.
+#[test]
+fn lpc_921_further_heartbeats_do_not_extend_the_window() {
+    let mut cs = new_cs();
+    let now = commission(&mut cs, LimitWrite::active(3_000.0));
+    let resumed = now + secs(300);
+    for beat in 0..=3 {
+        cs.on_heartbeat(resumed + secs(beat * 30));
+    }
+    assert_eq!(cs.state(), LimitationState::FailsafeState);
+    assert_eq!(cs.poll_timeout(), Some(resumed + secs(120)));
+    cs.on_heartbeat(resumed + secs(120));
+    assert_eq!(cs.state(), LimitationState::UnlimitedAutonomous);
+}
+
+/// [LPC-022/4]: the maximum itself is inside the range; one second more is not, and sets
+/// the maximum ([LPC-022/5]).
+#[test]
+fn lpc_022_the_maximum_duration_is_accepted() {
+    let max = secs(4 * 3_600);
+    let mut config = CsConfig::new(FAILSAFE_WATTS, FAILSAFE_DURATION);
+    config.failsafe_duration_max = max;
+    let mut cs = ControllableSystem::new(config, Duration::ZERO).unwrap();
+    let now = commission(&mut cs, LimitWrite::deactivated());
+    assert!(cs.on_failsafe_duration_write(max, now).is_accepted());
+    assert_eq!(
+        cs.on_failsafe_duration_write(max + secs(1), now),
+        WriteOutcome::Rejected(NackReason::DurationOutOfRange)
+    );
+    assert_eq!(cs.config().failsafe_duration, max);
+}
+
+/// [LPC-022/1]: 24 hours is the longest maximum a device may offer.
+#[test]
+fn lpc_022_a_device_may_offer_the_full_24_hours() {
+    let mut config = CsConfig::new(FAILSAFE_WATTS, FAILSAFE_DURATION);
+    config.failsafe_duration_max = secs(24 * 3_600);
+    config.failsafe_duration = config.failsafe_duration_max;
+    assert!(config.check().is_ok());
+    config.failsafe_duration_max += secs(1);
+    assert!(config.check().is_err());
+}
+
+/// Implementation guide §2.14 for a write that cannot be read: without a recent heartbeat
+/// it is refused for that and moves nothing; with one it is a refusal like any other
+/// ([LPC-918]).
+#[test]
+fn ig_2_14_an_unreadable_write_needs_a_recent_heartbeat_too() {
+    let mut cs = new_cs();
+    let now = commission(&mut cs, LimitWrite::active(3_000.0));
+    let later = now + secs(300);
+    assert_eq!(
+        cs.on_unreadable_limit_write(later),
+        WriteOutcome::Rejected(NackReason::NoRecentHeartbeat)
+    );
+    assert_eq!(cs.state(), LimitationState::FailsafeState);
+
+    cs.on_heartbeat(later);
+    assert_eq!(
+        cs.on_unreadable_limit_write(later + secs(1)),
+        WriteOutcome::Rejected(NackReason::Unreadable)
+    );
+    assert_eq!(cs.state(), LimitationState::UnlimitedControlled);
+
+    // In a controlled state the heartbeat is not asked for, so the reason is the write.
+    assert_eq!(
+        cs.on_unreadable_limit_write(later + secs(90)),
+        WriteOutcome::Rejected(NackReason::Unreadable)
+    );
+}
+
+/// The texts a laboratory and an audit log read. The state names and configurations are
+/// the specification's own (LPC UC TS §2.3.2, HLTS §6.5.4).
+#[test]
+fn states_limits_and_writes_print_as_documented() {
+    for (state, name, configuration) in [
+        (LimitationState::Init, "init", "CF_CS_Init"),
+        (LimitationState::Limited, "limited", "CF_CS_Limited"),
+        (
+            LimitationState::UnlimitedControlled,
+            "unlimited/controlled",
+            "CF_CS_UnlCntrl",
+        ),
+        (LimitationState::FailsafeState, "failsafe state", "CF_CS_FS"),
+        (
+            LimitationState::UnlimitedAutonomous,
+            "unlimited/autonomous",
+            "CF_CS_UnlAuto",
+        ),
+    ] {
+        assert_eq!(state.to_string(), name);
+        assert_eq!(state.test_configuration(), configuration);
+    }
+    assert_eq!(EffectiveLimit::None.to_string(), "unlimited");
+    assert_eq!(
+        EffectiveLimit::active(4_200.0).to_string(),
+        "4200 W (active)"
+    );
+    assert_eq!(
+        EffectiveLimit::failsafe(4_200.0).to_string(),
+        "4200 W (failsafe)"
+    );
+    let mut write = LimitWrite::active(4_200.5);
+    assert_eq!(write.to_string(), "4200.5 W");
+    write.duration = Some(secs(900));
+    assert_eq!(write.to_string(), "4200.5 W for 900 s");
+    write.duration = Some(Duration::from_millis(1_500));
+    assert_eq!(write.to_string(), "4200.5 W for 1.5s");
+    assert_eq!(LimitWrite::deactivated().to_string(), "deactivated");
+}
+
+/// Implementation guide §2.14: the heartbeat must be younger than sixty seconds. At sixty it
+/// is not, and the failsafe value stays.
+#[test]
+fn ig_2_14_the_write_window_ends_at_sixty_seconds() {
+    for (age, accepted) in [(59, true), (60, false)] {
+        let mut cs = new_cs();
+        cs.on_heartbeat(secs(10));
+        let outcome = cs.on_limit_write(
+            &LimitWrite::active(3_000.0),
+            LocalDecision::Apply,
+            secs(10 + age),
+        );
+        assert_eq!(outcome.is_accepted(), accepted, "{age} s");
+    }
+}
+
+/// The `limit` signal is the limit in force: absent once it is lifted.
+#[test]
+fn the_limit_signal_is_the_limit_in_force() {
+    use eebus::usecases::{lpc, signals::Signals};
+
+    let mut cs = new_cs();
+    let now = commission(&mut cs, LimitWrite::active(3_000.0));
+    let limit = |cs: &ControllableSystem| {
+        cs.signals(lpc::DIRECTION)
+            .get("lpc:limit")
+            .and_then(|value| value.as_f64())
+    };
+    assert_eq!(limit(&cs), Some(3_000.0));
+    assert!(
+        cs.on_limit_write(&LimitWrite::deactivated(), LocalDecision::Apply, now)
+            .is_accepted()
+    );
+    assert_eq!(limit(&cs), None);
 }

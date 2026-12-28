@@ -9,6 +9,8 @@
 //!
 //! * **Validation.** A datagram whose header is incomplete is discarded in silence,
 //!   because the SPINE implementation guide §2.1 says a reply would have nowhere to go.
+//!   What passes has a source with a device and a destination that is completed with this
+//!   one, so an address compares by equality everywhere behind that point.
 //! * **Routing.** Addresses resolve to features of the [`LocalDevice`]; an address that
 //!   names nothing is answered with `errorNumber` 4.
 //! * **Permission.** A write without a binding is refused with `errorNumber` 9.
@@ -22,24 +24,23 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use crate::model::rfe::RestrictError;
 use crate::model::{
     AddressDevice, BindingId, Cmd, CmdClassifier, CmdData, Datagram, FeatureAddress, Filter,
-    FilterSelectors, Function, Header, MsgCounter, NodeManagementBindingData,
-    NodeManagementBindingDataBindingEntry, NodeManagementBindingRequestCall,
-    NodeManagementSubscriptionData, NodeManagementSubscriptionDataSubscriptionEntry,
-    NodeManagementSubscriptionRequestCall, Payload, ResultData, SpecificationVersion,
-    SubscriptionId,
+    Function, Header, MsgCounter, NodeManagementBindingData, NodeManagementBindingDataBindingEntry,
+    NodeManagementBindingRequestCall, NodeManagementSubscriptionData,
+    NodeManagementSubscriptionDataSubscriptionEntry, NodeManagementSubscriptionRequestCall,
+    Payload, ResultData, SpecificationVersion, SubscriptionId,
 };
 
 use super::ack::{DEFAULT_MAX_RESPONSE_DELAY, ErrorNumber, owes_ack};
 use super::address::{
     self, is_node_management, node_management, node_management_without_device, same_feature,
 };
-use super::counter::{MsgCounterSource, MsgCounterTracker};
+use super::counter::MsgCounterSource;
 use super::device::{DeviceError, LocalDevice, LocalEntity, WriteApproval};
 use super::discovery::{RemoteDevice, SPINE_VERSION, detailed_discovery, use_case_data};
-use super::relations::{BindingPolicy, Relations};
+use super::exchange::Exchange;
+use super::relations::{BindingPolicy, Relation, Relations, within};
 use crate::usecases::UseCaseDescriptor;
 
 /// Something the application needs to know about.
@@ -117,6 +118,19 @@ pub enum SpineEvent {
         /// before.
         resolved: CmdData,
     },
+    /// A peer sent a restricted update that cannot be applied to what it sent before.
+    ///
+    /// Raised in place of [`DataNotified`](Self::DataNotified) and
+    /// [`ReplyReceived`](Self::ReplyReceived), because there is no resolved state to report:
+    /// the update selects entries this device has never been sent, or by a selector it
+    /// cannot match. What is known of the function is now out of date, so the engine reads
+    /// it whole, and [`ReplyReceived`](Self::ReplyReceived) brings it back.
+    UpdateUnresolved {
+        /// The feature the update came from.
+        feature: FeatureAddress,
+        /// The payload, exactly as it arrived.
+        data: CmdData,
+    },
     /// A reply to one of this device's reads arrived.
     ///
     /// A reply to a *partial* read is a fragment too (§5.3.4.5), so this carries both
@@ -151,11 +165,14 @@ pub enum SpineEvent {
         /// The local feature it may now write.
         server: FeatureAddress,
     },
-    /// A peer released a binding.
+    /// A peer released a binding, one event for each its call covered.
+    ///
+    /// Either partner may (§7.3.1 rule 6): the client is the peer's feature where this
+    /// device granted the binding, and this device's own where it held one on the peer.
     BindingReleased {
-        /// The peer feature that held it.
+        /// The feature that may no longer write.
         client: FeatureAddress,
-        /// The local feature it may no longer write.
+        /// The feature it could write.
         server: FeatureAddress,
     },
     /// A peer was granted a subscription to one of this device's features.
@@ -165,11 +182,13 @@ pub enum SpineEvent {
         /// The local feature it now watches.
         server: FeatureAddress,
     },
-    /// A peer released a subscription.
+    /// A peer released a subscription, one event for each its call covered.
+    ///
+    /// The client is this device's own feature where it is the peer that stops notifying.
     SubscriptionReleased {
-        /// The peer feature that held it.
+        /// The feature that is no longer notified.
         client: FeatureAddress,
-        /// The local feature it no longer watches.
+        /// The feature it watched.
         server: FeatureAddress,
     },
     /// A request went unanswered, and is being sent again ([`RETRY_SCHEDULE`]).
@@ -222,11 +241,12 @@ pub struct WriteRequest {
     pub feature: FeatureAddress,
     /// The peer that wrote it.
     pub from: FeatureAddress,
-    /// What the peer sent, exactly as it arrived.
+    /// What the peer sent, with every entry naming the stored entry it applies to.
     ///
     /// This is the record of what was *asked for*, which under §14a EnWG is half of the
-    /// evidence, and it is what says *which* entries the write addresses. To decide what
-    /// those entries become, use [`resolved`](Self::resolved).
+    /// evidence, and it is what says *which* entries the write addresses: a peer that
+    /// selects them with a filter instead of identifying them has the identifiers filled
+    /// in here. To decide what those entries become, use [`resolved`](Self::resolved).
     pub data: CmdData,
     /// What the function would hold if this write were accepted: [`data`](Self::data)
     /// merged into what is stored.
@@ -274,86 +294,11 @@ struct DeferredWrite {
     feature: FeatureAddress,
     peer: FeatureAddress,
     data: CmdData,
-    ops: WriteOps,
+    exchange: Exchange,
     reference: MsgCounter,
     ack_request: bool,
     /// When the peer stops waiting for an answer (§5.2.5, the maximum response delay).
     deadline: Duration,
-}
-
-/// What one write command asks for, read off its filters.
-///
-/// A command may carry **several** filters (SPINE §5.3.4.2), and LPC UC TS §3.4.1.4 is
-/// built on it: one filter deletes a limit's `endTime`, the next writes the new value —
-/// in a single command, so a Controllable System never observes the limit without one or
-/// the other. Collapsing that into "is this a delete?" and "is this partial?" answers
-/// both yes, and then does only the delete: the limit is removed and the value that was
-/// meant to replace it is dropped.
-#[derive(Clone, Debug, PartialEq)]
-struct WriteOps {
-    /// The delete filters, in the order the command gives them.
-    deletes: Vec<Filter>,
-    /// Whether a filter asked for a partial update.
-    partial: bool,
-    /// Whether the payload is data to store, rather than only the identity of what a
-    /// delete addresses.
-    stores: bool,
-}
-
-impl WriteOps {
-    fn of(cmd: &Cmd) -> Self {
-        let deletes: Vec<Filter> = cmd
-            .filter
-            .iter()
-            .flatten()
-            .filter(|f| f.is_delete())
-            .cloned()
-            .collect();
-        let partial = cmd.is_partial();
-        Self {
-            // A command of nothing but deletes carries its payload as identity. Anything
-            // else — no filter at all, or one that asks for a partial update — stores it.
-            stores: deletes.is_empty() || partial,
-            partial,
-            deletes,
-        }
-    }
-
-    /// Runs the deletes, then the update, on `feature`.
-    fn apply_to(
-        &self,
-        feature: &mut super::device::LocalFeature,
-        data: CmdData,
-    ) -> Result<(), super::device::FeatureError> {
-        for filter in &self.deletes {
-            feature.delete_filtered(&data, filter)?;
-        }
-        if self.stores {
-            feature.apply(data, self.partial)?;
-        }
-        Ok(())
-    }
-
-    /// The same sequence against a detached copy of the stored data.
-    fn resolve(&self, resolved: &mut CmdData, update: &CmdData) -> Result<(), RestrictError> {
-        for filter in &self.deletes {
-            let elements = filter.elements.as_ref();
-            match filter.selectors.as_deref().unwrap_or_default() {
-                [] => resolved.delete_restricted(update, None, elements)?,
-                many => {
-                    for selector in many {
-                        resolved.delete_restricted(update, Some(selector), elements)?;
-                    }
-                }
-            }
-        }
-        if self.stores {
-            resolved
-                .apply(update.clone(), self.partial)
-                .map_err(|_| RestrictError::Mismatch)?;
-        }
-        Ok(())
-    }
 }
 
 /// Merges a §7.5.4 runtime update into the use cases a peer announced before.
@@ -452,10 +397,9 @@ enum Awaiting {
 /// A request this device sent and is still waiting on.
 ///
 /// A *request* outlives the transmissions that carry it. SPINE has no retransmission of its
-/// own — a repeated `msgCounter` is a duplicate a conformant receiver drops
-/// (`TC_SPINE_DATA_003`) — so each retry goes out under a counter of its own while the
-/// request keeps the first as its name. That is what makes §2.6.2's escalation path
-/// invisible to a caller.
+/// own, and §5.2.3.1 has every message carry a `msgCounter` its sender has not used
+/// before, so each retry goes out under a counter of its own while the request keeps the
+/// first as its name. That is what makes §2.6.2's escalation path invisible to a caller.
 #[derive(Clone, Debug)]
 struct Pending {
     /// The counter the caller was handed, and the request's identity for its whole life.
@@ -479,7 +423,7 @@ struct Pending {
 struct RemoteFunction {
     feature: FeatureAddress,
     data: CmdData,
-    /// A full value has been received since this cache entry was created.
+    /// A full value has been received, and every update since then was applied to it.
     complete: bool,
 }
 
@@ -487,7 +431,6 @@ struct RemoteFunction {
 #[derive(Clone, Debug)]
 struct Peer {
     remote: RemoteDevice,
-    counters: MsgCounterTracker,
     /// The merged state of every function this peer has sent, newest last.
     ///
     /// A partial notification is a fragment, and reading a fragment needs the value it is
@@ -665,30 +608,66 @@ impl Engine {
         let address = entity.address().to_vec();
         self.device.add_entity(entity)?;
         let entity = self.device.entity(&address).expect("just added").clone();
-        let data = super::discovery::entities_added(&self.device, &[entity]);
+        let data = super::discovery::entities_added(&[entity]);
         self.notify_discovery_change(data, now);
         Ok(())
     }
 
-    /// Announces that an entity's features changed (§7.1.5 rule 6).
+    /// Changes an entity's features while peers are connected, and tells them (§7.1.5
+    /// rule 6).
     ///
-    /// The third of the runtime changes, and the one with no model change of its own:
-    /// change the entity through [`device_mut`](Self::device_mut) — add a feature, drop
-    /// one, change what a function announces — and then say so. The notify carries
-    /// `lastStateChange: modified` and the entity's features as they now stand.
+    /// `change` adds, removes or redeclares features, and subscribers are notified of
+    /// exactly the ones that are different afterwards, each with its own
+    /// `lastStateChange`. A change of stored data is not a change of the entity, and
+    /// announces nothing.
     ///
-    /// Rule 6b asks for the *changed* features only, each with its own `lastStateChange`.
-    /// Sending all of them says the same thing without the device having to remember which
-    /// ones each peer last heard about, and a re-send is always permitted.
-    pub fn modify_entity(&mut self, address: &[u32], now: Duration) -> Result<(), DeviceError> {
+    /// The bindings and subscriptions of a removed feature go with it, and so do the use
+    /// cases anchored on it.
+    ///
+    /// ```
+    /// # use core::time::Duration;
+    /// # use eebus::prelude::*;
+    /// # let mut device = LocalDevice::new("i:46925", "HeatPump-1", DeviceType::HeatGenerationSystem)?;
+    /// # device.add_entity(LocalEntity::new([1], EntityType::HeatPumpAppliance))?;
+    /// # let mut engine = Engine::new(device);
+    /// engine.modify_entity(
+    ///     &[1],
+    ///     |entity| entity.add_feature(LocalFeature::new(1, FeatureType::Measurement, Role::Server)),
+    ///     Duration::ZERO,
+    /// )??;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::UnknownEntity`] where there is nothing at `address`; `change` has then
+    /// not run.
+    pub fn modify_entity<R>(
+        &mut self,
+        address: &[u32],
+        change: impl FnOnce(&mut LocalEntity) -> R,
+        now: Duration,
+    ) -> Result<R, DeviceError> {
         let entity = self
             .device
-            .entity(address)
-            .ok_or(DeviceError::UnknownEntity)?
-            .clone();
-        let data = super::discovery::entities_modified(&self.device, &[entity]);
+            .entity_mut(address)
+            .ok_or(DeviceError::UnknownEntity)?;
+        let before = super::discovery::feature_descriptions(entity);
+        let result = change(entity);
+        let Some((data, removed)) = super::discovery::entity_modified(entity, before) else {
+            return Ok(result);
+        };
+
+        for feature in &removed {
+            let scope = self.device.address_of(address, *feature);
+            self.relations.remove_within(&scope);
+        }
+        let announced = self.use_cases.len();
+        self.use_cases
+            .retain(|(entity, feature, ..)| entity != address || !removed.contains(feature));
         self.notify_discovery_change(data, now);
-        Ok(())
+        self.notify_use_case_change(announced, now);
+        Ok(result)
     }
 
     /// Asks a peer to tell this device when its entities or use cases change.
@@ -745,19 +724,27 @@ impl Engine {
         let removed = self.device.remove_entity(address)?;
 
         let device = self.device.address().clone();
-        self.relations.remove_local_entity(&device, address);
+        self.relations.remove_within(&FeatureAddress {
+            device: Some(device),
+            entity: Some(super::device::entity_addresses(address)),
+            feature: None,
+        });
         let announced = self.use_cases.len();
         self.use_cases
             .retain(|(entity, ..)| !entity.starts_with(address));
-        let use_cases_changed = self.use_cases.len() != announced;
 
-        let data = super::discovery::entities_removed(&self.device, &removed);
+        let data = super::discovery::entities_removed(&removed);
         self.notify_discovery_change(data, now);
-        if use_cases_changed {
-            let node_management = super::address::node_management(&device);
-            self.notify(&node_management, &Function::NodeManagementUseCaseData, now);
-        }
+        self.notify_use_case_change(announced, now);
         Ok(removed)
+    }
+
+    /// Re-sends the use cases this device plays, if there are no longer `announced` of them.
+    fn notify_use_case_change(&mut self, announced: usize, now: Duration) {
+        if self.use_cases.len() != announced {
+            let source = node_management(self.device.address());
+            self.notify(&source, &Function::NodeManagementUseCaseData, now);
+        }
     }
 
     /// Sends one §7.1.5 change to every subscriber of the primary NodeManagement feature.
@@ -838,9 +825,23 @@ impl Engine {
         self.outbox.pop_front()
     }
 
-    /// Stops retries and drops queued transmissions of an obsolete local request.
-    /// Transmissions already delivered to the transport cannot be recalled.
-    pub(crate) fn cancel_request(&mut self, request: MsgCounter) {
+    /// The request a datagram this device sent belongs to, while it is unanswered.
+    ///
+    /// Every retry goes out under a counter of its own ([`RETRY_SCHEDULE`]), and the peer
+    /// answers whichever transmission it saw. This maps any of them to the counter the
+    /// caller was handed.
+    pub fn request_for(&self, transmission: MsgCounter) -> Option<MsgCounter> {
+        self.pending
+            .iter()
+            .find(|p| p.transmissions.contains(&transmission))
+            .map(|p| p.request)
+    }
+
+    /// Stops retrying an obsolete request and drops its queued transmissions.
+    ///
+    /// Transmissions already taken by [`poll_transmit`](Self::poll_transmit) cannot be
+    /// recalled. An unknown counter changes nothing.
+    pub fn cancel_request(&mut self, request: MsgCounter) {
         if let Some(index) = self.pending.iter().position(|p| p.request == request) {
             let pending = self.pending.remove(index);
             self.discard_transmissions(&pending);
@@ -900,7 +901,7 @@ impl Engine {
                 Awaiting::Answer => match RETRY_SCHEDULE.get(request.retries) {
                     Some(delay) => {
                         request.awaiting = Awaiting::Retry;
-                        request.deadline = now + *delay;
+                        request.deadline = now.saturating_add(*delay);
                         still_pending.push(request);
                     }
                     None => abandoned.push(request),
@@ -914,7 +915,8 @@ impl Engine {
                         header.msg_counter = Some(counter);
                     }
                     request.awaiting = Awaiting::Answer;
-                    request.deadline = now + self.response_delay_of(&request.destination);
+                    request.deadline =
+                        now.saturating_add(self.response_delay_of(&request.destination));
                     self.outbox.push_back(request.datagram.clone());
                     self.events.push_back(SpineEvent::RequestRetried {
                         request: request.request,
@@ -939,16 +941,7 @@ impl Engine {
         // buys nothing and holding all of them is how a queue grows without bound. The
         // application is told the decision is no longer wanted, and the token it holds
         // stops resolving.
-        let (stale, live): (Vec<_>, Vec<_>) =
-            self.deferred.drain(..).partition(|w| now >= w.deadline);
-        self.deferred = live;
-        for write in stale {
-            self.events.push_back(SpineEvent::WriteAbandoned {
-                token: write.token,
-                feature: write.feature,
-                from: write.peer,
-            });
-        }
+        self.abandon_writes(|write| now >= write.deadline);
     }
 
     // ---- sending ---------------------------------------------------------------
@@ -1349,7 +1342,7 @@ impl Engine {
         now: Duration,
     ) {
         if let Some((destination, counter)) = awaiting {
-            let deadline = now + self.response_delay_of(&destination);
+            let deadline = now.saturating_add(self.response_delay_of(&destination));
             // The oldest first, so that what is dropped is what was closest to being
             // given up on anyway.
             while self.pending.len() >= MAX_PENDING_REQUESTS {
@@ -1393,13 +1386,10 @@ impl Engine {
             .unwrap_or(self.max_response_delay)
     }
 
-    /// Fills in the device part of a local address.
+    /// Fills in the device part of an address of this device, which a peer may leave out.
     ///
-    /// A request may leave it out — the SPINE implementation guide §2.7 permits exactly
-    /// one message to do so, the opening detailed-discovery read — but a *response* may
-    /// not: the sender's own address is how the receiver knows whose data it is looking
-    /// at. Echoing the request's destination back unchanged loses that, and a peer that
-    /// bootstrapped without knowing our address would file the answer under nobody.
+    /// Done once, on the way in: what is routed, stored and answered from there on carries
+    /// a complete address.
     fn local_address(&self, addressed: &FeatureAddress) -> FeatureAddress {
         FeatureAddress {
             device: Some(self.device.address().clone()),
@@ -1435,6 +1425,15 @@ impl Engine {
     /// Returns `false` when the datagram was discarded without a response, which the
     /// implementation guide §2.1 requires for a malformed or incomplete header: there is
     /// no reliable place to send an error, so silence is the only safe answer.
+    ///
+    /// The **source has to name its device**. A peer in simple mode may leave that out
+    /// (Protocol Specification §5.2.2.1), and it is then the peer at the other end of the
+    /// connection the datagram arrived on — which only the transport knows, so the
+    /// transport fills it in. [`Hub`](crate::runtime::Hub) does.
+    ///
+    /// Counters are not judged. §5.2.3.1 has a receiver process a datagram whose counter
+    /// is lower than the last one, since that is what a restarted peer looks like, and a
+    /// SHIP connection delivers in order and once.
     pub fn handle_datagram(&mut self, datagram: &Datagram, now: Duration) -> bool {
         let Some(header) = &datagram.header else {
             return false;
@@ -1450,34 +1449,19 @@ impl Engine {
             return false;
         };
 
-        // An address this node cannot key on is a header it cannot answer: every reply
-        // goes back to `source`, and the peer record, the routing and the § 14a audit
-        // entry are all filed under it. The implementation guide §2.1 says a header that
-        // cannot be trusted is discarded in silence rather than answered, and this is
-        // that case: there is nowhere for an error to go.
-        if source
-            .device
-            .as_ref()
-            .is_some_and(|device| !address::is_usable_device_address(device.as_str()))
-        {
-            return false;
-        }
-
-        // A datagram whose *source* is this node's own device address is not from a peer.
-        // That address keys the peer record, the relations, the counters and the § 14a
-        // audit entry, so serving one files this node as its own peer. Two devices sharing
-        // a vendor and serial produce it without malice; a peer can also choose it.
+        // Every reply goes back to `source`, and the peer record, the relations and the
+        // § 14a audit entry are all filed under its device. One that names none, or none
+        // this node can key on, is a header §2.1 has discarded in silence.
         //
-        // Discarded rather than answered, as §2.1 asks of any untrustworthy header: a reply
-        // goes to `source`, so an error here is a loop or a confirmation to an impostor.
-        // `Hub` knows which socket it arrived on and closes that.
-        if source
-            .device
-            .as_ref()
-            .is_some_and(|device| device == self.device.address())
-        {
+        // So is one that names *this* device. Two devices sharing a vendor and serial
+        // produce it without malice; a peer can also choose it, and an answer would then go
+        // to an impostor or in a circle. `Hub` knows which socket it arrived on and closes
+        // that.
+        let Some(sender) = source.device.as_ref().filter(|device| {
+            address::is_usable_device_address(device.as_str()) && *device != self.device.address()
+        }) else {
             return false;
-        }
+        };
 
         // Implementation guide §2.5: a version string that does not match the pattern,
         // or a major this implementation does not speak, is refused. `TC_SPINE_COMP_006`
@@ -1498,13 +1482,7 @@ impl Engine {
         if let Some(device) = &destination.device
             && device != self.device.address()
         {
-            let counter_ok = source.device.as_ref().is_none_or(|peer| {
-                self.peer_entry(peer)
-                    .counters
-                    .observe(counter)
-                    .is_acceptable()
-            });
-            if counter_ok && owes_ack(classifier, true, ErrorNumber::DestinationUnreachable) {
+            if owes_ack(classifier, true, ErrorNumber::DestinationUnreachable) {
                 self.send_result(
                     source,
                     destination,
@@ -1515,14 +1493,8 @@ impl Engine {
             }
             return false;
         }
-
-        if let Some(device) = &source.device {
-            let peer = self.peer_entry(device);
-            if !peer.counters.observe(counter).is_acceptable() {
-                // A duplicate. Processing it again would re-apply a write.
-                return false;
-            }
-        }
+        let destination = &self.local_address(destination);
+        self.peer_entry(sender);
 
         let ack_request = header.ack_request.unwrap_or(false);
         let reference = header.msg_counter_reference;
@@ -1588,10 +1560,16 @@ impl Engine {
             CmdClassifier::Write => {
                 self.handle_write(cmd, source, destination, counter, ack_request, now)
             }
-            CmdClassifier::Call => CmdOutcome::Answer(self.handle_call(cmd, source)),
+            CmdClassifier::Call => CmdOutcome::Answer(self.handle_call(cmd, source, destination)),
             CmdClassifier::Reply | CmdClassifier::Notify => {
                 self.resolve_pending(reference, source);
-                CmdOutcome::Answer(self.handle_incoming_data(cmd, source, classifier))
+                CmdOutcome::Answer(self.handle_incoming_data(
+                    cmd,
+                    source,
+                    destination,
+                    classifier,
+                    now,
+                ))
             }
             CmdClassifier::Result => {
                 self.handle_result(cmd, reference, source);
@@ -1648,7 +1626,8 @@ impl Engine {
             Some(function) => function,
             None => match &cmd.data {
                 Some(data) => Function::from(data.key()),
-                None => return ErrorNumber::General,
+                // Neither, or a data element of a function this device has never heard of.
+                None => return ErrorNumber::CommandNotSupported,
             },
         };
 
@@ -1693,14 +1672,16 @@ impl Engine {
 
         let (data, partial) = match filter {
             None => (data, false),
-            Some(filter) if !partial_offered => {
-                let _ = filter;
+            Some(_) if !partial_offered => {
                 return ErrorNumber::RestrictedExchangeNotSupported;
             }
-            Some(filter) => match restrict_for_read(&data, filter) {
-                Ok(data) => (data, true),
-                Err(error) => return error.error_number(),
-            },
+            Some(filter) => {
+                let selectors = filter.selectors.as_deref().unwrap_or_default();
+                match data.restrict(selectors, filter.elements.as_ref()) {
+                    Ok(data) => (data, true),
+                    Err(error) => return error.error_number(),
+                }
+            }
         };
 
         let mut reply = Cmd::with_data(data);
@@ -1711,11 +1692,10 @@ impl Engine {
         }
 
         let reply_counter = self.counters.next();
-        let reply_source = self.local_address(destination);
         self.send(
             Datagram {
                 header: Some(self.header(
-                    &reply_source,
+                    destination,
                     source,
                     reply_counter,
                     CmdClassifier::Reply,
@@ -1762,15 +1742,13 @@ impl Engine {
         }
 
         let function = Function::from(data.key());
-        let ops = WriteOps::of(cmd);
-        let (delete, partial) = (!ops.deletes.is_empty(), ops.partial);
-
+        let exchange = Exchange::of(cmd);
         // A write the feature would refuse regardless is refused now, rather than put to
-        // the application only to be turned down. A delete is a restricted exchange as
-        // much as a partial update is, and `possibleOperations` has one flag for both.
-        if let Err(e) = feature.check_write(&data, partial || delete) {
-            return CmdOutcome::Answer(e.error_number());
-        }
+        // the application only to be turned down.
+        let (data, resolved) = match feature.preview_write(&exchange, data) {
+            Ok(preview) => preview,
+            Err(e) => return CmdOutcome::Answer(e.error_number()),
+        };
 
         if feature.write_approval() == WriteApproval::Deferred {
             // The queue is the peer's to fill and the application's to drain. A peer that
@@ -1785,18 +1763,18 @@ impl Engine {
             let decision_window = feature
                 .max_response_delay()
                 .unwrap_or(self.max_response_delay);
-            let resolved = resolve_write(feature.data(&function), &data, &ops);
             let token = WriteToken(self.next_token);
             self.next_token += 1;
+            let (partial, delete) = (exchange.partial, !exchange.deletes.is_empty());
             self.deferred.push(DeferredWrite {
                 token,
                 feature: destination.clone(),
                 peer: source.clone(),
                 data: data.clone(),
-                ops: ops.clone(),
+                exchange,
                 reference: counter,
                 ack_request,
-                deadline: now + decision_window,
+                deadline: now.saturating_add(decision_window),
             });
             self.events
                 .push_back(SpineEvent::WriteRequested(Box::new(WriteRequest {
@@ -1812,28 +1790,25 @@ impl Engine {
             return CmdOutcome::Deferred;
         }
 
-        let feature = self
+        let stored = self
             .device
             .resolve_mut(destination)
-            .expect("resolved a moment ago");
-        let outcome = ops.apply_to(feature, data);
-
-        match outcome {
-            Ok(()) => {
-                self.events.push_back(SpineEvent::DataWritten {
-                    feature: destination.clone(),
-                    from: source.clone(),
-                    function: function.clone(),
-                });
-                // §7.4: a subscriber asked to be told when this feature's data changes,
-                // and a peer's write is a change. Without this a client that subscribed
-                // instead of polling — which the use-case implementation guide §3.2.2
-                // asks it to do — would never learn what the write did.
-                self.notify(destination, &function, now);
-                CmdOutcome::Answer(ErrorNumber::None)
-            }
-            Err(e) => CmdOutcome::Answer(e.error_number()),
+            .expect("resolved a moment ago")
+            .set_data(resolved);
+        if let Err(e) = stored {
+            return CmdOutcome::Answer(e.error_number());
         }
+        self.events.push_back(SpineEvent::DataWritten {
+            feature: destination.clone(),
+            from: source.clone(),
+            function: function.clone(),
+        });
+        // §7.4: a subscriber asked to be told when this feature's data changes, and a peer's
+        // write is a change. Without this a client that subscribed instead of polling —
+        // which the use-case implementation guide §3.2.2 asks it to do — would never learn
+        // what the write did.
+        self.notify(destination, &function, now);
+        CmdOutcome::Answer(ErrorNumber::None)
     }
 
     /// Applies a deferred write and acknowledges it.
@@ -1873,14 +1848,10 @@ impl Engine {
     pub(crate) fn resolve_pending_write(
         &self,
         token: WriteToken,
-        mut current: CmdData,
+        current: CmdData,
     ) -> Option<CmdData> {
         let write = self.deferred.iter().find(|write| write.token == token)?;
-        if current.key() != write.data.key() {
-            return None;
-        }
-        write.ops.resolve(&mut current, &write.data).ok()?;
-        Some(current)
+        write.exchange.resolve(Some(&current), &write.data).ok()
     }
 
     /// Accepts a deferred write, and stores what the *application* decided rather than
@@ -1904,9 +1875,9 @@ impl Engine {
     /// # use eebus::usecases::ohpcf::Flexibility;
     /// # fn example(engine: &mut Engine, compressor: &mut Flexibility, event: SpineEvent, now: Duration) {
     /// if let SpineEvent::WriteRequested(write) = event {
-    ///     match compressor.apply(&write.resolved) {
+    ///     match compressor.apply(&write.resolved, now) {
     ///         // The compressor's own document, not the fragment that produced it.
-    ///         Ok(_) => { let _ = engine.accept_write_with(write.token, compressor.data(), now); }
+    ///         Ok(_) => { let _ = engine.accept_write_with(write.token, compressor.data(now), now); }
     ///         Err(refused) => { engine.reject_write(write.token, refused.error_number(), now); }
     ///     }
     /// }
@@ -1944,7 +1915,10 @@ impl Engine {
                 feature.set_data(data).map(|_| ())
             }
             (Some(_), Some(_)) => Err(super::device::FeatureError::UnknownFunction),
-            (Some(feature), None) => write.ops.apply_to(feature, write.data),
+            (Some(feature), None) => feature
+                .resolve_write(&write.exchange, &write.data)
+                .and_then(|resolved| feature.set_data(resolved))
+                .map(|_| ()),
         };
 
         let error = match &outcome {
@@ -2017,137 +1991,166 @@ impl Engine {
         }
     }
 
-    /// The client address a binding or subscription call names, as this node will file it.
+    /// The two ends of a relation a peer *requests*: a client of its own, a server of ours.
     ///
-    /// The address is the *peer's* to name and the payload is where it names it — but the
-    /// peer that sent the datagram is the one SHIP authenticated, and the two have to
-    /// agree. A call naming a client on another device would let one paired peer grant
-    /// itself a relation in another's name, or release another's binding, and §7.3 gives a
-    /// binding's client no authority over anybody else's. A call that leaves the device
-    /// part out is completed from the header, which is what `spine-go` does too.
-    fn client_of_caller(
-        named: &FeatureAddress,
-        source: &FeatureAddress,
-    ) -> Result<FeatureAddress, ErrorNumber> {
-        match (&named.device, &source.device) {
-            (Some(named), Some(sender)) if named != sender => Err(ErrorNumber::CommandRejected),
-            (None, Some(sender)) => Ok(FeatureAddress {
-                device: Some(sender.clone()),
-                ..named.clone()
-            }),
-            _ => Ok(named.clone()),
+    /// The payload names them, but the peer that sent the datagram is the one SHIP
+    /// authenticated, and the two have to agree. A call naming a client on another device
+    /// would let one paired peer grant itself a relation in another's name.
+    fn requested_ends(
+        &self,
+        sender: Option<&AddressDevice>,
+        client: Option<&FeatureAddress>,
+        server: Option<&FeatureAddress>,
+    ) -> Result<(FeatureAddress, FeatureAddress), ErrorNumber> {
+        let (Some(client), Some(server)) = (client, server) else {
+            return Err(ErrorNumber::General);
+        };
+        if client.device.is_some() && client.device.as_ref() != sender {
+            return Err(ErrorNumber::CommandRejected);
         }
+        let client = FeatureAddress {
+            device: sender.cloned(),
+            ..client.clone()
+        };
+        if self.device.resolve(server).is_none() {
+            return Err(ErrorNumber::DestinationUnknown);
+        }
+        Ok((client, self.local_address(server)))
     }
 
-    fn handle_call(&mut self, cmd: &Cmd, source: &FeatureAddress) -> ErrorNumber {
+    /// The two ends of the relations a peer *releases*, each a feature or a scope (§7.3.4).
+    ///
+    /// Either partner may release, so the client may be on either device. One missing device
+    /// is the partner of the one that is named, and with both missing the sender is the
+    /// client. A relation with a third device is nobody's to release but its own partners'.
+    fn released_ends(
+        &self,
+        sender: Option<&AddressDevice>,
+        client: Option<&FeatureAddress>,
+        server: Option<&FeatureAddress>,
+    ) -> Result<(FeatureAddress, FeatureAddress), ErrorNumber> {
+        let (Some(client), Some(server)) = (client, server) else {
+            return Err(ErrorNumber::General);
+        };
+        if [client, server]
+            .iter()
+            .any(|scope| scope.entity.is_none() && scope.feature.is_some())
+        {
+            return Err(ErrorNumber::General);
+        }
+        let ours = Some(self.device.address());
+        let partner_of =
+            |device: Option<&AddressDevice>| if device == ours { sender } else { ours };
+        let (client_device, server_device) = match (client.device.as_ref(), server.device.as_ref())
+        {
+            (None, None) => (sender, ours),
+            (None, named) => (partner_of(named), named),
+            (named, None) => (named, partner_of(named)),
+            both => both,
+        };
+        if (client_device, server_device) != (sender, ours)
+            && (client_device, server_device) != (ours, sender)
+        {
+            return Err(ErrorNumber::CommandRejected);
+        }
+        let on = |device: Option<&AddressDevice>, scope: &FeatureAddress| FeatureAddress {
+            device: device.cloned(),
+            ..scope.clone()
+        };
+        Ok((on(client_device, client), on(server_device, server)))
+    }
+
+    fn handle_call(
+        &mut self,
+        cmd: &Cmd,
+        source: &FeatureAddress,
+        destination: &FeatureAddress,
+    ) -> ErrorNumber {
+        if self.device.resolve(destination).is_none() {
+            return ErrorNumber::DestinationUnknown;
+        }
+        // Every call this device serves is one of the primary NodeManagement instance.
+        if !is_node_management(destination) {
+            return ErrorNumber::CommandNotSupported;
+        }
+        self.serve_call(cmd, source.device.as_ref())
+            .err()
+            .unwrap_or(ErrorNumber::None)
+    }
+
+    fn serve_call(&mut self, cmd: &Cmd, sender: Option<&AddressDevice>) -> Result<(), ErrorNumber> {
+        let incomplete = ErrorNumber::General;
         match &cmd.data {
             Some(CmdData::NodeManagementBindingRequestCall(call)) => {
-                let Some(request) = &call.binding_request else {
-                    return ErrorNumber::General;
-                };
-                let (Some(client), Some(server)) =
-                    (&request.client_address, &request.server_address)
-                else {
-                    return ErrorNumber::General;
-                };
-                let client = match Self::client_of_caller(client, source) {
-                    Ok(client) => client,
-                    Err(error) => return error,
-                };
-                let client = &client;
-                if self.device.resolve(server).is_none() {
-                    return ErrorNumber::DestinationUnknown;
-                }
-                match self.relations.add_binding(client, server) {
-                    Ok(_) => {
-                        self.events.push_back(SpineEvent::BindingGranted {
-                            client: client.clone(),
-                            server: server.clone(),
-                        });
-                        ErrorNumber::None
-                    }
-                    Err(e) => e,
-                }
+                let request = call.binding_request.as_ref().ok_or(incomplete)?;
+                let (client, server) = self.requested_ends(
+                    sender,
+                    request.client_address.as_ref(),
+                    request.server_address.as_ref(),
+                )?;
+                self.relations.add_binding(&client, &server)?;
+                self.events
+                    .push_back(SpineEvent::BindingGranted { client, server });
             }
             Some(CmdData::NodeManagementSubscriptionRequestCall(call)) => {
-                let Some(request) = &call.subscription_request else {
-                    return ErrorNumber::General;
-                };
-                let (Some(client), Some(server)) =
-                    (&request.client_address, &request.server_address)
-                else {
-                    return ErrorNumber::General;
-                };
-                let client = match Self::client_of_caller(client, source) {
-                    Ok(client) => client,
-                    Err(error) => return error,
-                };
-                let client = &client;
-                // NodeManagement itself is subscribable, so it is resolved separately
-                // from the ordinary features.
-                if !is_node_management(server) && self.device.resolve(server).is_none() {
-                    return ErrorNumber::DestinationUnknown;
-                }
-                match self.relations.add_subscription(client, server) {
-                    Ok(_) => {
-                        self.events.push_back(SpineEvent::SubscriptionGranted {
-                            client: client.clone(),
-                            server: server.clone(),
-                        });
-                        ErrorNumber::None
-                    }
-                    Err(e) => e,
-                }
+                let request = call.subscription_request.as_ref().ok_or(incomplete)?;
+                let (client, server) = self.requested_ends(
+                    sender,
+                    request.client_address.as_ref(),
+                    request.server_address.as_ref(),
+                )?;
+                self.relations.add_subscription(&client, &server)?;
+                self.events
+                    .push_back(SpineEvent::SubscriptionGranted { client, server });
             }
             Some(CmdData::NodeManagementBindingDeleteCall(call)) => {
-                if let Some(delete) = &call.binding_delete
-                    && let (Some(client), Some(server)) =
-                        (&delete.client_address, &delete.server_address)
-                {
-                    let client = match Self::client_of_caller(client, source) {
-                        Ok(client) => client,
-                        Err(error) => return error,
-                    };
-                    self.relations.remove_binding(&client, server);
-                    self.events.push_back(SpineEvent::BindingReleased {
+                let delete = call.binding_delete.as_ref().ok_or(incomplete)?;
+                let (client, server) = self.released_ends(
+                    sender,
+                    delete.client_address.as_ref(),
+                    delete.server_address.as_ref(),
+                )?;
+                let released = self.relations.release_bindings(&client, &server);
+                self.events.extend(released.into_iter().map(
+                    |Relation { client, server, .. }| SpineEvent::BindingReleased {
                         client,
-                        server: server.clone(),
-                    });
-                }
-                ErrorNumber::None
+                        server,
+                    },
+                ));
             }
             Some(CmdData::NodeManagementSubscriptionDeleteCall(call)) => {
-                if let Some(delete) = &call.subscription_delete
-                    && let (Some(client), Some(server)) =
-                        (&delete.client_address, &delete.server_address)
-                {
-                    let client = match Self::client_of_caller(client, source) {
-                        Ok(client) => client,
-                        Err(error) => return error,
-                    };
-                    self.relations.remove_subscription(&client, server);
-                    self.events.push_back(SpineEvent::SubscriptionReleased {
+                let delete = call.subscription_delete.as_ref().ok_or(incomplete)?;
+                let (client, server) = self.released_ends(
+                    sender,
+                    delete.client_address.as_ref(),
+                    delete.server_address.as_ref(),
+                )?;
+                let released = self.relations.release_subscriptions(&client, &server);
+                self.events.extend(released.into_iter().map(
+                    |Relation { client, server, .. }| SpineEvent::SubscriptionReleased {
                         client,
-                        server: server.clone(),
-                    });
-                }
-                ErrorNumber::None
+                        server,
+                    },
+                ));
             }
-            _ => ErrorNumber::CommandNotSupported,
+            _ => return Err(ErrorNumber::CommandNotSupported),
         }
+        Ok(())
     }
 
     fn handle_incoming_data(
         &mut self,
         cmd: &Cmd,
         source: &FeatureAddress,
+        destination: &FeatureAddress,
         classifier: CmdClassifier,
+        now: Duration,
     ) -> ErrorNumber {
         let Some(data) = cmd.data.clone() else {
             return ErrorNumber::General;
         };
 
-        let ops = WriteOps::of(cmd);
+        let exchange = Exchange::of(cmd);
 
         // The peer may have sent a *fragment*: a partial notification, a partial reply, or
         // a delete. What the application needs is the value that fragment is a fragment
@@ -2156,32 +2159,76 @@ impl Engine {
         // reimplements the merge.
         //
         // Detailed discovery is merged by its own rules and kept outside the bounded
-        // table — see [`absorb_discovery`](Self::absorb_discovery).
+        // table — see [`absorb_discovery`](Self::absorb_discovery). Those rules address by the
+        // payload alone, so an update addressed by selectors is one they cannot apply.
         let resolved = match &data {
+            CmdData::NodeManagementDetailedDiscoveryData(_)
+            | CmdData::NodeManagementUseCaseData(_)
+                if exchange.has_selectors() =>
+            {
+                None
+            }
             CmdData::NodeManagementDetailedDiscoveryData(update) => {
-                self.absorb_discovery(source, update, &ops)
+                Some(self.absorb_discovery(source, update, &exchange))
             }
             CmdData::NodeManagementUseCaseData(update) => {
-                self.absorb_use_cases(source, update, &ops)
+                Some(self.absorb_use_cases(source, update, &exchange))
             }
-            _ => self.resolve_remote(source, &data, &ops),
+            _ => self.resolve_remote(source, &data, &exchange),
         };
 
-        self.events.push_back(match classifier {
-            CmdClassifier::Reply => SpineEvent::ReplyReceived {
-                is_partial: ops.partial || !ops.deletes.is_empty(),
-                feature: source.clone(),
+        // Only for a notification: a peer whose *reply* cannot be applied would be asked
+        // again for ever.
+        if resolved.is_none() && classifier == CmdClassifier::Notify {
+            self.read_again(source, destination, Function::from(data.key()), now);
+        }
+
+        let is_partial = exchange.is_restricted();
+        let feature = source.clone();
+        self.events.push_back(match (resolved, classifier) {
+            (None, _) => SpineEvent::UpdateUnresolved { feature, data },
+            (Some(resolved), CmdClassifier::Reply) => SpineEvent::ReplyReceived {
+                is_partial,
+                feature,
                 data,
                 resolved,
             },
-            _ => SpineEvent::DataNotified {
-                is_partial: ops.partial || !ops.deletes.is_empty(),
-                feature: source.clone(),
+            (Some(resolved), _) => SpineEvent::DataNotified {
+                is_partial,
+                feature,
                 data,
                 resolved,
             },
         });
         ErrorNumber::None
+    }
+
+    /// Reads a whole function a peer's update could not be applied to, unless a read of it is
+    /// already waiting for its answer.
+    fn read_again(
+        &mut self,
+        remote: &FeatureAddress,
+        local: &FeatureAddress,
+        function: Function,
+        now: Duration,
+    ) {
+        let asked = self.pending.iter().any(|pending| {
+            let header = pending.datagram.header.as_ref();
+            let cmd = pending
+                .datagram
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.cmd.as_deref()?.first());
+            same_feature(&pending.destination, remote)
+                && header.and_then(|header| header.cmd_classifier.as_ref())
+                    == Some(&CmdClassifier::Read)
+                && cmd.is_some_and(|cmd| {
+                    cmd.filter.is_none() && cmd.function.as_ref() == Some(&function)
+                })
+        });
+        if !asked {
+            self.read(remote, local, function, now);
+        }
     }
 
     /// Takes a peer's `nodeManagementDetailedDiscoveryData`, whole or as a §7.1.5 update.
@@ -2211,28 +2258,17 @@ impl Engine {
         &mut self,
         source: &FeatureAddress,
         update: &crate::model::NodeManagementDetailedDiscoveryData,
-        ops: &WriteOps,
+        exchange: &Exchange,
     ) -> CmdData {
         use super::discovery::merge_detailed_discovery;
 
         // Filed under the address the *header* carries, which is the one SHIP
         // authenticated and the one every reply goes back to. The payload names one too,
         // and a peer whose payload disagreed with its header would otherwise have its
-        // discovery filed under a device that never sent it. The payload is the fallback
-        // for the one message §2.7 lets through without a device part.
-        let device = source.device.clone().or_else(|| {
-            update
-                .device_information
-                .as_ref()
-                .and_then(|d| d.description.as_ref())
-                .and_then(|d| d.device_address.as_ref())
-                .and_then(|a| a.device.clone())
-        });
-        let Some(device) = device else {
-            return CmdData::NodeManagementDetailedDiscoveryData(update.clone());
-        };
+        // discovery filed under a device that never sent it.
+        let device = source.device.clone().expect("checked on the way in");
 
-        let deletes = !ops.deletes.is_empty();
+        let deletes = !exchange.deletes.is_empty();
         let peer = self.peer_entry(&device);
         let CmdData::NodeManagementDetailedDiscoveryData(stored) = &mut peer.discovery else {
             unreachable!("the peer's discovery is always that alternative");
@@ -2242,18 +2278,51 @@ impl Engine {
             let mut removal = update.clone();
             mark_removed(&mut removal);
             merge_detailed_discovery(stored, &removal);
-        } else if ops.partial {
+        } else if exchange.partial {
             merge_detailed_discovery(stored, update);
         } else {
             *stored = update.clone();
         }
 
         let merged = stored.clone();
+        let before = core::mem::take(&mut peer.remote.entities);
         peer.remote.apply_detailed_discovery(&merged);
+        let gone = super::discovery::removed_from(&device, &before, &peer.remote.entities);
         let resolved = peer.discovery.clone();
+        self.forget_features(&gone);
         self.events
             .push_back(SpineEvent::DiscoveryUpdated { device });
         resolved
+    }
+
+    /// Drops what this device holds about parts of a peer that the peer has removed: their
+    /// cached data, the bindings and subscriptions with them, and the undecided writes they
+    /// sent.
+    ///
+    /// The next entity at that address is a different one. A second car on the same
+    /// charging point must not start with the first one's data or its write permission.
+    /// Requests in flight stay: each still ends in its answer or its timeout.
+    fn forget_features(&mut self, gone: &[FeatureAddress]) {
+        for scope in gone {
+            for peer in &mut self.peers {
+                peer.data.retain(|held| !within(&held.feature, scope));
+            }
+            self.relations.remove_within(scope);
+            self.abandon_writes(|write| within(&write.peer, scope));
+        }
+    }
+
+    /// Gives up the undecided writes `stale` picks, and tells the application so.
+    fn abandon_writes(&mut self, stale: impl Fn(&DeferredWrite) -> bool) {
+        let (gone, live): (Vec<_>, Vec<_>) = self.deferred.drain(..).partition(|w| stale(w));
+        self.deferred = live;
+        for write in gone {
+            self.events.push_back(SpineEvent::WriteAbandoned {
+                token: write.token,
+                feature: write.feature,
+                from: write.peer,
+            });
+        }
     }
 
     /// Takes a peer's `nodeManagementUseCaseData`, whole or as a §7.5.4 update.
@@ -2273,18 +2342,16 @@ impl Engine {
         &mut self,
         source: &FeatureAddress,
         update: &crate::model::NodeManagementUseCaseData,
-        ops: &WriteOps,
+        exchange: &Exchange,
     ) -> CmdData {
-        let Some(device) = source.device.clone() else {
-            return CmdData::NodeManagementUseCaseData(update.clone());
-        };
+        let device = source.device.clone().expect("checked on the way in");
         let peer = self.peer_entry(&device);
         let CmdData::NodeManagementUseCaseData(stored) = &mut peer.use_cases else {
             unreachable!("the peer's use cases are always that alternative");
         };
 
-        if ops.partial || !ops.deletes.is_empty() {
-            merge_use_cases(stored, update, !ops.deletes.is_empty());
+        if exchange.is_restricted() {
+            merge_use_cases(stored, update, !exchange.deletes.is_empty());
         } else {
             *stored = update.clone();
         }
@@ -2298,7 +2365,7 @@ impl Engine {
     }
 
     /// Merges an incoming payload into what this peer has sent before, and answers with
-    /// the result.
+    /// the result — or with [`None`] for an update that cannot be applied to it.
     ///
     /// The table is per peer and bounded by [`MAX_REMOTE_FUNCTIONS`], with the
     /// least-recently-updated entry evicted — the peer decides how many functions it
@@ -2307,51 +2374,57 @@ impl Engine {
         &mut self,
         source: &FeatureAddress,
         data: &CmdData,
-        ops: &WriteOps,
-    ) -> CmdData {
-        let Some(device) = source.device.clone() else {
-            // Nothing to file it under. The opening discovery read is the one message
-            // §2.7 lets through without a device part, and it is never partial.
-            return data.clone();
-        };
-        let key = data.key();
-        let peer = self.peer_entry(&device);
-
-        let position = peer
+        exchange: &Exchange,
+    ) -> Option<CmdData> {
+        let peer = self.peer_entry(source.device.as_ref()?);
+        let previous = peer
             .data
             .iter()
-            .position(|entry| same_feature(&entry.feature, source) && entry.data.key() == key);
+            .position(|entry| {
+                same_feature(&entry.feature, source) && entry.data.key() == data.key()
+            })
+            .map(|index| peer.data.remove(index));
 
-        let full_update = !ops.partial && ops.deletes.is_empty();
-        let (mut resolved, complete) = match position {
-            Some(index) => {
-                let previous = peer.data.remove(index);
-                (previous.data, previous.complete || full_update)
-            }
-            None => match CmdData::empty(key) {
-                Some(empty) => (empty, full_update),
-                // A function with no empty value cannot be merged into; the fragment is
-                // all there is to report.
-                None => return data.clone(),
-            },
-        };
-        if ops.resolve(&mut resolved, data).is_err() {
-            return data.clone();
+        let fits = |data: &CmdData| data.entry_count() <= super::device::MAX_LIST_ENTRIES;
+        let full = !exchange.is_restricted();
+        if full && !fits(data) {
+            // Whole and true, but more than is worth keeping for a later fragment.
+            return Some(data.clone());
         }
+
+        let stored = previous.as_ref().map(|entry| &entry.data);
+        let mut update = data.clone();
         // A peer that notifies a list can grow it one entry at a time, exactly as a peer
         // with a binding can grow a stored one, so the same bound applies.
-        if resolved.entry_count() > super::device::MAX_LIST_ENTRIES {
-            return data.clone();
+        let addressed = fits(&update) && exchange.address(stored, &mut update).is_ok();
+        // Only here: a compressor is *sent* a partial value as a command, and has to see what
+        // the command says and no more.
+        if exchange.partial
+            && let CmdData::SmartEnergyManagementPsData(update) = &mut update
+            && let Some(CmdData::SmartEnergyManagementPsData(stored)) = stored
+        {
+            crate::model::complete_sequences(stored, update);
         }
-
+        let resolved = addressed
+            .then(|| exchange.resolve(stored, &update).ok())
+            .flatten()
+            .filter(fits);
+        let held = match (&resolved, previous) {
+            (Some(resolved), previous) => RemoteFunction {
+                feature: source.clone(),
+                data: resolved.clone(),
+                complete: full || previous.is_some_and(|entry| entry.complete),
+            },
+            (None, Some(previous)) => RemoteFunction {
+                complete: false,
+                ..previous
+            },
+            (None, None) => return None,
+        };
         if peer.data.len() >= MAX_REMOTE_FUNCTIONS {
             peer.data.remove(0);
         }
-        peer.data.push(RemoteFunction {
-            feature: source.clone(),
-            data: resolved.clone(),
-            complete,
-        });
+        peer.data.push(held);
         resolved
     }
 
@@ -2428,59 +2501,33 @@ impl Engine {
         });
     }
 
-    /// Records, or drops, the relation a granted request call asked for.
+    /// Records the relation a granted request call asked for.
     ///
     /// The identifier stays unknown: a `result` carries an `errorNumber` and nothing else,
     /// and the id is the server's to assign. Table 18 makes it optional for exactly this
     /// reason.
     fn record_relation(&mut self, request: &Datagram) {
-        let Some(data) = request
+        let data = request
             .payload
-            .as_ref()
-            .and_then(|p| p.cmd.as_ref())
-            .and_then(|cmd| cmd.first())
-            .and_then(|cmd| cmd.data.as_ref())
-        else {
-            return;
-        };
-        let (client, server, keep, binding) = match data {
-            CmdData::NodeManagementBindingRequestCall(call) => {
-                let Some(r) = call.binding_request.as_ref() else {
-                    return;
-                };
-                (&r.client_address, &r.server_address, true, true)
+            .iter()
+            .flat_map(|p| p.cmd.iter().flatten())
+            .find_map(|cmd| cmd.data.as_ref());
+        match data {
+            Some(CmdData::NodeManagementBindingRequestCall(call)) => {
+                if let Some(r) = &call.binding_request
+                    && let (Some(client), Some(server)) = (&r.client_address, &r.server_address)
+                {
+                    self.relations.record_binding(client, server);
+                }
             }
-            CmdData::NodeManagementSubscriptionRequestCall(call) => {
-                let Some(r) = call.subscription_request.as_ref() else {
-                    return;
-                };
-                (&r.client_address, &r.server_address, true, false)
+            Some(CmdData::NodeManagementSubscriptionRequestCall(call)) => {
+                if let Some(r) = &call.subscription_request
+                    && let (Some(client), Some(server)) = (&r.client_address, &r.server_address)
+                {
+                    self.relations.record_subscription(client, server);
+                }
             }
-            CmdData::NodeManagementBindingDeleteCall(call) => {
-                let Some(r) = call.binding_delete.as_ref() else {
-                    return;
-                };
-                (&r.client_address, &r.server_address, false, true)
-            }
-            CmdData::NodeManagementSubscriptionDeleteCall(call) => {
-                let Some(r) = call.subscription_delete.as_ref() else {
-                    return;
-                };
-                (&r.client_address, &r.server_address, false, false)
-            }
-            _ => return,
-        };
-        let (Some(client), Some(server)) = (client, server) else {
-            return;
-        };
-        match (keep, binding) {
-            (true, true) => {
-                self.relations.record_binding(client, server);
-            }
-            (true, false) => {
-                self.relations.record_subscription(client, server);
-            }
-            (false, _) => self.relations.remove_held(client, server),
+            _ => {}
         }
     }
 
@@ -2637,7 +2684,6 @@ impl Engine {
                 address: Some(device.clone()),
                 ..RemoteDevice::default()
             },
-            counters: MsgCounterTracker::new(),
             data: Vec::new(),
             discovery: CmdData::NodeManagementDetailedDiscoveryData(Default::default()),
             use_cases: CmdData::NodeManagementUseCaseData(Default::default()),
@@ -2675,18 +2721,7 @@ impl Engine {
                 != Some(device)
         });
 
-        let (gone, live): (Vec<_>, Vec<_>) = self
-            .deferred
-            .drain(..)
-            .partition(|w| w.peer.device.as_ref() == Some(device));
-        self.deferred = live;
-        for write in gone {
-            self.events.push_back(SpineEvent::WriteAbandoned {
-                token: write.token,
-                feature: write.feature,
-                from: write.peer,
-            });
-        }
+        self.abandon_writes(|write| write.peer.device.as_ref() == Some(device));
     }
 
     /// Grants a binding locally, without a request having arrived.
@@ -2700,73 +2735,5 @@ impl Engine {
     /// Records a subscription locally.
     pub fn insert_subscription(&mut self, client: &FeatureAddress, server: &FeatureAddress) {
         let _ = self.relations.add_subscription(client, server);
-    }
-}
-
-/// What a function would hold if a write were applied to it.
-///
-/// A partial write says only what changed, so the state the peer is asking for is that
-/// update merged into what is stored (SPINE IG §3.3) — an application deciding whether it
-/// can follow the request has to see that, not the fragment that arrived.
-fn resolve_write(stored: Option<&CmdData>, update: &CmdData, ops: &WriteOps) -> CmdData {
-    let mut resolved = match stored {
-        Some(stored) => stored.clone(),
-        // Nothing stored yet: the merge starts from this function's empty value, so a
-        // partial write adds what it names and a delete removes nothing.
-        None => match CmdData::empty(update.key()) {
-            Some(empty) => empty,
-            None => return update.clone(),
-        },
-    };
-    match ops.resolve(&mut resolved, update) {
-        Ok(()) => resolved,
-        // The payload names a different function than the stored data, or a filter this
-        // node cannot serve. The write is refused either way, so report what arrived.
-        Err(_) => update.clone(),
-    }
-}
-
-/// Answers a partial read: the entries the filter's selectors pick, cut down to the
-/// elements it keeps.
-///
-/// Two selectors in one filter address two different sets of entries, so the answer is
-/// their union — merged by identifier, since both sets come from the same stored list
-/// and an entry named by both must appear once.
-fn restrict_for_read(data: &CmdData, filter: &Filter) -> Result<CmdData, RestrictError> {
-    let elements = filter.elements.as_ref();
-    let selectors = filter.selectors.as_deref().unwrap_or_default();
-
-    // Detailed discovery holds three parallel lists rather than one, so its selectors do
-    // not fit the generic shape and are applied by hand.
-    if let CmdData::NodeManagementDetailedDiscoveryData(discovery) = data {
-        let mut narrowed = discovery.clone();
-        for selector in selectors {
-            let FilterSelectors::NodeManagementDetailedDiscoveryDataSelectors(selector) = selector
-            else {
-                return Err(RestrictError::Mismatch);
-            };
-            narrowed = super::discovery::restrict_detailed_discovery(&narrowed, selector);
-        }
-        let narrowed = CmdData::NodeManagementDetailedDiscoveryData(narrowed);
-        return match elements {
-            None => Ok(narrowed),
-            Some(elements) => narrowed.restrict(None, Some(elements)),
-        };
-    }
-
-    match selectors {
-        [] => data.restrict(None, elements),
-        [only] => data.restrict(Some(only), elements),
-        many => {
-            let mut union: Option<CmdData> = None;
-            for selector in many {
-                let part = data.restrict(Some(selector), elements)?;
-                match &mut union {
-                    None => union = Some(part),
-                    Some(acc) => acc.apply(part, true).map_err(|_| RestrictError::Mismatch)?,
-                }
-            }
-            Ok(union.expect("`many` holds at least two selectors"))
-        }
     }
 }

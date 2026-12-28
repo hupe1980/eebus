@@ -3,13 +3,14 @@ title = "Regenerating the model"
 description = "How the 830 SPINE types and 47 SHIP messages are generated from the specifications' XML Schemas, and how to regenerate them yourself."
 weight = 150
 [extra]
+seo_title = "Generating Rust types from the EEBUS XML schemas"
 group = "Project"
 +++
 
 `cargo xtask codegen` reads the XML Schemas the
 SPINE and SHIP specifications ship and emits 830 SPINE types and 47 SHIP messages,
 together with the table that links each data type to its Restricted Function Exchange
-selectors and elements filters — 141 functions' worth of a relationship the schemas leave
+selectors and elements filters — 125 functions' worth of a relationship the schemas leave
 as a naming convention.
 
 **The generated Rust is committed.** Neither building nor `cargo test` needs the
@@ -22,7 +23,9 @@ in prose; the generator resolves both into tables.
 
 **Which selectors and elements filter address which function.** Every function that supports
 a partial exchange has three related types — the data, its selectors, its elements filter —
-linked only by a naming convention. The table covers 141 functions; `possibleOperations` is
+linked only by a naming convention. The table covers 125 functions; a
+function whose entries cannot be told apart, or whose selectors name nothing in them, is
+exchanged whole. `possibleOperations` is
 derived from it, so the crate announces a partial read exactly where it can serve one.
 
 **Which elements identify a list entry.** Merging entry by entry needs to know which

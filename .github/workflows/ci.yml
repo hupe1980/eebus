@@ -180,6 +180,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --features interop,full --test interop -- --nocapture
+      # The CBC suite SHIP mandates, on record protection this crate brings itself, against
+      # an `openssl` that offers nothing else. The runner has one.
+      - run: cargo test --features interop,full --test interop_tls
+
+  # The same suite against the head of `eebus-go`'s `dev`, nightly only. A pin that ages
+  # unnoticed tests against a museum piece; this says how far it has aged and whether the
+  # two still talk. It is not part of a push: a failure here is a divergence to look at,
+  # and the defect may be upstream's.
+  interop-upstream:
+    name: Against eebus-go's dev head
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compare the pin with upstream
+        id: rev
+        run: |
+          pin=$(sed -n 's/^ARG EEBUS_GO_REV=//p' tests/interop/Dockerfile)
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/enbility/eebus-go "$RUNNER_TEMP/peer"
+          dev=$(git -C "$RUNNER_TEMP/peer" rev-parse origin/dev)
+          behind=$(git -C "$RUNNER_TEMP/peer" rev-list --count "$pin..$dev")
+          echo "dev=$dev" >> "$GITHUB_OUTPUT"
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+          echo "\`eebus-go\`: pinned at \`$pin\`, $behind commits behind \`dev\` (\`$dev\`)" >> "$GITHUB_STEP_SUMMARY"
+      - run: cargo test --features interop,full --test interop -- --nocapture
+        env:
+          EEBUS_GO_REV: ${{ steps.rev.outputs.dev }}
+      - name: Report the divergence
+        if: failure()
+        run: echo "::error title=Diverged from eebus-go dev::The suite fails at ${{ steps.rev.outputs.dev }}; the interop job runs it at the pin, ${{ steps.rev.outputs.pin }}"
 
   # The protocol core carries no dependency on an operating system, so it has to keep
   # building for a bare-metal target.

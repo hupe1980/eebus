@@ -1,8 +1,9 @@
 +++
 title = "Conformance"
-description = "How eebus tracks the EEBUS specifications: certification test identifiers in the test names, deliberate departures from the reference implementations, and how to verify a claim."
+description = "Which EEBUS test cases the tests cover, how eebus is run against eebus-go and OpenSSL, and where it departs from other implementations."
 weight = 140
 [extra]
+seo_title = "EEBUS conformance and interoperability with eebus-go"
 group = "Project"
 +++
 
@@ -28,8 +29,8 @@ figure per specification and asserts the uncovered cases by name, in both direct
 
 | Test specification | Named by a test |
 |---|---|
-| SHIP TS 1.0.0 | 24/33 |
-| SPINE TS 1.0.0 | 19/31 |
+| SHIP TS 1.0.0 | 29/33 |
+| SPINE TS 1.0.0 | 21/31 |
 | SHIP Pairing Service TestSpec 1.0.0 | 0/40 |
 
 ```sh
@@ -109,17 +110,14 @@ or the 2026 implementation guides.
 
 **No "auto accept" mode, and `register` is never `true`.** SHIP IG §2.3 forbids both.
 
-**Double connections follow §12.2.3 as written**, where `ship-go` keeps the initiator's
-connection — [SHIP](@/docs/ship.md#two-nodes-that-dial-each-other-at-once).
-
 **Every table a peer can grow is capped**, where SHIP and SPINE cap none —
 [Security](@/docs/security.md#resource-exhaustion) lists the bounds.
 
-**A binding or subscription call acts only in the sender's name.** The client address in
-the payload has to belong to the device SHIP authenticated, or the call is refused with
-`errorNumber` 7; a call that leaves the device part out is completed from the header. The
-reference implementation checks nothing, which lets one paired peer release another's
-binding.
+**A binding or subscription call acts only on the sender's own relations.** The client a
+request names has to belong to the device SHIP authenticated, and a release has to come from
+one of the relation's two partners; anything else is refused with `errorNumber` 7. A device
+part left out is completed from the header. The reference implementation checks nothing,
+which lets one paired peer release another's binding.
 
 **Discovery is filed under the header's source, not the payload's device.** A peer's
 detailed discovery describes the device the *header* says sent it; a payload naming another
@@ -199,8 +197,8 @@ identify the node by the extension §12.2 expects.
 ## Interoperability, measured
 
 **Recorded traffic.** `tests/fixtures/devices` carries fifteen datagrams captured from
-eight devices by seven manufacturers — Elli, evcc, Kostal, Porsche, SMA, Spelsberg,
-Vaillant and Viessmann — recorded with `eebus-go` and published as MIT-licensed
+eight devices — evcc and hardware by Elli, Kostal, Porsche, SMA, Spelsberg, Vaillant and
+Viessmann — recorded with `eebus-go` and published as MIT-licensed
 [`enbility/devices`](https://github.com/enbility/devices). Every one must parse, carry a
 header this crate would accept off a socket, and resolve into a device model; between them
 they name a dozen use cases and exercise eight feature types. They also seed the fuzz
@@ -270,10 +268,11 @@ changed.
 | Documented counts | the generated model's size, held to the number the docs quote |
 | Wire arithmetic | `cargo xtask check-floats` — no hand-rolled powers of ten or float casts where the wire meets a number |
 | Minimum Rust version | `cargo +1.88.0 check` |
+| TLS against another stack | `tests/interop_tls.rs`: the mandatory CBC suite with OpenSSL, in both roles |
 | Embedded | `cargo build --no-default-features --target thumbv7em-none-eabihf`, then `cargo run --release` in `embedded/`: the core on a Cortex-M4F under QEMU, with flash, RAM, heap and stack budgets |
 
 `--workspace` covers the code generator in `xtask/`; the fuzz targets are a separate
 workspace. `--all-features` is not used: the two cryptography providers are mutually
 exclusive, and `full` is everything on `ring`.
 
-All of it runs in CI on every push.
+CI runs all of it on every push, and the long fuzzing nightly.

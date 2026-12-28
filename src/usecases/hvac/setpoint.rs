@@ -74,7 +74,7 @@ pub fn permitted_setpoints(mode: &HvacOperationModeType) -> core::ops::RangeIncl
 
 /// One operation mode of a system function, and the setpoints it reads.
 ///
-/// What [`relations`] and [`relations_of`] take, and what the peer's
+/// What [`relations_of`] takes, and what the peer's
 /// `hvacSystemFunctionSetpointRelationData` carries: the mode's identifier, its type — which
 /// is what §2.3.1.1's cardinality rules are stated against — and the setpoints.
 pub type ModeRelation = (HvacOperationModeId, HvacOperationModeType, Vec<SetpointId>);
@@ -123,36 +123,16 @@ pub fn hvac_feature(address: u32) -> LocalFeature {
 
 // ---- what the server publishes ----------------------------------------------------------
 
-/// One setpoint's description.
+/// The descriptions of every setpoint the device has, in one payload.
 ///
-/// `measurement` is a FOREIGN IDENTIFIER pointing at the measurement of the same
+/// A room that heats and cools has two on one feature, and setting a function's data
+/// replaces what was there.
+///
+/// The `measurementId` is a FOREIGN IDENTIFIER pointing at the measurement of the same
 /// temperature, and every specification in this family requires it to be *the same number*
 /// the matching monitoring use case publishes — `mdt` for the hot water, `mrt` for a room.
 /// A server that does not serve that use case passes [`None`] rather than inventing a link
 /// that leads nowhere.
-pub fn description(
-    id: SetpointId,
-    scope: ScopeType,
-    unit: UnitOfMeasurement,
-    measurement: Option<crate::model::MeasurementId>,
-) -> CmdData {
-    CmdData::SetpointDescriptionListData(SetpointDescriptionListData {
-        setpoint_description_data: Some(vec![SetpointDescriptionData {
-            setpoint_id: Some(id),
-            measurement_id: measurement,
-            setpoint_type: Some(SetpointType::ValueAbsolute),
-            unit: Some(unit),
-            scope_type: Some(scope),
-            ..Default::default()
-        }]),
-    })
-}
-
-/// Several descriptions in one payload.
-///
-/// What a room that both heats and cools has to publish: one
-/// `setpointDescriptionListData` carrying every setpoint the device has. Publishing them
-/// one at a time replaces rather than adds.
 pub fn descriptions(
     entries: &[(
         SetpointId,
@@ -178,7 +158,12 @@ pub fn descriptions(
     })
 }
 
-/// Several sets of constraints in one payload.
+/// What the server will accept for each setpoint: minimum, maximum and step.
+///
+/// The step is `R` rather than `M`: a server that accepts any value inside the range omits
+/// it. Where it is published, a value that does not match SHALL be rounded **by the
+/// server** — so a write off the step is not an error, and a Configuration Appliance that
+/// wants to know what it will get should round before it sends.
 pub fn constraints_of(entries: &[(SetpointId, f64, f64, Option<f64>)]) -> CmdData {
     CmdData::SetpointConstraintsListData(SetpointConstraintsListData {
         setpoint_constraints_data: Some(
@@ -195,7 +180,7 @@ pub fn constraints_of(entries: &[(SetpointId, f64, f64, Option<f64>)]) -> CmdDat
     })
 }
 
-/// Several current values in one payload.
+/// The current setpoints, in the unit each description named.
 pub fn values(entries: &[(SetpointId, f64)]) -> CmdData {
     CmdData::SetpointListData(SetpointListData {
         setpoint_data: Some(
@@ -212,66 +197,13 @@ pub fn values(entries: &[(SetpointId, f64)]) -> CmdData {
     })
 }
 
-/// What the server will accept for one setpoint.
-///
-/// `step` is `R` rather than `M`: a server that accepts any value inside the range omits
-/// it. Where it is published, a value that does not match SHALL be rounded **by the
-/// server** — so a write off the step is not an error, and a Configuration Appliance that
-/// wants to know what it will get should round before it sends.
-pub fn constraints(id: SetpointId, min: f64, max: f64, step: Option<f64>) -> CmdData {
-    CmdData::SetpointConstraintsListData(SetpointConstraintsListData {
-        setpoint_constraints_data: Some(vec![SetpointConstraintsData {
-            setpoint_id: Some(id),
-            setpoint_range_min: ScaledNumber::from_f64(min, 1),
-            setpoint_range_max: ScaledNumber::from_f64(max, 1),
-            setpoint_step_size: step.and_then(|step| ScaledNumber::from_f64(step, 1)),
-        }]),
-    })
-}
-
-/// The current setpoint, in the unit the description named.
-pub fn value(id: SetpointId, degrees: f64) -> CmdData {
-    CmdData::SetpointListData(SetpointListData {
-        setpoint_data: Some(vec![SetpointData {
-            setpoint_id: Some(id),
-            value: ScaledNumber::from_f64(degrees, 1),
-            is_setpoint_changeable: Some(true),
-            ..Default::default()
-        }]),
-    })
-}
-
-/// Which setpoints each operation mode of one system function uses.
+/// Which setpoints each operation mode of each system function uses.
 ///
 /// [`None`] where a relation breaks §2.3.1.1 — see [`permitted_setpoints`]. A server that
 /// told a Configuration Appliance that `on` maps to two setpoints has said nothing usable,
 /// and the appliance would have to guess which of them its write takes effect on.
 ///
-/// `function` is what keeps a room's heating relations apart from its cooling ones. Both
-/// are `roomAirTemperature`, and it is the only thing that does.
-pub fn relations(function: HvacSystemFunctionId, modes: &[ModeRelation]) -> Option<CmdData> {
-    let mut data = Vec::new();
-    for (id, mode, setpoints) in modes {
-        if !relation_is_valid(mode, setpoints) {
-            return None;
-        }
-        data.push(HvacSystemFunctionSetpointRelationData {
-            system_function_id: Some(function),
-            operation_mode_id: Some(*id),
-            setpoint_id: (!setpoints.is_empty()).then(|| setpoints.clone()),
-        });
-    }
-    Some(CmdData::HvacSystemFunctionSetpointRelationListData(
-        HvacSystemFunctionSetpointRelationListData {
-            hvac_system_function_setpoint_relation_data: Some(data),
-        },
-    ))
-}
-
-/// The relations of **several** system functions, in one payload.
-///
-/// The one a room that both heats and cools must publish, and the reason the reader keys by
-/// the pair: this list carries `(heating, auto) → [3]` and `(cooling, auto) → [4]` side by
+/// A room that heats and cools is the reason the reader keys by the pair: this list carries `(heating, auto) → [3]` and `(cooling, auto) → [4]` side by
 /// side, and only the `systemFunctionId` distinguishes them.
 pub fn relations_of(functions: &[(HvacSystemFunctionId, &[ModeRelation])]) -> Option<CmdData> {
     let mut data = Vec::new();

@@ -18,28 +18,18 @@
 //! # The rule is racy, and this is what is done about it
 //!
 //! "The most recent connection" is a judgement each node makes from its own clock, about
-//! two events that happen a few milliseconds apart on two machines. Nothing in the
-//! protocol makes the two judgements agree, and `enbility`'s 2025 analysis of the SHIP
-//! specification calls the mechanism out for it: followed literally by two peers whose
-//! views differ, it can end with **both connections closed and none left** — connection
-//! starvation. `ship-go` deviates deliberately, keeping the *initiator's* connection,
-//! which is a judgement both ends can make identically.
-//!
-//! This module follows §12.2.3, because a certification laboratory tests the
-//! specification and not a reference implementation, and closes the hazard from the other
-//! end instead:
+//! two events a few milliseconds apart on two machines. Nothing in the protocol makes the
+//! two judgements agree, and two peers whose views differ can end with **both connections
+//! closed and none left**. `ship-go` applies the same comparison of SKI and recency, so the
+//! hazard is the specification's and not a difference between implementations. It is closed
+//! from the other end:
 //!
 //! * The fallback is **bounded**. [`Resolution::Probe`] runs exactly one ping round;
 //!   [`Resolution::CloseAfterProbe`] then decides, whatever came back, so it terminates
-//!   against a peer that has stopped arbitrating — crashed, or reading the rule the way
-//!   `ship-go` does.
+//!   against a peer that has stopped arbitrating.
 //! * Losing every connection is recoverable rather than fatal:
 //!   [`runtime::Hub`](crate::runtime::Hub) redials a remembered peer, so starvation costs
 //!   a reconnection rather than the relationship.
-//!
-//! Interoperating with `ship-go` works without a compatibility switch: whichever rule the
-//! far end applies, one side closes something, and the other side's bounded fallback
-//! settles what is left.
 
 use core::time::Duration;
 
@@ -107,19 +97,19 @@ pub enum Resolution {
 
 /// Decides what to do about the connections held to one peer.
 ///
-/// `opened` is when each connection was established, on the same monotonic clock as
-/// `now`. `duplicates_since` is when this node first saw more than one, which is what the
+/// `connections` is how many there are. `duplicates_since`, on the same monotonic clock as
+/// `now`, is when this node first saw more than one, which is what the
 /// three-second grace period of §12.2.3 is measured from. `probed` says whether the ping
 /// round has already gone out, and is what stops the fallback from repeating itself.
 pub fn resolve(
     local: &Ski,
     peer: &Ski,
-    opened: &[Duration],
+    connections: usize,
     duplicates_since: Duration,
     probed: bool,
     now: Duration,
 ) -> Resolution {
-    if opened.len() < 2 {
+    if connections < 2 {
         return Resolution::Settled;
     }
     match arbiter(local, peer) {
@@ -137,23 +127,9 @@ pub fn resolve(
     }
 }
 
-/// The index of the connection to keep, given when each was opened.
-///
-/// The most recent one, which is what §12.2.3 says — not the one this node opened, and
-/// not the oldest. Ties go to the later position, since a connection that arrived later
-/// in the same instant is still the more recent.
-pub fn newest(opened: &[Duration]) -> Option<usize> {
-    opened
-        .iter()
-        .enumerate()
-        .max_by_key(|(index, at)| (**at, *index))
-        .map(|(index, _)| index)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     fn ski(byte: u8) -> Ski {
         Ski::from_bytes([byte; 20])
@@ -162,30 +138,27 @@ mod tests {
     /// §12.2.3: the bigger SKI decides, and keeps the most recent connection.
     #[test]
     fn the_bigger_ski_keeps_the_newest_connection() {
-        let opened = vec![Duration::from_secs(1), Duration::from_secs(5)];
         assert_eq!(
             resolve(
                 &ski(0xFF),
                 &ski(0x01),
-                &opened,
+                2,
                 Duration::from_secs(5),
                 false,
                 Duration::from_secs(5)
             ),
             Resolution::KeepNewest
         );
-        assert_eq!(newest(&opened), Some(1));
     }
 
     /// The smaller SKI waits three seconds before doing anything itself.
     #[test]
     fn the_smaller_ski_waits_three_seconds_then_pings() {
-        let opened = vec![Duration::from_secs(1), Duration::from_secs(5)];
         assert_eq!(
             resolve(
                 &ski(0x01),
                 &ski(0xFF),
-                &opened,
+                2,
                 Duration::from_secs(5),
                 false,
                 Duration::from_secs(6)
@@ -198,7 +171,7 @@ mod tests {
             resolve(
                 &ski(0x01),
                 &ski(0xFF),
-                &opened,
+                2,
                 Duration::from_secs(5),
                 false,
                 Duration::from_secs(8)
@@ -209,16 +182,15 @@ mod tests {
 
     /// The fallback runs one ping round and then decides, whatever came back.
     ///
-    /// Against a peer that has stopped arbitrating — crashed, or applying `ship-go`'s rule
-    /// instead — every connection answers every ping, so another round would never end.
+    /// Against a peer that never arbitrates every connection answers every ping, so another
+    /// round would never end.
     #[test]
     fn the_fallback_terminates_even_when_every_connection_answers() {
-        let opened = vec![Duration::from_secs(1), Duration::from_secs(5)];
         let after = |probed| {
             resolve(
                 &ski(0x01),
                 &ski(0xFF),
-                &opened,
+                2,
                 Duration::from_secs(5),
                 probed,
                 Duration::from_secs(30),
@@ -238,7 +210,7 @@ mod tests {
             resolve(
                 &ski(0x01),
                 &ski(0xFF),
-                &[Duration::from_secs(1)],
+                1,
                 Duration::ZERO,
                 false,
                 Duration::from_secs(60)

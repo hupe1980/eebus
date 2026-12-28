@@ -11,7 +11,7 @@
 //! | `maxOccurs > 1`                     | array of the item's representation          |
 //! | empty element (`ElementTagType`)    | `[]`                                        |
 //! | `xs:nil`                            | `null`                                      |
-//! | numbers / booleans                  | JSON number / boolean                       |
+//! | numbers / booleans                  | JSON number / boolean, and an integer may arrive as `4.2e3` |
 //! | `xs:string`, `xs:hexBinary`, `xs:dateTime`, `xs:duration` | JSON string        |
 //! | attributes                          | absorbed                                    |
 //! | namespace prefixes                  | omitted                                     |
@@ -52,6 +52,9 @@
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 mod macros;
+
+mod numbers;
+pub(crate) use numbers::from_slice;
 
 /// Serialises `&T` as a single-key JSON object `{"name": value}`.
 ///
@@ -147,27 +150,7 @@ impl RawJson {
         serde_json::value::RawValue::from_string(json).map(Self)
     }
 
-    /// Encodes `value` as JSON.
-    ///
-    /// # Errors
-    ///
-    /// The serializer's error, which for this crate's types does not occur.
-    pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Self, serde_json::Error> {
-        serde_json::to_string(value).and_then(Self::from_string)
-    }
-
-    /// Decodes the text as a `T`.
-    ///
-    /// # Errors
-    ///
-    /// The parser's error if the text is not a `T`.
-    pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
-        // From bytes, not from a `&str`: the byte reader is the one every other message
-        // goes through, so no second instantiation of the decoders is linked.
-        serde_json::from_slice(self.get().as_bytes())
-    }
-
-    /// The JSON text, exactly as received or encoded.
+    /// The JSON text, exactly as received.
     pub fn get(&self) -> &str {
         self.0.get()
     }

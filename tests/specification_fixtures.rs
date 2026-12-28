@@ -156,10 +156,8 @@ fn answers(engine: &mut Engine) -> Vec<String> {
 
 /// **Every request in the annex is answered, and none of them with an error.**
 ///
-/// This is the assertion that would have caught D60: `RFE_W-M-N-1-01` and
-/// `RFE_W-M-Y_1-2-01` are answered `errorNumber` 0 either way, so the *shape* of the
-/// answer is not what was wrong — but the state afterwards is, and the two tests below
-/// check that. What this one catches is the wider class: a filter the engine cannot serve,
+/// `RFE_W-M-N-1-01` and `RFE_W-M-Y_1-2-01` can be answered `errorNumber` 0 and leave the
+/// wrong state behind, which the two tests below check. This one catches a filter the engine cannot serve,
 /// a function it does not resolve, a selector it refuses.
 #[test]
 fn every_request_in_the_specifications_annex_is_served() {

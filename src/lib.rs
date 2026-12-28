@@ -239,4 +239,6 @@ pub mod spine;
 #[cfg(feature = "tls")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
 pub mod tls;
+#[cfg(feature = "tls")]
+mod tls_cbc;
 pub mod usecases;

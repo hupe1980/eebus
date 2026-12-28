@@ -1,8 +1,9 @@
 +++
 title = "Scope and non-goals"
-description = "What the eebus crate sets out to do, and what it deliberately does not: no JSON-UTF16, no Brainpool curves, no enhanced-mode routing, no persistence layer."
+description = "What the eebus crate implements, and what it leaves out: JSON-UTF16, Brainpool curves, enhanced-mode routing and persistence."
 weight = 35
 [extra]
+seo_title = "Scope and non-goals"
 group = "Foundations"
 +++
 
@@ -37,15 +38,9 @@ not hard-code the curve.
 **Enhanced-mode SPINE routing** — destination lists, forwarding on another node's behalf.
 A datagram addressed elsewhere is answered with `errorNumber` 5.
 
-**A second TLS backend for the CBC suite.** SHIP marks
-`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256` a SHALL, and `rustls` implements no CBC suite, so
-a peer offering CBC alone cannot connect. The Installation Requirements advise against the
-suite, the certification suite does not test it, and no observed device requires it.
-`ShipTls::mandatory_suite_available` reports the gap.
-
 **Persistence.** Everything that must survive a restart is reachable —
 `Identity::certificate_pem` and `key_pem` (restored with `Identity::from_pem`),
-`TrustStore::to_json`, `Hub::peer_keys`, `AuditLog::drain`, `CsConfig`. Where and how long
+`TrustStore::to_json`, `AuditLog::drain`, `CsConfig`. Where and how long
 it is kept is the application's decision.
 
 **A telemetry module, a CLI, C FFI, language bindings.** Each is a product of its own.

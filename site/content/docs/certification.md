@@ -1,8 +1,9 @@
 +++
 title = "Certification"
-description = "The 203 abstract test cases of the four High-Level Test Specifications and the SHIP, SPINE and Pairing Service test cases as data, a coverage number from cargo test, and the runtime signals a laboratory reads off a device."
+description = "The 203 abstract test cases a laboratory runs for LPC, LPP, MPC and MGCP, carried as data, with the coverage number and the tester signals."
 weight = 135
 [extra]
+seo_title = "EEBUS certification test cases for LPC, LPP, MPC and MGCP"
 group = "Project"
 +++
 

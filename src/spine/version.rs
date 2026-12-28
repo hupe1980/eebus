@@ -129,9 +129,9 @@ pub fn check(version: Option<&str>) -> VersionCheck {
 mod tests {
     use super::*;
 
-    /// `TC_SPINE_COMP_005`: the format the implementation guide §2.5 fixes.
+    /// The format the implementation guide §2.5 fixes.
     #[test]
-    fn tc_spine_comp_005_the_version_format_is_exact() {
+    fn the_version_format_is_exact() {
         assert!(SpecVersion::parse("1.3.0").is_some());
         assert!(SpecVersion::parse("10.0.12").is_some());
 
@@ -150,9 +150,9 @@ mod tests {
         }
     }
 
-    /// `TC_SPINE_COMP_006`: a leading `v` is the one deviation a device may tolerate.
+    /// A leading `v` is the one deviation a device may tolerate.
     #[test]
-    fn tc_spine_comp_006_a_leading_v_is_tolerated_and_the_rest_is_not() {
+    fn a_leading_v_is_tolerated_and_the_rest_is_not() {
         let expected = SpecVersion {
             major: 1,
             minor: 3,
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(SpecVersion::parse("v1.3.0"), Some(expected));
         assert_eq!(SpecVersion::parse("V1.3.0"), Some(expected));
 
-        // Everything else on the test's list is refused.
+        // Every other variation is refused.
         for bad in ["TS1.3.0", "V0.3.0", "v0.3.0", "0.3.0"] {
             assert!(!check(Some(bad)).is_acceptable(), "{bad:?}");
         }
@@ -176,9 +176,9 @@ mod tests {
         );
     }
 
-    /// `TC_SPINE_COMP_002`: a peer one minor version ahead is an ordinary peer.
+    /// A peer one minor version ahead is an ordinary peer.
     #[test]
-    fn tc_spine_comp_002_a_higher_minor_is_forward_compatible() {
+    fn a_higher_minor_is_forward_compatible() {
         assert!(check(Some("1.4.0")).is_acceptable());
         assert!(check(Some("1.3.7")).is_acceptable());
         assert!(check(Some("1.0.0")).is_acceptable());

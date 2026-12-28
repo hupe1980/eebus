@@ -64,10 +64,11 @@ use crate::model::{
     ScaledNumber, UnitOfMeasurement,
 };
 use crate::spine::{LocalFeature, Operations};
-use crate::usecases::descriptor::{
-    ActorRole, FunctionUse, Scenario, Support, UseCaseDescriptor, actors, names,
-};
+use crate::usecases::descriptor::{ActorRole, Scenario, Support, UseCaseDescriptor, actors, names};
 use crate::usecases::monitoring::Naming;
+use crate::usecases::monitoring::functions::{
+    CLIENT_CONFIGURATION, CLIENT_MEASUREMENTS, SERVER_CONFIGURATION, SERVER_MEASUREMENTS,
+};
 
 /// How a Grid Connection Point names its energy scopes for this use case.
 pub const NAMING: Naming = Naming::GridConnectionPoint;
@@ -455,70 +456,6 @@ impl FeedInLimit {
 const GRID_CONNECTION_POINT_ENTITIES: &[EntityType] =
     &[EntityType::CEM, EntityType::GridConnectionPointOfPremises];
 
-const SERVER_MEASUREMENTS: &[FunctionUse] = &[
-    FunctionUse::server(
-        FeatureType::ElectricalConnection,
-        Function::ElectricalConnectionDescriptionListData,
-    ),
-    FunctionUse::server(
-        FeatureType::ElectricalConnection,
-        Function::ElectricalConnectionParameterDescriptionListData,
-    ),
-    FunctionUse::server(
-        FeatureType::Measurement,
-        Function::MeasurementDescriptionListData,
-    ),
-    FunctionUse::server(
-        FeatureType::Measurement,
-        Function::MeasurementConstraintsListData,
-    ),
-    FunctionUse::server(FeatureType::Measurement, Function::MeasurementListData),
-];
-
-const CLIENT_MEASUREMENTS: &[FunctionUse] = &[
-    FunctionUse::client(
-        FeatureType::ElectricalConnection,
-        Function::ElectricalConnectionDescriptionListData,
-    ),
-    FunctionUse::client(
-        FeatureType::ElectricalConnection,
-        Function::ElectricalConnectionParameterDescriptionListData,
-    ),
-    FunctionUse::client(
-        FeatureType::Measurement,
-        Function::MeasurementDescriptionListData,
-    ),
-    FunctionUse::client(
-        FeatureType::Measurement,
-        Function::MeasurementConstraintsListData,
-    ),
-    FunctionUse::client(FeatureType::Measurement, Function::MeasurementListData),
-];
-
-/// Scenario 1 alone uses `DeviceConfiguration`, not `Measurement`: the curtailment factor
-/// is a configured value, not something the connection point measures.
-const SERVER_CURTAILMENT: &[FunctionUse] = &[
-    FunctionUse::server(
-        FeatureType::DeviceConfiguration,
-        Function::DeviceConfigurationKeyValueDescriptionListData,
-    ),
-    FunctionUse::server(
-        FeatureType::DeviceConfiguration,
-        Function::DeviceConfigurationKeyValueListData,
-    ),
-];
-
-const CLIENT_CURTAILMENT: &[FunctionUse] = &[
-    FunctionUse::client(
-        FeatureType::DeviceConfiguration,
-        Function::DeviceConfigurationKeyValueDescriptionListData,
-    ),
-    FunctionUse::client(
-        FeatureType::DeviceConfiguration,
-        Function::DeviceConfigurationKeyValueListData,
-    ),
-];
-
 /// The Monitoring Appliance: the actor that reads.
 pub static MONITORING_APPLIANCE: UseCaseDescriptor = UseCaseDescriptor {
     name: names::MGCP,
@@ -533,7 +470,7 @@ pub static MONITORING_APPLIANCE: UseCaseDescriptor = UseCaseDescriptor {
             number: 1,
             name: "Monitor PV feed-in power limitation factor",
             support: Support::Optional,
-            functions: CLIENT_CURTAILMENT,
+            functions: CLIENT_CONFIGURATION,
         },
         Scenario {
             number: 2,
@@ -588,7 +525,7 @@ pub static GRID_CONNECTION_POINT: UseCaseDescriptor = UseCaseDescriptor {
             number: 1,
             name: "Monitor PV feed-in power limitation factor",
             support: Support::Optional,
-            functions: SERVER_CURTAILMENT,
+            functions: SERVER_CONFIGURATION,
         },
         Scenario {
             number: 2,

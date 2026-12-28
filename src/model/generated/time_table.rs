@@ -85,8 +85,6 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(TimeTableConstraintsData => TimeTableConstraintsListDataSelectors {  } unsupported { time_table_id: "timeTableId" });
-
 crate::eebus_struct! {
     /// `TimeTableConstraintsListDataType`.
     pub struct TimeTableConstraintsListData {
@@ -181,8 +179,6 @@ crate::eebus_struct! {
         "timeTableId" => time_table_id: TimeTableId,
     }
 }
-
-crate::eebus_selectors!(TimeTableDescriptionData => TimeTableDescriptionListDataSelectors {  } unsupported { time_table_id: "timeTableId" });
 
 crate::eebus_struct! {
     /// `TimeTableDescriptionListDataType`.

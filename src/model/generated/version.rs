@@ -25,8 +25,6 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(SpecificationVersionData => SpecificationVersionListDataSelectors {  } unsupported {  });
-
 crate::eebus_struct! {
     /// `SpecificationVersionListDataType`.
     pub struct SpecificationVersionListData {

@@ -211,20 +211,6 @@ impl ScaledNumber {
     pub fn is_complete(&self) -> bool {
         self.number.is_some() && self.scale.is_some()
     }
-
-    /// Fills in an absent `scale` with zero.
-    ///
-    /// Call this before sending a full — non-partial — message. In a partial message an
-    /// omitted element means "unchanged", so normalising there would overwrite the
-    /// peer's stored scale; the SPINE engine therefore applies this only where the
-    /// implementation guide's table says a missing element would be invalid.
-    #[must_use]
-    pub fn normalized(mut self) -> Self {
-        if self.number.is_some() && self.scale.is_none() {
-            self.scale = Some(Scale(0));
-        }
-        self
-    }
 }
 
 /// Both elements are `Copy`, so the whole is: an exact quantity can be passed by value like
@@ -836,7 +822,6 @@ mod tests {
         };
         assert_eq!(partial.to_f64(), Some(7.0));
         assert!(!partial.is_complete());
-        assert!(partial.normalized().is_complete());
     }
 
     /// A negative scale divides by an exact power of ten rather than multiplying by an

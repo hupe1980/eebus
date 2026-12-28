@@ -1,8 +1,9 @@
 +++
 title = "E-mobility"
-description = "The seven e-mobility use cases: who is on the end of the cable, what it may take, and what it actually did — EVSECC, EVCC, OPEV, OSCEV, EVCEM, EVSOC and EVCS."
+description = "The seven EEBUS e-mobility use cases: identify the car, limit its charging current per phase, offer PV surplus, and read what it charged."
 weight = 100
 [extra]
+seo_title = "EEBUS e-mobility: OPEV, OSCEV, EVCC, EVSOC and EVCS"
 group = "Use cases"
 +++
 
@@ -27,8 +28,8 @@ manager — manufacturer, model, firmware — and how it reports being broken.
 
 ## EVCC — commissioning the car
 
-**EV Commissioning and Configuration** does the same for the car, in eight scenarios. Two of them have no message at all: scenario 1 is an `EV`
-entity *appearing* underneath the `EVSE` entity, and scenario 8 is it going away again.
+**EV Commissioning and Configuration** does the same for the car, in eight scenarios. Two of
+them have no message at all: scenario 1 is an `EV` entity *appearing* underneath the `EVSE` entity, and scenario 8 is it going away again.
 Detailed discovery carries both.
 
 Scenario 2 decides what the rest of the family can do:
@@ -50,7 +51,8 @@ Check this field before the first request; reads to an IEC 61851 car are never a
 
 `asymmetric_charging` is what OPEV needs before it writes three different currents. The
 charging power band's *minimum* matters: below it a car stops charging rather than charging
-slowly.
+slowly. The band is in watts; the currents OPEV and OSCEV write have a band of their own, in
+amperes.
 
 ## OPEV — keeping the fuse intact
 
@@ -70,26 +72,39 @@ already loaded; the specification's example is 690 W against 460 W.
 ```rust
 use eebus::model::ElectricalConnectionPhaseName as Phase;
 
-guard.require(&car, ChargingCurrents::new(16.0, 10.0, 6.0));   // asymmetric [OPEV-002]
+// Asymmetric [OPEV-002]. `car` is a `UnitId`: a wallbox with two sockets has two.
+guard.require(&mut engine, &car, opev::PURPOSE, ChargingCurrents::new(16.0, 10.0, 6.0), now)?;
 
 // …and on the car:
-ev.charging().effective(Phase::A);   // Some(16.0) while the manager is heard from
-ev.charging().source();              // Curtailed | GuardSilent | GuardFailed
+ev.ceiling().get(Phase::A);                          // Some(16.0), what binds
+ev.charging(opev::PURPOSE).map(|c| c.source());      // Curtailed | GuardSilent | GuardFailed
 ```
 
-A manager that goes quiet and one that announces a failure mean the same to the car: fall
-back to a safe current immediately.
+A manager that goes quiet, one that announces a failure and one that leaves the network mean
+the same to the car: fall back to a safe current immediately.
+
+**A current the car cannot charge at is a pause.** A supply with room for 2 A has room for no
+charging: IEC 61851 cannot signal less than 6 A, and OPEV §2.4.3 pauses a car by setting its
+limits to zero. A limit below the car's minimum is therefore sent as 0 A, and a car that
+receives one applies 0 A. Neither side raises a limit. The band comes from the car's permitted
+value sets, which are optional for OPEV; without them the limit is sent as it is, and
+`GuardEvent::Ready` carries no band.
+
+A new requirement goes out at once. One that the car refuses is reported and not repeated until
+the requirement changes.
 
 ### Which `limitId` is which phase is the car's to say
 
 Table 6 spells the three identifiers `<x1>`, `<x2>`, `<x3>` — placeholders. Nothing on the
 wire ties a `limitId` to a phase directly: the limit description points at a
 `measurementId`, and the *parameter* descriptions give that `measurementId` its phase.
-`PhaseLimits` composes both, and `OverloadGuardActor::attach` waits for it before writing.
+`OverloadGuardActor` composes both before it writes.
 A wrong mapping is acknowledged without error and curtails the wrong phase.
 
 A car that serves OPEV *and* OSCEV carries two limits per phase on the same feature, an
-`obligation` and a `recommendation`, so `PhaseLimits` also matches on category and scope.
+`obligation` and a `recommendation`, told apart by category and scope. A guard that writes one
+leaves the other as it is, also toward a car that takes only full writes: it then sends the
+whole list.
 
 ## Saying "no curtailment needed"
 
@@ -102,7 +117,8 @@ curtailment is required the guard sends limits naming every phase with
 **Optimization of Self-Consumption During EV Charging** is OPEV's mirror image. The energy
 manager tells the car how much *self-produced* current is going spare, and the car may take
 it: the same per-phase ceilings in amperes on the same `LoadControl` feature, the same
-four-second heartbeat, the same fallback. Two elements differ:
+four-second heartbeat. A manager that goes quiet has withdrawn its offer: there is no safe
+current to fall back to, because nothing is at risk. Two elements differ:
 
 | | OPEV | OSCEV |
 |---|---|---|
@@ -110,7 +126,9 @@ four-second heartbeat, the same fallback. Two elements differ:
 | `scopeType` | `overloadProtection` | `selfConsumption` |
 
 A car that reads the recommendation as an obligation throttles itself to the solar surplus.
-The two usually run over the same connection at the same time; the obligation wins.
+The two usually run over the same connection at the same time, and one `EvActor` serves both:
+`ceiling()` is what the car may not exceed, and `offer()` is the surplus, which is never more
+than the ceiling.
 
 They are one implementation, `usecases::emobility::charging`, pointed by a `Purpose` —
 the same shape as `Direction` for [LPC and LPP](@/docs/limitation.md).
@@ -124,7 +142,7 @@ curtailment can be checked.
 use eebus::usecases::emobility::evcem;
 use eebus::usecases::monitoring::{Measurand, Quantity};
 
-let mut car = evcem::monitored_unit(1)
+let mut car = evcem::monitored_unit()
     .with(Measurand::on(Quantity::Current, Phase::B))
     .with(Measurand::unphased(Quantity::EnergyCharged));
 ```
@@ -140,6 +158,7 @@ percentage and capacity, are needed together to plan a charge.
 ```rust
 use eebus::usecases::emobility::evsoc::Battery;
 
+let battery = Battery::of(readings, nominal_capacity);
 battery.energy_to_full();     // Some(46_200.0) Wh — the number a planner uses
 battery.usable_capacity();    // nominal × state of health
 ```
@@ -159,13 +178,19 @@ EVCEM and EVSOC run on the [shared measurement layer](@/docs/monitoring.md).
 production and tariff, and the wallbox is where a driver looks.
 
 ```rust
-use eebus::usecases::emobility::evcs::{ChargingSummary, Share};
+use eebus::usecases::emobility::evcs::{ChargingSummary, Period, Share};
 use eebus::model::Currency;
 
-// 18 kWh at €4.20 — a quarter of the energy off the grid, and nearly all of the bill.
-let summary = ChargingSummary::new(18_000.0, 4.20, Currency::EUR)
-    .from_grid(Share::new(25.0, 90.0))
-    .self_produced(Share::new(75.0, 10.0));
+// 18 kWh at €4.20 in three hours. A quarter of the energy came off the grid, and it is
+// nearly all of the bill.
+let summary = ChargingSummary::new(
+    Period::since(Duration::from_secs(3 * 3_600)),
+    18_000.0,
+    4.20,
+    Currency::EUR,
+    Share::new(25.0, 90.0), // from the grid
+    Share::new(75.0, 10.0), // self-produced
+);
 
 summary.grid_energy_wh();       // Some(4_500.0)
 summary.self_produced_cost();   // Some(0.42)

@@ -18,7 +18,7 @@ Rust 1.88 or later is required. Choose the features for your target.
 
 ```sh
 cargo add eebus --features full         # Tokio sockets, TLS with ring, and mDNS
-cargo add eebus --no-default-features   # embedded protocol core with alloc, run on a Cortex-M4F in CI
+cargo add eebus --no-default-features   # no_std protocol core with alloc
 ```
 
 The default features are `std`, `pairing` and `conformance`. For a networked build with
@@ -27,7 +27,8 @@ one provider. [Feature flags](https://hupe1980.github.io/eebus/docs/architecture
 
 ## Run a power limit exchange
 
-From the repository root, run a control box and a heat pump against a virtual clock or over loopback.
+From the repository root, run a control box and a heat pump against a virtual clock or over
+loopback.
 
 ```sh
 cargo run --example grid_limit
@@ -44,7 +45,10 @@ let failsafe = FailsafeValues::new(Duration::from_secs(2 * 3_600))
     .production(0);
 let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, now)?;
 
-// Cap a 10 kW inverter at 40% of rated output. The guard writes −4,000 W over SPINE.
+// Every appliance, also one that connects later: at most 4.2 kW.
+guard.require_all(Direction::Consumption, Some(LimitWrite::active(4_200)))?;
+
+// One device: cap a 10 kW inverter at 40% of rated output. −4,000 W goes over SPINE.
 guard.require(&inverter, Direction::Production, Some(LimitWrite::active(4_000)))?;
 ```
 
@@ -74,7 +78,7 @@ Pre-1.0: minor releases may break the Rust API. What is proven, and how:
 
 - **The abstract test cases.** 189 of 203 LPC, LPP, MPC and MGCP cases run in
   `cargo test --test conformance`; the remaining 14 need a device. The protocol tests cite
-  24/33 SHIP cases, 19/31 SPINE cases and 0/40 Pairing Service cases by identifier.
+  29/33 SHIP cases, 21/31 SPINE cases and 0/40 Pairing Service cases by identifier.
   [Coverage and test methods](https://hupe1980.github.io/eebus/docs/conformance/)
 - **The § 14a control box.** `cargo test --test steuerbox` drives one Energy Guard serving
   LPC and LPP through the scenarios of the VDE FNN Hinweis on the control box's interfaces:
@@ -92,8 +96,9 @@ What is not proven:
 - **Certification.** No test lab has run this crate, and it carries no EEBUS certificate.
 - **Breadth.** One independent peer, for LPC and LPP only. MPC, MGCP and the other use
   cases have no interop evidence, and no real Steuerbox, heat pump or inverter is in CI.
-- **The FNN test cases.** The FNN *Testfallspezifikation Steuerbox* is not public and has
-  not been run; its protocol checks defer to the EEBUS test specifications, which are.
+- **The FNN test cases.** The FNN *Testfallspezifikation Steuerbox* is available to members
+  or for purchase, and has not been run. For protocol conformance it defers to the EEBUS
+  test specifications, counted above.
 - **Pairing.** The Pairing Service is implemented, but none of its test cases is cited.
 
 ```sh

@@ -1,0 +1,36 @@
+# eebus
+
+> An unofficial EEBUS implementation in Rust: the SHIP transport, the SPINE information model and both actors of 28 energy use cases, including LPC and LPP for § 14a EnWG control boxes (Steuerbox) and appliances. The protocol core is sans-IO and `no_std`; sockets, TLS and mDNS are optional features. MIT or Apache-2.0. Not EEBUS-certified.
+
+Install with `cargo add eebus --features full`, or `--no-default-features` for the embedded core. TLS needs exactly one of the features `ring` and `aws-lc-rs`.
+
+## Start
+
+- [What EEBUS is](https://hupe1980.github.io/eebus/docs/introduction/): actors, SHIP and SPINE layers, § 14a EnWG
+- [Getting started](https://hupe1980.github.io/eebus/docs/getting-started/): install, run the examples, build a device
+- [API reference](https://docs.rs/eebus)
+
+## Use cases
+
+- [All 28 use cases](https://hupe1980.github.io/eebus/docs/use-cases/)
+- [LPC and LPP](https://hupe1980.github.io/eebus/docs/limitation/): power limits, failsafe values, Energy Guard and Controllable System
+- [MPC and MGCP](https://hupe1980.github.io/eebus/docs/monitoring/): power monitoring
+- [E-mobility](https://hupe1980.github.io/eebus/docs/e-mobility/): EVSECC, EVCC, OPEV, OSCEV, EVCEM, EVSOC, EVCS
+- [Inverters, PV and batteries](https://hupe1980.github.io/eebus/docs/storage/): MOI, MPS, MOB, COB
+- [Heat pumps](https://hupe1980.github.io/eebus/docs/hot-water/): the HVAC use cases and OHPCF
+- [Sign conventions](https://hupe1980.github.io/eebus/docs/sign-conventions/)
+
+## Protocol
+
+- [SHIP](https://hupe1980.github.io/eebus/docs/ship/), [SPINE](https://hupe1980.github.io/eebus/docs/spine/), [JSON wire format](https://hupe1980.github.io/eebus/docs/wire-format/)
+
+## Deploy
+
+- [Networking and pairing](https://hupe1980.github.io/eebus/docs/networking/)
+- [Security model](https://hupe1980.github.io/eebus/docs/security/)
+- [Embedded targets](https://hupe1980.github.io/eebus/docs/embedded/)
+
+## Evidence
+
+- [Status](https://hupe1980.github.io/eebus/docs/status/): what is proven and what is not
+- [Conformance](https://hupe1980.github.io/eebus/docs/conformance/) and [certification test cases](https://hupe1980.github.io/eebus/docs/certification/)

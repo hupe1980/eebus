@@ -3,6 +3,7 @@ title = "MPC and MGCP"
 description = "Monitoring of Power Consumption and of the Grid Connection Point: reading measurements, resolving what they mean, and the PV curtailment factor."
 weight = 90
 [extra]
+seo_title = "MPC and MGCP: EEBUS power monitoring"
 group = "Use cases"
 +++
 
@@ -149,11 +150,16 @@ connection point's `DeviceConfiguration` feature next to its measurements, `atta
 the description and subscribes, and the factor arrives as an event:
 
 ```rust,ignore
-match appliance.handle_event(&event) {
-    Some(MonitoringEvent::CurtailmentChanged { unit, factor_percent }) => {
-        let ceiling = appliance.feed_in_limit(&unit, 12_000.0);
+for event in appliance.handle_event(&mut engine, &event, now) {
+    match event {
+        MonitoringEvent::CurtailmentChanged { unit, factor_percent } => {
+            let ceiling = appliance.feed_in_limit(&unit, 12_000.0);
+        }
+        // The device removed the entity. Its readings are gone, not frozen, and the actor
+        // reads them again when it comes back.
+        MonitoringEvent::UnitLost { unit } => {}
+        _ => {}
     }
-    _ => {}
 }
 ```
 
