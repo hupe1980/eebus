@@ -288,7 +288,7 @@ impl PairingTarget {
     }
 
     /// Its PIN with the SKI to enter it for, where the code had one.
-    #[cfg(feature = "runtime")]
+    #[cfg(all(feature = "runtime", feature = "mdns"))]
     pub(crate) fn pin(&self) -> Option<(Ski, &str)> {
         self.pin.as_ref().map(|pin| (pin.ski, pin.pin.as_str()))
     }

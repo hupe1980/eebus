@@ -108,11 +108,11 @@ required-features = ["runtime"]
 # drives them over `--dial` instead, for hosts that carry no multicast.
 [[example]]
 name = "steuerbox"
-required-features = ["runtime", "mdns"]
+required-features = ["runtime", "mdns", "pairing"]
 
 [[example]]
 name = "heat_pump"
-required-features = ["runtime", "mdns"]
+required-features = ["runtime", "mdns", "pairing"]
 
 [package.metadata.docs.rs]
 # Not `all-features`: `ring` and `aws-lc-rs` are mutually exclusive by design, so

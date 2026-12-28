@@ -2944,6 +2944,7 @@ impl Hub {
                     && !self.links.iter().any(|l| l.ski == known.ski)
             })
             .map(|known| {
+                #[cfg_attr(not(feature = "mdns"), expect(unused_mut))]
                 let mut endpoints = known.endpoints();
                 #[cfg(feature = "mdns")]
                 if let Some(ship_id) = &known.unproved {
