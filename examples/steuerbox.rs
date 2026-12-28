@@ -50,8 +50,8 @@ use core::time::Duration;
 
 use eebus::model::{DeviceType, EntityType};
 use eebus::runtime::{Hub, HubEvent, Node, TrustStore, TrustedPeer};
-use eebus::ship::pairing::{Nonce, PairingRequest, PairingSecret, Requester, RequesterAction};
-use eebus::ship::{ShipId, ShipQr, ShipTxtRecord};
+use eebus::ship::pairing::PairingTarget;
+use eebus::ship::{ShipId, ShipTxtRecord};
 use eebus::spine::{Engine, LocalDevice, LocalEntity};
 use eebus::tls::ShipTls;
 use eebus::usecases::limitation::{
@@ -154,11 +154,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let node = Node::new(ship_id.as_str(), ShipTls::new(identity), trust.clone());
 
-    // `devZ`'s end of the Pairing Service: everything needed to ask a household device to
-    // trust this one comes off that device's QR code, and the request is signed with the
-    // secret printed beside it.
-    let mut requester = match args.value("--pair-with") {
-        Some(payload) => Some(pairing_request(payload, &node, &trust)?),
+    // Read before anything goes on the network, so that a mistyped code is an error now.
+    let pair_with = match args.value("--pair-with") {
+        Some(payload) => Some(PairingTarget::from_qr(&payload.parse()?)?),
         None => None,
     };
     let (engine, client, diagnosis) = build();
@@ -201,10 +199,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // §4.2: the pairing request goes up before any connection exists — `devA` cannot trust
-    // this box until it has heard it, so waiting for a connection would be waiting for
-    // something this box's own silence prevents. The `_ship._tcp` record carries the port
-    // actually bound, not the one asked for, because `--port 0` is a real answer.
+    // The record carries the port actually bound, not the one asked for, because `--port 0`
+    // is a real answer.
     let record = ShipTxtRecord::new(ship_id.clone(), ski)
         .with_brand("eebus-rs")
         .with_model("control-box-simulator")
@@ -220,16 +216,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(error) => return Err(error),
     };
-    if let (Some(mdns), Some(requester)) = (mdns.as_mut(), requester.as_mut()) {
-        drive_pairing(mdns, requester, ship_id.as_str(), bound.port())?;
-    }
-
     // The hub browses: a trusted peer it finds is dialled and kept dialled; an untrusted
     // one is reported, and dialled the moment it is approved. Its own announcement is not
     // reported at all — a box is not a peer of itself.
     if let Some(mdns) = mdns.as_ref() {
         hub.browse(mdns)?;
         println!("browsing for _ship._tcp …\n");
+    }
+    // `devZ`'s end of the Pairing Service: the hub trusts the device on the QR code, dials
+    // it once it is found, and asks it for its trust until the pairing has settled.
+    if let Some(target) = pair_with {
+        let mdns = mdns.as_mut().ok_or("a pairing request needs mDNS")?;
+        let device = target.ship_id().clone();
+        hub.request_pairing(mdns, target)?;
+        println!("asking {device} to trust this box\n");
     }
     let answers = simulator::Console::start();
     loop {
@@ -274,11 +274,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             HubEvent::Connected { ski, .. } => {
                 println!("[box]  connected to {ski}");
-                // The clock towards withdrawing the request starts here, and restarts
-                // from zero on every reconnection (§4.2 note 1).
-                if let Some(requester) = requester.as_mut() {
-                    requester.on_connected(now);
-                }
+                // The device from the QR code is trusted by its SKI from here on.
+                store.save_trust(&trust)?;
             }
             HubEvent::HandshakeFailed { origin, error, .. } => {
                 println!("[box]  a connection {origin} failed: {error}");
@@ -323,12 +320,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             HubEvent::Tick => {
                 reports = guard.handle_timeout(hub.engine_mut(), now);
-                // §4.2: fifteen uninterrupted minutes, and the request is withdrawn for
-                // good — reboots included, which is why a real device would persist this.
-                if let (Some(mdns), Some(requester)) = (mdns.as_mut(), requester.as_mut()) {
-                    requester.handle_timeout(now);
-                    drive_pairing(mdns, requester, ship_id.as_str(), bound.port())?;
-                }
                 for (ski, yes) in answers.decided() {
                     if yes {
                         hub.approve(ski);
@@ -341,12 +332,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             HubEvent::Disconnected { ski, reason } => {
                 println!("[box]  {ski} went away: {reason}");
-                if let Some(requester) = requester.as_mut() {
-                    requester.on_disconnected();
-                }
             }
             HubEvent::PeerKeysUpdated { .. } => {
                 let _ = store.save_trust(&trust);
+            }
+            HubEvent::PairingSettled { ship_id } => {
+                println!("[box]  the pairing with {ship_id} has held; request withdrawn");
             }
             // This box is `devZ`: it sends pairing requests, it does not receive them.
             HubEvent::Paired { .. } | HubEvent::PairingRefused { .. } => {}
@@ -459,86 +450,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn alloc_for(span: Duration) -> String {
     format!(" for {} s", span.as_secs())
-}
-
-/// Builds the shippairing request this box will announce, from `devA`'s QR payload.
-///
-/// The payload carries everything §8 needs about the other device: its SHIP ID, the
-/// fingerprint of the certificate it will present, and the secret that authenticates the
-/// request. Trusting `devA` first is not optional — §4.2 step 1 makes it this box's job
-/// to establish the SHIP connection, and a box that announced a request it could not then
-/// connect over would be asking for a pairing it cannot use.
-fn pairing_request(
-    payload: &str,
-    node: &Node,
-    trust: &TrustStore,
-) -> Result<Requester, Box<dyn std::error::Error>> {
-    let qr: ShipQr = payload.parse()?;
-    let for_id = qr.id.as_ref().ok_or("the QR code carries no SHIP ID")?;
-    let for_par = qr
-        .certificate_fingerprint
-        .ok_or("the QR code carries no FPH256 fingerprint")?;
-    let secret = qr
-        .pairing_secret
-        .as_deref()
-        .ok_or("the QR code carries no SPSEC pairing secret")?;
-    let secret = PairingSecret::from_hex(secret)?;
-
-    if let Some(pin) = &qr.pin {
-        node.enter_pin(qr.ski, pin.clone());
-    }
-    trust.remember(TrustedPeer::new(qr.ski).with_ship_id(for_id.as_str().to_string()));
-
-    // §5.4 and §6.3: a fresh nonce per request, from a cryptographic generator.
-    let mut bytes = [0u8; Nonce::LEN];
-    eebus::tls::random(&mut bytes)?;
-
-    let request = PairingRequest::new(
-        for_id.as_str(),
-        for_par,
-        node.ship_id(),
-        node.fingerprint(),
-        Nonce::from_bytes(bytes),
-    );
-    println!(
-        "will ask {} to trust this box by shippairing request\n",
-        for_id.as_str()
-    );
-    Ok(Requester::new(request.sign(&secret)?))
-}
-
-/// Carries out whatever the requester has decided: put the request on the air, or take it
-/// off for good.
-///
-/// §5.3: the port in the SRV record is required by DNS-SD and must be one nothing listens
-/// on, because this version of the specification defines no protocol over it — so the
-/// SHIP port is deliberately not reused here. The instance name follows §5.2's
-/// recommendation, the SHIP instance with a counter appended.
-fn drive_pairing(
-    mdns: &mut eebus::mdns::Mdns,
-    requester: &mut Requester,
-    instance: &str,
-    ship_port: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match requester.poll_action() {
-        Some(RequesterAction::Announce) => {
-            mdns.announce_pairing(
-                &format!("{instance}#1"),
-                requester.announcement(),
-                ship_port.wrapping_add(1),
-                // §5.3: the request is its TXT record; the host's own addresses, kept
-                // current, are what any DNS-SD record carries.
-                eebus::mdns::Addresses::auto(),
-            )?;
-            println!("[box]  announcing a shippairing request on _shippairing._tcp");
-        }
-        Some(RequesterAction::Withdraw) => {
-            mdns.withdraw_pairing()?;
-            println!("[box]  the pairing has held for 15 minutes; request withdrawn");
-        }
-        None => {}
-    }
-    Ok(())
 }
 
 /// The control box: an Energy Guard on a `GridGuard` entity.

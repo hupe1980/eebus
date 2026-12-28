@@ -4,6 +4,67 @@ Notable changes to `eebus`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/), with the usual pre-1.0 caveat that a minor bump may break.
 
+## [0.21.0] — 2026-12-28
+
+### Added
+
+- **Control of Battery runs on the engine.** `cob::InverterActor` publishes the inverter,
+  answers the manager's writes and watches its heartbeat. `cob::CemActor` finds inverters,
+  binds, and keeps what you `control` or `require` in force across reconnections and failsafes.
+- **Pairing from a QR code in one call.** `Hub::request_pairing` with
+  `PairingTarget::from_qr` trusts the device, dials it, announces the signed request and
+  withdraws it after fifteen minutes of connection (`HubEvent::PairingSettled`).
+  `Hub::cancel_pairing` takes it back.
+- `TrustStore::trust_certificate` and `forget_ship_id`: trust in a device whose SKI is not
+  known yet.
+- **A use case can be withdrawn while its entity stays.** `Engine::set_scenarios` and
+  `set_available` change what is announced and tell subscribers; `Engine::use_cases` lists it.
+- `EvActor::set_flexible`: a car stops and resumes OSCEV ([OSCEV-009]). The guard reports
+  `GuardEvent::PurposesChanged`.
+- QR codes: the brainpool fingerprints `BFPH256` and `B2FPH256`.
+- Test cases: 32 of 33 for SHIP, 31 of 31 for SPINE and 37 of 40 for the Pairing Service. The
+  four others are listed with their reasons.
+- `Endpoint::fingerprint` and `ConnectionError::UnexpectedCertificate`: a dial can name the
+  certificate it expects.
+- CI pairs this crate with `ship-go` in both roles (`tests/interop/pairing.sh`).
+
+### Changed
+
+- **Breaking:**
+
+  | | 0.20 | 0.21 |
+  |---|---|---|
+  | `Mdns::announce_pairing` | `(instance, announcement, port, addresses)` | `(announcement) -> AnnouncedPairing`; dropping it says goodbye |
+  | `Mdns::withdraw_pairing` | a call | drop the `AnnouncedPairing` |
+  | `PairedUnit::new` | `(ship_id, fingerprint, curve)` | `(ship_id, fingerprint)`; the field `curve` is gone |
+  | `spine::use_case_data` | a slice of tuples | `&[LocalUseCase]` |
+  | `cob::setpoint_data` | `(control)` | `(control, now)` |
+  | `Endpoint` | | new field `fingerprint` |
+  | `ShipQr` | | new fields `brainpool_p256r1_fingerprint`, `brainpool_p384r1_fingerprint` |
+
+- The first SPINE retry leaves 30 seconds after the request, as the implementation guide
+  §2.6.2 has it, not 40.
+- `useCaseAvailable` counts only for client actors (SPINE IG §2.2). The Energy Guard used to
+  pass over a device that sent `false` for its Controllable System.
+
+### Fixed
+
+- A device never dialled the control unit it had accepted through the Pairing Service.
+- A control unit replaced through the Pairing Service was still dialled, and offered for
+  approval when it came back.
+- A pairing request for a curve other than secp256r1 was accepted.
+- TXT keys of a pairing request were matched case-sensitively.
+- A QR code's `PBKEY` and `PB2KEY` were taken for its `PKEY`, and `CERTBURL` and `CERTB2URL`
+  for its `CERTURL`.
+- COB published a limited setpoint without its remaining duration, and a write of the value
+  alone dropped the duration.
+- COB kept the old Failsafe Duration Minimum after refusing one above the maximum, where
+  [COB-044/5] asks for the maximum.
+- COB accepted a failsafe setpoint outside the constraints of its frame.
+- `HeartbeatMonitor::poll_timeout` stayed in the past once the loss was reported, which had a
+  loop that waits for it spin.
+- `TrustStore::to_json` could mix two states when the store changed meanwhile.
+
 ## [0.20.0] — 2026-12-28
 
 ### Security
@@ -2241,6 +2302,7 @@ that the code did not keep.
 First tagged version. SHIP transport, SPINE model and engine, the Tokio runtime, and six
 use cases: LPC, LPP, MPC, MGCP, EVSECC and OPEV.
 
+[0.21.0]: https://github.com/hupe1980/eebus/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/hupe1980/eebus/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/hupe1980/eebus/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/hupe1980/eebus/compare/v0.17.0...v0.18.0

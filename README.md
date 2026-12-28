@@ -3,9 +3,10 @@
 [![crates.io](https://img.shields.io/crates/v/eebus.svg)](https://crates.io/crates/eebus)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-An unofficial Rust implementation of EEBUS for heat pumps, wallboxes, inverters, energy
-managers and § 14a EnWG control boxes (Steuerbox). It implements the SHIP transport, the
-SPINE information model and both actors of 28 energy use cases, including LPC and LPP.
+An unofficial Rust implementation of EEBUS for heat pumps, wallboxes, inverters,
+batteries, energy managers and § 14a EnWG control boxes (Steuerbox). It implements the SHIP
+transport, the SPINE information model and both actors of 28 energy use cases, including LPC
+and LPP.
 
 [Getting started](https://hupe1980.github.io/eebus/docs/getting-started/) ·
 [Use cases](https://hupe1980.github.io/eebus/docs/use-cases/) ·
@@ -66,7 +67,7 @@ limits a heat pump and an inverter over the network.
 
 | Task | Guide |
 |---|---|
-| Pair devices, announce with `Addresses::auto()`, discover peers and run a network loop | [Networking](https://hupe1980.github.io/eebus/docs/networking/) |
+| Pair devices by SKI, PIN or QR code, announce with `Addresses::auto()`, discover peers and run a network loop | [Networking](https://hupe1980.github.io/eebus/docs/networking/) |
 | Know what a positive number means in every use case | [Sign conventions](https://hupe1980.github.io/eebus/docs/sign-conventions/) |
 | Embed SHIP and SPINE in your own event loop | [Architecture](https://hupe1980.github.io/eebus/docs/architecture/) · [Embedded targets](https://hupe1980.github.io/eebus/docs/embedded/) |
 | Discover features and apply partial updates | [SPINE engine](https://hupe1980.github.io/eebus/docs/spine/) |
@@ -78,7 +79,7 @@ Pre-1.0: minor releases may break the Rust API. What is proven, and how:
 
 - **The abstract test cases.** 189 of 203 LPC, LPP, MPC and MGCP cases run in
   `cargo test --test conformance`; the remaining 14 need a device. The protocol tests cite
-  29/33 SHIP cases, 21/31 SPINE cases and 0/40 Pairing Service cases by identifier.
+  32/33 SHIP cases, 31/31 SPINE cases and 37/40 Pairing Service cases by identifier.
   [Coverage and test methods](https://hupe1980.github.io/eebus/docs/conformance/)
 - **The § 14a control box.** `cargo test --test steuerbox` drives one Energy Guard serving
   LPC and LPP through the scenarios of the VDE FNN Hinweis on the control box's interfaces:
@@ -86,6 +87,8 @@ Pre-1.0: minor releases may break the Rust API. What is proven, and how:
 - **Another implementation.** CI runs `eebus-go` at a pinned revision: its control box
   limits a heat pump (LPC) and an inverter (LPP) built on this crate, and this crate's
   control box limits both directions of an `eebus-go` device, failsafe values included.
+- **Pairing from a QR code.** CI pairs with `ship-go` through the SHIP Pairing Service, once
+  as the device and once as the control unit, with nothing but the QR code.
 - **Hostile input.** CI fuzzes SHIP frames, SPINE datagrams and the engine on every pull
   request and nightly, seeded with the specification's examples and real-device captures.
 - **The embedded core.** CI runs the `no_std` core on a Cortex-M4F under QEMU, with its
@@ -94,12 +97,11 @@ Pre-1.0: minor releases may break the Rust API. What is proven, and how:
 What is not proven:
 
 - **Certification.** No test lab has run this crate, and it carries no EEBUS certificate.
-- **Breadth.** One independent peer, for LPC and LPP only. MPC, MGCP and the other use
-  cases have no interop evidence, and no real Steuerbox, heat pump or inverter is in CI.
+- **Breadth.** One independent peer, for pairing, LPC and LPP only. MPC, MGCP and the other
+  use cases have no interop evidence, and no real Steuerbox, heat pump or inverter is in CI.
 - **The FNN test cases.** The FNN *Testfallspezifikation Steuerbox* is available to members
   or for purchase, and has not been run. For protocol conformance it defers to the EEBUS
   test specifications, counted above.
-- **Pairing.** The Pairing Service is implemented, but none of its test cases is cited.
 
 ```sh
 cargo test --workspace --features eebus/full

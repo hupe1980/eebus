@@ -173,6 +173,10 @@ datagrams and bad certificates at any node.
 * **Impersonation** — requires the peer's private key. A SKI is a hash of the public key;
   a certificate that claims another node's fails the TLS handshake as
   `ConnectionError::CertificateRefused`.
+* **Spoofed discovery** — mDNS is unauthenticated, so an attacker can announce another
+  node's SHIP ID, SKI or address, and keep two nodes from finding each other. It does not get
+  them in: the hub checks who answered, and where a device is expected by its certificate, any
+  other is refused as `ConnectionError::UnexpectedCertificate` without asking the user.
 * **Replay** — TLS refuses a replayed record, so nothing above it has to. SPINE counters
   are not a guard: a lower one is a restarted peer, and is processed. The Pairing Service
   has its own guard.

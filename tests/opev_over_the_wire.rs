@@ -234,6 +234,8 @@ impl Pair {
         self.car
             .add_entity(ev_entity(Operations::read_write()), self.now)
             .expect("free");
+        self.car.add_use_case([1, 1], 1, &opev::EV);
+        self.car.add_use_case([1, 1], 1, &oscev::EV);
         self.ev.publish(&mut self.car, self.now);
         let guard = self.ev.watching().expect("commissioned").clone();
         self.ev.watch(&mut self.car, guard, self.now);
@@ -742,4 +744,93 @@ fn a_car_that_comes_back_is_limited_again() {
         assert_eq!(pair.accepted().len(), accepted + 1, "at once: {at_once}");
         assert_eq!(pair.ev.ceiling(), ChargingCurrents::same(10.0));
     }
+}
+
+/// [OSCEV-009]: a car without flexibility stops supporting the offer. The ceiling stays, the
+/// manager stops offering, and both resume without a new session.
+#[test]
+fn oscev_009_a_car_without_flexibility_stops_taking_offers() {
+    let mut pair = Pair::new();
+    pair.commission();
+    pair.require_for(Purpose::OverloadProtection, ChargingCurrents::same(12.0));
+    pair.require_for(Purpose::SelfConsumption, ChargingCurrents::same(8.0));
+    assert_eq!(pair.ev.offer(), ChargingCurrents::same(8.0));
+
+    assert!(pair.ev.set_flexible(&mut pair.car, false, pair.now));
+    assert!(
+        !pair.ev.set_flexible(&mut pair.car, false, pair.now),
+        "said once"
+    );
+    pair.settle();
+    assert_eq!(pair.ev.offer(), ChargingCurrents::default());
+    assert_eq!(pair.ev.ceiling(), ChargingCurrents::same(12.0));
+    let unit = pair.unit();
+    assert!(pair.guard_events.contains(&GuardEvent::PurposesChanged {
+        unit: unit.clone(),
+        purposes: vec![Purpose::OverloadProtection],
+    }));
+    assert_eq!(
+        pair.guard.require(
+            &mut pair.manager,
+            &unit,
+            Purpose::SelfConsumption,
+            ChargingCurrents::same(9.0),
+            pair.now,
+        ),
+        Err(charging::RequireError::NotPlayed)
+    );
+
+    pair.guard_events.clear();
+    pair.require_for(Purpose::OverloadProtection, ChargingCurrents::same(10.0));
+    assert_eq!(pair.ev.ceiling(), ChargingCurrents::same(10.0));
+    assert!(
+        pair.guard_events
+            .iter()
+            .all(|event| matches!(event, GuardEvent::Accepted { offer: None, .. })),
+        "{:?}",
+        pair.guard_events
+    );
+
+    assert!(pair.ev.set_flexible(&mut pair.car, true, pair.now));
+    pair.settle();
+    assert_eq!(
+        pair.ev.offer(),
+        ChargingCurrents::same(8.0),
+        "what was offered before is offered again"
+    );
+}
+
+/// An offer already on its way when the car stopped taking them is refused, and the ceiling
+/// in the same write is stated again without it.
+#[test]
+fn an_offer_that_crosses_the_withdrawal_does_not_cost_the_ceiling() {
+    let mut pair = Pair::new();
+    pair.commission();
+    let unit = pair.unit();
+    for (purpose, amperes) in [
+        (Purpose::OverloadProtection, 12.0),
+        (Purpose::SelfConsumption, 8.0),
+    ] {
+        pair.guard
+            .require(
+                &mut pair.manager,
+                &unit,
+                purpose,
+                ChargingCurrents::same(amperes),
+                pair.now,
+            )
+            .unwrap();
+    }
+    pair.ev.set_flexible(&mut pair.car, false, pair.now);
+    pair.settle();
+
+    assert!(pair.ev_events.iter().any(|event| matches!(
+        event,
+        EvEvent::Refused {
+            reason: EvRefused::NotFlexible,
+            ..
+        }
+    )));
+    assert_eq!(pair.ev.ceiling(), ChargingCurrents::same(12.0));
+    assert_eq!(pair.ev.offer(), ChargingCurrents::default());
 }

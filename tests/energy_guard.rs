@@ -43,13 +43,6 @@ impl Pair {
         pair
     }
 
-    fn disconnect(&mut self) {
-        let (pump, guard) = (self.device(), self.guard_engine.device().address().clone());
-        self.guard_engine.remove_peer(&pump);
-        self.pump_engine.remove_peer(&guard);
-        self.settle();
-    }
-
     fn require(&mut self, limit: impl Into<Option<LimitWrite>>) {
         let device = self.device();
         self.guard

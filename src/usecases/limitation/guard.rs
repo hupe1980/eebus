@@ -102,15 +102,17 @@ pub struct ControllableSystemPeer {
 
 /// Finds a peer's limitation features from its detailed discovery and use-case data.
 ///
-/// A device-only target must identify one available scenario-1 actor and one server
-/// for each required feature on its entity. Ambiguous discovery yields [`None`].
+/// A device-only target must identify one scenario-1 actor and one server for each
+/// required feature on its entity. Ambiguous discovery yields [`None`]. The peer's
+/// `useCaseAvailable` is ignored: a system cannot escape a limit with it (SPINE
+/// implementation guide §2.2).
 pub fn locate(remote: &RemoteDevice, direction: Direction) -> Option<ControllableSystemPeer> {
     let mut actors = remote
         .use_cases_played(
             direction.use_case_name(),
             crate::usecases::descriptor::actors::CONTROLLABLE_SYSTEM,
         )
-        .filter(|actor| actor.available && actor.supports_scenario(1));
+        .filter(|actor| actor.supports_scenario(1));
     let actor = actors.next()?;
     if actors.next().is_some() {
         return None;

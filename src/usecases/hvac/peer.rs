@@ -387,7 +387,7 @@ mod tests {
     use alloc::vec;
 
     use crate::model::{DeviceType, EntityType};
-    use crate::spine::{LocalDevice, LocalEntity, detailed_discovery, use_case_data};
+    use crate::spine::{LocalDevice, LocalEntity, LocalUseCase, detailed_discovery, use_case_data};
     use crate::usecases::hvac::{cdsf, cdt, crhsf, mdsf, mrhsf};
 
     /// A heat pump that heats the hot water and two rooms — one entity each, one `HVAC`
@@ -420,11 +420,11 @@ mod tests {
         remote.apply_use_case_data(&use_case_data(
             device,
             &[
-                (vec![1], 2, &cdsf::DHW_CIRCUIT, vec![1, 2, 3]),
-                (vec![1], 2, &mdsf::DHW_CIRCUIT, vec![1, 2]),
-                (vec![1], 1, &cdt::DHW_CIRCUIT, vec![1]),
-                (vec![2], 1, &crhsf::HVAC_ROOM, vec![1]),
-                (vec![3], 1, &crhsf::HVAC_ROOM, vec![1]),
+                LocalUseCase::new([1], 2, &cdsf::DHW_CIRCUIT).with_scenarios(&[1, 2, 3]),
+                LocalUseCase::new([1], 2, &mdsf::DHW_CIRCUIT).with_scenarios(&[1, 2]),
+                LocalUseCase::new([1], 1, &cdt::DHW_CIRCUIT).with_scenarios(&[1]),
+                LocalUseCase::new([2], 1, &crhsf::HVAC_ROOM).with_scenarios(&[1]),
+                LocalUseCase::new([3], 1, &crhsf::HVAC_ROOM).with_scenarios(&[1]),
             ],
         ));
         remote
@@ -507,7 +507,7 @@ mod tests {
         remote.apply_detailed_discovery(&detailed_discovery(&bare));
         remote.apply_use_case_data(&use_case_data(
             &bare,
-            &[(vec![1], 1, &cdt::DHW_CIRCUIT, vec![1])],
+            &[LocalUseCase::new([1], 1, &cdt::DHW_CIRCUIT).with_scenarios(&[1])],
         ));
         assert_eq!(
             cdt::locate(&remote),
@@ -678,7 +678,7 @@ mod tests {
         remote.apply_detailed_discovery(&detailed_discovery(&bare));
         remote.apply_use_case_data(&use_case_data(
             &bare,
-            &[(vec![1], 1, &cdsf::DHW_CIRCUIT, vec![1])],
+            &[LocalUseCase::new([1], 1, &cdsf::DHW_CIRCUIT).with_scenarios(&[1])],
         ));
 
         let circuit = cdsf::locate(&remote).expect("a circuit serving scenario 1");

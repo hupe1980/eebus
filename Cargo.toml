@@ -6,7 +6,7 @@ exclude = ["fuzz"]
 
 [package]
 name = "eebus"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -18,7 +18,7 @@ documentation = "https://docs.rs/eebus"
 keywords = ["eebus", "ship", "spine", "energy", "smart-home"]
 categories = ["network-programming", "embedded", "encoding"]
 readme = "README.md"
-exclude = ["concepts/", "specs/", ".specify/", ".agents/", ".claude/", ".github/", "scripts/", "site/", "xtask/", "fuzz/", "embedded/", "deny.toml"]
+exclude = ["concepts/", "specs/", ".specify/", ".agents/", ".claude/", ".config/", ".github/", "scripts/", "site/", "xtask/", "fuzz/", "embedded/", "deny.toml"]
 
 [features]
 default = ["std", "pairing", "conformance"]

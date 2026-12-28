@@ -74,6 +74,92 @@ pub struct Pair {
     ///
     /// Follows everything unless a test sets a policy of its own.
     pub pump_policy: fn(&LimitWrite) -> LocalDecision,
+    /// What becomes of the JSON on its way from the sender named: how a test plays a peer
+    /// that says something this crate would not.
+    pub on_the_wire: fn(&'static str, String) -> String,
+}
+
+/// The Energy Guard, on an entity of its own.
+fn guard_on(direction: Direction, entity: u32) -> (Engine, EnergyGuardActor) {
+    let role = match direction {
+        Direction::Consumption => &lpc::ENERGY_GUARD,
+        Direction::Production => &lpp::ENERGY_GUARD,
+    };
+    let mut device = LocalDevice::new(
+        "i:12345",
+        "ControlBox-1",
+        DeviceType::ElectricitySupplySystem,
+    )
+    .unwrap();
+    device
+        .add_entity(
+            LocalEntity::new([entity], EntityType::GridGuard)
+                .with_feature(limitation::client_feature(1))
+                .with_feature(limitation::device_diagnosis_feature(2)),
+        )
+        .unwrap();
+    let client = device.address_of(&[entity], 1);
+    let diagnosis = device.address_of(&[entity], 2);
+    let mut engine = Engine::new(device);
+    engine.add_use_case([entity], 1, role);
+    let guard = EnergyGuardActor::new(client, diagnosis, failsafe(direction), Duration::ZERO)
+        .expect("valid failsafe values");
+    (engine, guard)
+}
+
+/// The Controllable System, on an entity of its own.
+fn pump_on(
+    direction: Direction,
+    entity: u32,
+    adjust: fn(CsConfig) -> CsConfig,
+) -> (Engine, ControllableSystemActor) {
+    let (role, name, device_type, entity_type) = match direction {
+        Direction::Consumption => (
+            &lpc::CONTROLLABLE_SYSTEM,
+            "HeatPump-1",
+            DeviceType::HeatGenerationSystem,
+            EntityType::HeatPumpAppliance,
+        ),
+        Direction::Production => (
+            &lpp::CONTROLLABLE_SYSTEM,
+            "Inverter-1",
+            DeviceType::Inverter,
+            EntityType::Inverter,
+        ),
+    };
+    let now = Duration::ZERO;
+    let mut device = LocalDevice::new("i:67890", name, device_type).unwrap();
+    device
+        .add_entity(
+            LocalEntity::new([entity], entity_type)
+                .with_feature(limitation::load_control_feature(1))
+                .with_feature(limitation::device_configuration_feature(2))
+                .with_feature(limitation::device_diagnosis_feature(3))
+                .with_feature(limitation::device_diagnosis_client_feature(5))
+                .with_feature(limitation::electrical_connection_feature(4)),
+        )
+        .unwrap();
+    let at = |feature| device.address_of(&[entity], feature);
+    let features = CsFeatures {
+        load_control: at(1),
+        device_configuration: at(2),
+        device_diagnosis: at(3),
+        device_diagnosis_client: at(5),
+    };
+    let electrical = at(4);
+    let mut engine = Engine::new(device);
+    engine.add_use_case([entity], 1, role);
+    let config = CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
+        .with_nominal_max(NOMINAL_MAX_WATTS);
+    let pump = ControllableSystemActor::builder(features)
+        .serving(
+            direction,
+            ControllableSystem::new(adjust(config), now).unwrap(),
+        )
+        .with_electrical_connection(electrical)
+        .install(&mut engine, now)
+        .unwrap();
+    (engine, pump)
 }
 
 impl Pair {
@@ -87,96 +173,48 @@ impl Pair {
 
     /// A pair whose Controllable System's configuration `adjust` changes.
     pub fn configured(direction: Direction, adjust: fn(CsConfig) -> CsConfig) -> Self {
-        let (guard_role, cs_role, name, device_type, entity) = match direction {
-            Direction::Consumption => (
-                &lpc::ENERGY_GUARD,
-                &lpc::CONTROLLABLE_SYSTEM,
-                "HeatPump-1",
-                DeviceType::HeatGenerationSystem,
-                EntityType::HeatPumpAppliance,
-            ),
-            Direction::Production => (
-                &lpp::ENERGY_GUARD,
-                &lpp::CONTROLLABLE_SYSTEM,
-                "Inverter-1",
-                DeviceType::Inverter,
-                EntityType::Inverter,
-            ),
-        };
-        let now = Duration::ZERO;
-
-        let mut guard_device = LocalDevice::new(
-            "i:12345",
-            "ControlBox-1",
-            DeviceType::ElectricitySupplySystem,
-        )
-        .unwrap();
-        guard_device
-            .add_entity(
-                LocalEntity::new([1], EntityType::GridGuard)
-                    .with_feature(limitation::client_feature(1))
-                    .with_feature(limitation::device_diagnosis_feature(2)),
-            )
-            .unwrap();
-        let client = guard_device.address_of(&[1], 1);
-        let guard_diagnosis = guard_device.address_of(&[1], 2);
-        let mut guard_engine = Engine::new(guard_device);
-        guard_engine.add_use_case([1], 1, guard_role);
-        let guard = EnergyGuardActor::new(client, guard_diagnosis, failsafe(direction), now)
-            .expect("valid failsafe values");
-
-        let mut pump_device = LocalDevice::new("i:67890", name, device_type).unwrap();
-        pump_device
-            .add_entity(
-                LocalEntity::new([1], entity)
-                    .with_feature(limitation::load_control_feature(1))
-                    .with_feature(limitation::device_configuration_feature(2))
-                    .with_feature(limitation::device_diagnosis_feature(3))
-                    .with_feature(limitation::device_diagnosis_client_feature(5))
-                    .with_feature(limitation::electrical_connection_feature(4)),
-            )
-            .unwrap();
-        let load_control = pump_device.address_of(&[1], 1);
-        let configuration = pump_device.address_of(&[1], 2);
-        let diagnosis = pump_device.address_of(&[1], 3);
-        let diagnosis_client = pump_device.address_of(&[1], 5);
-        let electrical = pump_device.address_of(&[1], 4);
-        let mut pump_engine = Engine::new(pump_device);
-        pump_engine.add_use_case([1], 1, cs_role);
-        let pump = ControllableSystemActor::builder(CsFeatures {
-            load_control,
-            device_configuration: configuration,
-            device_diagnosis: diagnosis,
-            device_diagnosis_client: diagnosis_client,
-        })
-        .serving(
-            direction,
-            ControllableSystem::new(
-                adjust(
-                    CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
-                        .with_nominal_max(NOMINAL_MAX_WATTS),
-                ),
-                now,
-            )
-            .unwrap(),
-        )
-        .with_electrical_connection(electrical)
-        .install(&mut pump_engine, now)
-        .unwrap();
-
+        let (guard_engine, guard) = guard_on(direction, 1);
+        let (pump_engine, pump) = pump_on(direction, 1, adjust);
         Self {
             direction,
             guard_engine,
             guard,
             pump_engine,
             pump,
-            now,
+            now: Duration::ZERO,
             reports: Vec::new(),
             decisions: Vec::new(),
             trace: Vec::new(),
             pump_is_deaf: false,
             pump_policy: |_| LocalDecision::Apply,
+            on_the_wire: |_, json| json,
         }
+    }
+
+    /// The Controllable System restarts on another entity, and remembers nobody.
+    #[allow(dead_code)]
+    pub fn move_pump(&mut self, entity: u32) {
+        self.disconnect();
+        (self.pump_engine, self.pump) = pump_on(self.direction, entity, |config| config);
+    }
+
+    /// The Energy Guard restarts on another entity, and remembers nobody.
+    #[allow(dead_code)]
+    pub fn move_guard(&mut self, entity: u32) {
+        self.disconnect();
+        (self.guard_engine, self.guard) = guard_on(self.direction, entity);
+    }
+
+    /// Ends the connection; both ends forget what the other announced.
+    #[allow(dead_code)]
+    pub fn disconnect(&mut self) {
+        let (guard, pump) = (
+            self.guard_engine.device().address().clone(),
+            self.pump_engine.device().address().clone(),
+        );
+        self.guard_engine.remove_peer(&pump);
+        self.pump_engine.remove_peer(&guard);
+        self.settle();
     }
 
     /// Discovery both ways, and the Energy Guard taking control.
@@ -211,7 +249,7 @@ impl Pair {
             while let Some(datagram) = self.guard_engine.poll_transmit() {
                 self.trace.push(("box", datagram.clone()));
                 self.pump_engine
-                    .handle_datagram(&round_trip(&datagram), self.now);
+                    .handle_datagram(&carry("box", &datagram, self.on_the_wire), self.now);
                 moved = true;
             }
             while let Some(datagram) = self.pump_engine.poll_transmit() {
@@ -221,7 +259,7 @@ impl Pair {
                     continue;
                 }
                 self.guard_engine
-                    .handle_datagram(&round_trip(&datagram), self.now);
+                    .handle_datagram(&carry("pump", &datagram, self.on_the_wire), self.now);
                 moved = true;
             }
             let events: Vec<SpineEvent> =
@@ -320,6 +358,20 @@ impl Pair {
             })
             .collect()
     }
+}
+
+/// The datagram as it arrives, through its JSON and whatever the test does to that.
+fn carry(
+    from: &'static str,
+    datagram: &Datagram,
+    edit: fn(&'static str, String) -> String,
+) -> Datagram {
+    let sent = eebus::model::to_json(datagram).expect("encode");
+    let arrives = edit(from, sent.clone());
+    if arrives == sent {
+        return round_trip(datagram);
+    }
+    eebus::model::from_json_str(&arrives).expect("decode")
 }
 
 pub fn round_trip(datagram: &Datagram) -> Datagram {

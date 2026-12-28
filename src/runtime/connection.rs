@@ -117,6 +117,14 @@ pub enum ConnectionError {
         /// The peer that answered.
         found: Ski,
     },
+    /// A dial for a peer known by its certificate was answered with another certificate.
+    #[error("the peer that answered presents the certificate {found}, not {expected}")]
+    UnexpectedCertificate {
+        /// The certificate that is trusted.
+        expected: crate::ship::Fingerprint,
+        /// The one that was presented.
+        found: crate::ship::Fingerprint,
+    },
     /// The peer has stopped taking what this node sends.
     ///
     /// [`MAX_OUTBOX`] messages are waiting for it, which is a table a peer grows by not

@@ -234,7 +234,7 @@ fn a_setpoint_written_over_the_wire_reaches_the_state_machine() {
     assert_eq!(control.effective(), EffectiveControl::Setpoint(sent));
 
     // And what the inverter publishes back, which is what the manager reads to confirm.
-    let published = cob::setpoint_data(&control);
+    let published = cob::setpoint_data(&control, Duration::from_secs(12));
     let read_back =
         cob::read_setpoint_write(&published, cob::POWER_SETPOINT_ID).expect("a setpoint");
     assert_eq!(read_back.scaled(), sent);

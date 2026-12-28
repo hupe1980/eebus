@@ -70,7 +70,7 @@
 //!
 //! | | |
 //! |---|---|
-//! | `Duration` | a deadline is always pending, because this actor produces a heartbeat. `ControllableSystemActor`, `EnergyGuardActor`, the guard side of [`emobility::charging`] |
+//! | `Duration` | a deadline is always pending, because this actor produces a heartbeat. `ControllableSystemActor`, `EnergyGuardActor`, both actors of [`cob`], the guard side of [`emobility::charging`] |
 //! | `Option<Duration>` | there may be nothing to wait for. Every state machine — [`limitation::ControllableSystem`], [`cob::BatteryControl`] — and the actors that produce no heartbeat of their own |
 //! | *absent* | this actor has no timers at all. [`monitoring::MonitoringApplianceActor`] and [`hvac::HvacApplianceActor`] read descriptions and subscribe; the engine owns the retry ladder for all three |
 //!
@@ -81,8 +81,8 @@
 //!
 //! `handle_event` returns what the actor made of one engine event. An actor that follows
 //! several units, or reads lists that describe several things, returns a `Vec`:
-//! [`hvac::HvacApplianceActor`], [`monitoring::MonitoringApplianceActor`] and
-//! [`emobility::charging::OverloadGuardActor`]. One message can move a room's heating and its
+//! [`hvac::HvacApplianceActor`], [`monitoring::MonitoringApplianceActor`],
+//! [`emobility::charging::OverloadGuardActor`] and both actors of [`cob`]. One message can move a room's heating and its
 //! cooling, and one departing device can take several units along. The others return an
 //! `Option`.
 //!
@@ -133,6 +133,7 @@ pub mod monitoring;
 pub mod mpc;
 pub mod mps;
 pub mod ohpcf;
+mod partner;
 pub mod signals;
 mod unit;
 

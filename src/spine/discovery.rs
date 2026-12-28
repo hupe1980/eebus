@@ -378,27 +378,73 @@ fn feature_path_of(
     ))
 }
 
+/// A use case one of this device's entities plays, as announced to peers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalUseCase {
+    /// The entity that plays it.
+    pub entity: Vec<u32>,
+    /// The feature it is announced on.
+    pub feature: u32,
+    /// The use case and the actor.
+    pub descriptor: &'static UseCaseDescriptor,
+    /// The scenarios it supports now. With none, it is not announced.
+    pub scenarios: Vec<u32>,
+    /// Whether the actor can act now. Sent for client actors only (SPINE implementation
+    /// guide §2.2).
+    pub available: bool,
+}
+
+impl LocalUseCase {
+    /// A use case with the scenarios its specification does not leave optional.
+    pub fn new(
+        entity: impl Into<Vec<u32>>,
+        feature: u32,
+        descriptor: &'static UseCaseDescriptor,
+    ) -> Self {
+        Self {
+            entity: entity.into(),
+            feature,
+            descriptor,
+            scenarios: descriptor.required_scenarios().collect(),
+            available: true,
+        }
+    }
+
+    /// Supports exactly these scenarios. Numbers the use case does not define for this
+    /// actor are dropped: a peer would look for functions nobody serves.
+    #[must_use]
+    pub fn with_scenarios(mut self, scenarios: &[u32]) -> Self {
+        self.scenarios = self.defined(scenarios);
+        self
+    }
+
+    pub(super) fn defined(&self, scenarios: &[u32]) -> Vec<u32> {
+        scenarios
+            .iter()
+            .copied()
+            .filter(|number| self.descriptor.defines_scenario(*number))
+            .collect()
+    }
+}
+
 /// Builds this device's `nodeManagementUseCaseData` from the use cases each entity plays.
 ///
-/// `useCaseAvailable` is set only for client actors. The SPINE implementation guide §2.2
-/// is explicit about this: the flag exists so a *client* can say it is temporarily not
-/// running a use case, a server actor should never send it, and anything a server does
-/// send is ignored on receipt.
-pub fn use_case_data(
-    device: &LocalDevice,
-    entries: &[(Vec<u32>, u32, &UseCaseDescriptor, Vec<u32>)],
-) -> NodeManagementUseCaseData {
+/// A use case that supports no scenario is left out. `useCaseAvailable` is set for client
+/// actors only; a server actor should not send it (SPINE implementation guide §2.2).
+pub fn use_case_data(device: &LocalDevice, played: &[LocalUseCase]) -> NodeManagementUseCaseData {
     let mut information: Vec<NodeManagementUseCaseDataUseCaseInformation> = Vec::new();
 
-    for (entity, feature, descriptor, scenarios) in entries {
-        let address = device.address_of(entity, *feature);
+    for use_case in played.iter().filter(|played| !played.scenarios.is_empty()) {
+        let descriptor = use_case.descriptor;
+        let address = device.address_of(&use_case.entity, use_case.feature);
         let support = NodeManagementUseCaseDataUseCaseInformationUseCaseSupport {
             use_case_name: Some(descriptor.use_case_name()),
             use_case_version: Some(SpecificationVersion::from(descriptor.version)),
             use_case_available: matches!(descriptor.role, crate::usecases::ActorRole::Client)
-                .then_some(true),
+                .then_some(use_case.available),
             scenario_support: Some(
-                scenarios
+                use_case
+                    .scenarios
                     .iter()
                     .copied()
                     .map(UseCaseScenarioSupport)
@@ -525,7 +571,11 @@ pub struct RemoteUseCase {
     pub name: UseCaseName,
     /// The version the peer implements.
     pub version: Option<SpecificationVersion>,
-    /// Whether a client actor currently offers it. Absent means available.
+    /// Whether a client actor can act now; absent means it can.
+    ///
+    /// Means nothing for a server actor: a client SHALL ignore the flag there (SPINE
+    /// implementation guide §2.2), so this is what the peer sent and not a reason to pass
+    /// it over.
     pub available: bool,
     /// The scenarios the peer supports.
     pub scenarios: Vec<u32>,
@@ -720,10 +770,6 @@ impl RemoteDevice {
                     actor: actor.clone(),
                     name: name.clone(),
                     version: support.use_case_version.clone(),
-                    // §7.5 and implementation guide §2.2: absent means available, and a
-                    // value sent by a server actor is ignored — but the flag alone does
-                    // not say which the peer is, so it is taken at face value here and
-                    // the use-case layer decides.
                     available: support.use_case_available.unwrap_or(true),
                     scenarios: support
                         .scenario_support
@@ -939,12 +985,7 @@ mod tests {
         let device = heat_pump();
         let data = use_case_data(
             &device,
-            &[(
-                alloc::vec![1],
-                1,
-                &lpc::CONTROLLABLE_SYSTEM,
-                lpc::CONTROLLABLE_SYSTEM.required_scenarios().collect(),
-            )],
+            &[LocalUseCase::new([1], 1, &lpc::CONTROLLABLE_SYSTEM)],
         );
 
         let information = &data.use_case_information.as_ref().unwrap()[0];
@@ -980,15 +1021,7 @@ mod tests {
         device
             .add_entity(LocalEntity::new([1], EntityType::GridGuard))
             .unwrap();
-        let data = use_case_data(
-            &device,
-            &[(
-                alloc::vec![1],
-                1,
-                &lpc::ENERGY_GUARD,
-                lpc::ENERGY_GUARD.required_scenarios().collect(),
-            )],
-        );
+        let data = use_case_data(&device, &[LocalUseCase::new([1], 1, &lpc::ENERGY_GUARD)]);
         let support = &data.use_case_information.as_ref().unwrap()[0]
             .use_case_support
             .as_ref()
@@ -1003,12 +1036,7 @@ mod tests {
         remote.apply_detailed_discovery(&detailed_discovery(&device));
         remote.apply_use_case_data(&use_case_data(
             &device,
-            &[(
-                alloc::vec![1],
-                1,
-                &lpc::CONTROLLABLE_SYSTEM,
-                lpc::CONTROLLABLE_SYSTEM.required_scenarios().collect(),
-            )],
+            &[LocalUseCase::new([1], 1, &lpc::CONTROLLABLE_SYSTEM)],
         ));
 
         let use_case = remote
@@ -1039,18 +1067,8 @@ mod tests {
         let data = use_case_data(
             &device,
             &[
-                (
-                    alloc::vec![1],
-                    1,
-                    &lpc::ENERGY_GUARD,
-                    lpc::ENERGY_GUARD.required_scenarios().collect(),
-                ),
-                (
-                    alloc::vec![1],
-                    1,
-                    &lpc::ENERGY_GUARD,
-                    lpc::ENERGY_GUARD.required_scenarios().collect(),
-                ),
+                LocalUseCase::new([1], 1, &lpc::ENERGY_GUARD),
+                LocalUseCase::new([1], 1, &lpc::ENERGY_GUARD),
             ],
         );
         let information = data.use_case_information.as_ref().unwrap();

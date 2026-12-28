@@ -835,6 +835,40 @@ fn tc_ship_amdata_001_access_methods_do_not_block_data() {
     assert_eq!(link.b.phase(), Phase::DataExchange, "data is not an error");
 }
 
+/// `TC_SHIP_AMDATA_002`: while the peer takes its time over an access-methods request, its
+/// data and its own request are dealt with.
+#[test]
+fn tc_ship_amdata_002_data_is_processed_while_access_methods_are_awaited() {
+    let mut link = Link::new(Trust::VERIFIED, Trust::VERIFIED);
+    link.pump();
+    link.a.request_access_methods();
+    assert!(matches!(
+        link.a.poll_transmit(),
+        Some(ShipMessage::Control(ControlMessage::AccessMethodsRequest(
+            _
+        )))
+    ));
+
+    let data = || ShipMessage::Data(eebus::ship::DataMessage::Data(eebus::ship::Data::default()));
+    link.a.handle_message(data(), link.now).unwrap();
+    link.b.request_access_methods();
+    let request = link.b.poll_transmit().unwrap();
+    link.a.handle_message(request, link.now).unwrap();
+    link.a.handle_message(data(), link.now).unwrap();
+    let Some(ShipMessage::Control(answer @ ControlMessage::AccessMethods(_))) =
+        link.a.poll_transmit()
+    else {
+        panic!("the request is answered at once");
+    };
+
+    link.advance(Duration::from_secs(8));
+    link.events_a();
+    let late = ShipMessage::Control(answer);
+    link.a.handle_message(late, link.now).unwrap();
+    assert!(matches!(link.events_a()[..], [Event::PeerAccessMethods(_)]));
+    assert_eq!(link.a.phase(), Phase::DataExchange);
+}
+
 /// `TC_SHIP_TERM_001`: a termination is announced with a `maxTime` and confirmed.
 #[test]
 fn tc_ship_term_001_close_is_announced_and_confirmed() {

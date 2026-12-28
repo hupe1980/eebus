@@ -149,8 +149,6 @@ pub struct PairedUnit {
     pub ship_id: String,
     /// The fingerprint of the certificate it will present, from `trustPar`.
     pub fingerprint: Fingerprint,
-    /// The curve of its key, from `trustCurve`.
-    pub curve: String,
     /// Its SKI, once a connection has proved one. §10.2 makes recording it optional and
     /// explicitly not part of the authentication; it is kept so that everything else in
     /// this crate — routing, the redial schedule, a user interface — can name the unit
@@ -170,7 +168,6 @@ impl PairedUnit {
         Self {
             ship_id: request.trust_id.clone(),
             fingerprint: request.trust_par,
-            curve: request.trust_curve.clone(),
             ski: None,
             paired_at: None,
         }
@@ -180,27 +177,18 @@ impl PairedUnit {
     ///
     /// [`from_request`](Self::from_request) is the ordinary source; this is for a store
     /// restored from disk, and for a device whose pairing was configured some other way.
-    pub fn new(
-        ship_id: impl Into<String>,
-        fingerprint: Fingerprint,
-        curve: impl Into<String>,
-    ) -> Self {
+    pub fn new(ship_id: impl Into<String>, fingerprint: Fingerprint) -> Self {
         Self {
             ship_id: ship_id.into(),
             fingerprint,
-            curve: curve.into(),
             ski: None,
             paired_at: None,
         }
     }
 
-    /// The trust record of this unit under a SKI it has proved. Table 10 calls a key
-    /// admitted by a scanned QR code `commissioned`.
+    /// The trust record of this unit under a SKI it has proved.
     fn as_peer(&self, ski: Ski) -> TrustedPeer {
-        TrustedPeer::new(ski)
-            .with_ship_id(self.ship_id.clone())
-            .with_fingerprint(self.fingerprint)
-            .at_level(TrustLevel::commissioned(COMMISSIONING_TRUST))
+        proved(&self.ship_id, self.fingerprint, ski)
     }
 
     /// Records when the pairing was accepted.
@@ -209,6 +197,25 @@ impl PairedUnit {
         self.paired_at = Some(timestamp.into());
         self
     }
+}
+
+/// A node trusted by its certificate, which has not presented it yet.
+///
+/// What a control unit holds about a device it has scanned but never met: see
+/// [`TrustStore::trust_certificate`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ExpectedNode {
+    ship_id: String,
+    fingerprint: Fingerprint,
+}
+
+/// The record of a node that has proved a trusted certificate. Table 10 calls a key
+/// admitted by a scanned QR code `commissioned`.
+fn proved(ship_id: &str, fingerprint: Fingerprint, ski: Ski) -> TrustedPeer {
+    TrustedPeer::new(ski)
+        .with_ship_id(ship_id)
+        .with_fingerprint(fingerprint)
+        .at_level(TrustLevel::commissioned(COMMISSIONING_TRUST))
 }
 
 /// The peers a node is willing to exchange data with.
@@ -253,7 +260,8 @@ pub struct TrustStore {
     changed: watch::Sender<u64>,
 }
 
-/// What a store holds: peers trusted by SKI, and the one unit trusted by certificate.
+/// What a store holds: peers trusted by SKI, the one unit trusted by certificate, and the
+/// certificates nobody has presented yet.
 ///
 /// No SKI is in two records: a key names one device.
 #[derive(Debug, Default)]
@@ -261,6 +269,8 @@ struct Trusted {
     peers: Vec<TrustedPeer>,
     /// §10.3: at most one, ever.
     unit: Option<PairedUnit>,
+    /// One per SHIP ID; an entry becomes a peer when its certificate is presented.
+    expected: Vec<ExpectedNode>,
     /// Whether §12.5's one second factor of 32 has been given out since the last reset.
     pin_awarded: bool,
 }
@@ -270,8 +280,17 @@ impl Trusted {
         self.peers.iter_mut().find(|peer| peer.keys.contains(ski))
     }
 
+    /// Drops the record that holds this SKI, and what else would let the same node back in: a
+    /// certificate it is still expected to present.
     fn remove(&mut self, ski: &Ski) {
-        self.peers.retain(|peer| !peer.keys.contains(ski));
+        let Some(index) = self.peers.iter().position(|peer| peer.keys.contains(ski)) else {
+            return;
+        };
+        let peer = self.peers.remove(index);
+        self.expected.retain(|node| {
+            Some(&node.ship_id) != peer.ship_id.as_ref()
+                && Some(node.fingerprint) != peer.fingerprint
+        });
     }
 
     /// Takes a peer up: into the record that already holds its SKI, or as a new one.
@@ -299,6 +318,8 @@ struct StoredTrust {
     peers: Vec<TrustedPeer>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     unit: Option<PairedUnit>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    expected: Vec<ExpectedNode>,
     #[serde(default)]
     pin_awarded: bool,
 }
@@ -410,17 +431,107 @@ impl TrustStore {
         unit
     }
 
-    /// Whether a certificate is the paired unit's (§10.2).
+    /// Trusts a node by its SHIP ID and certificate, before it has ever connected.
+    ///
+    /// Pairing Service §4.2 step 1: what a control unit does with a scanned device before it
+    /// asks that device for trust; [`Hub::request_pairing`](super::Hub::request_pairing)
+    /// calls it. Only this certificate admits the node. When it is presented, the node gets
+    /// an ordinary record under the SKI it proved (§10.2). A second call for the same SHIP
+    /// ID replaces the first.
+    pub fn trust_certificate(&self, ship_id: impl Into<String>, fingerprint: Fingerprint) {
+        let ship_id = ship_id.into();
+        {
+            let mut trusted = self.lock();
+            trusted.expected.retain(|node| node.ship_id != ship_id);
+            trusted.expected.push(ExpectedNode {
+                ship_id,
+                fingerprint,
+            });
+        }
+        self.touch();
+    }
+
+    /// Withdraws every trust in the node with this SHIP ID: the certificate it has yet to
+    /// present, the records it was reached under, and the pairing if it is the paired unit.
+    ///
+    /// Returns the SKIs that were trusted for it.
+    pub fn forget_ship_id(&self, ship_id: &str) -> Vec<Ski> {
+        let skis = {
+            let mut trusted = self.lock();
+            trusted.expected.retain(|node| node.ship_id != ship_id);
+            let mut skis = Vec::new();
+            if let Some(unit) = trusted.unit.take_if(|unit| unit.ship_id == ship_id)
+                && let Some(ski) = unit.ski
+                && let Some(peer) = trusted.find(&ski)
+            {
+                skis.extend(peer.keys.skis());
+                trusted.remove(&ski);
+            }
+            trusted.peers.retain(|peer| {
+                let named = peer.ship_id.as_deref() == Some(ship_id);
+                if named {
+                    skis.extend(peer.keys.skis());
+                }
+                !named
+            });
+            skis
+        };
+        self.touch();
+        skis
+    }
+
+    /// Whether a certificate is trusted on its own account (§10.2): the paired unit's, or
+    /// one [`trust_certificate`](Self::trust_certificate) named that nobody has presented yet.
     pub fn is_certificate_trusted(&self, fingerprint: &Fingerprint) -> bool {
-        self.unit()
-            .is_some_and(|unit| &unit.fingerprint == fingerprint)
+        let trusted = self.lock();
+        let unit = trusted.unit.iter().map(|unit| &unit.fingerprint);
+        let expected = trusted.expected.iter().map(|node| &node.fingerprint);
+        unit.chain(expected).any(|held| held == fingerprint)
+    }
+
+    /// The certificate the node with this SHIP ID is trusted by and has yet to present. Its
+    /// SKI is unknown until then, so its SHIP ID is what it is found by (§4.1).
+    #[cfg(feature = "mdns")]
+    pub(crate) fn expected(&self, ship_id: &str) -> Option<Fingerprint> {
+        let trusted = self.lock();
+        let node = trusted.expected.iter().find(|node| node.ship_id == ship_id);
+        let unit = trusted
+            .unit
+            .as_ref()
+            .filter(|unit| unit.ski.is_none() && unit.ship_id == ship_id);
+        node.map(|node| node.fingerprint)
+            .or(unit.map(|unit| unit.fingerprint))
+    }
+
+    /// Every SKI trusted for the node with this SHIP ID.
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    pub(crate) fn skis_of(&self, ship_id: &str) -> Vec<Ski> {
+        let trusted = self.lock();
+        let named = |peer: &&TrustedPeer| peer.ship_id.as_deref() == Some(ship_id);
+        let peers = trusted.peers.iter().filter(named);
+        peers.flat_map(|peer| peer.keys.skis()).collect()
+    }
+
+    /// Whether any trust in the node with this SHIP ID is left.
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    pub(crate) fn knows(&self, ship_id: &str) -> bool {
+        let trusted = self.lock();
+        trusted.expected.iter().any(|node| node.ship_id == ship_id)
+            || trusted
+                .peers
+                .iter()
+                .any(|peer| peer.ship_id.as_deref() == Some(ship_id))
+            || trusted
+                .unit
+                .as_ref()
+                .is_some_and(|unit| unit.ship_id == ship_id)
     }
 
     /// What a peer that has just proved these two identities is trusted at, if at all.
     ///
-    /// By SKI (§12.2), or by the paired unit's certificate, which Pairing Service §10.2 says
-    /// "SHALL be seen like a successful trust in an SKI". Matching the certificate records
-    /// the SKI, so that everything keyed by SKI can name the unit.
+    /// By SKI (§12.2), or by a certificate, which Pairing Service §10.2 says "SHALL be seen
+    /// like a successful trust in an SKI". Matching the certificate records the SKI, so that
+    /// everything keyed by SKI can name the node.
     pub(crate) fn admit(&self, ski: Ski, fingerprint: &Fingerprint) -> Option<TrustLevel> {
         let mut trusted = self.lock();
         let paired = trusted
@@ -431,6 +542,17 @@ impl TrustStore {
             unit.ski = Some(ski);
             let peer = unit.as_peer(ski);
             trusted.merge(peer);
+            drop(trusted);
+            self.touch();
+            trusted = self.lock();
+        }
+        let expected = trusted
+            .expected
+            .iter()
+            .position(|node| &node.fingerprint == fingerprint);
+        if let Some(index) = expected {
+            let node = trusted.expected.remove(index);
+            trusted.merge(proved(&node.ship_id, node.fingerprint, ski));
             drop(trusted);
             self.touch();
             trusted = self.lock();
@@ -530,8 +652,13 @@ impl TrustStore {
     /// and dropping a live limitation exchange mid-reset would be its own hazard. A device
     /// that means to disconnect as well should say so through its [`Hub`](super::Hub).
     pub fn forget_all(&self) -> usize {
-        let Trusted { peers, unit, .. } = core::mem::take(&mut *self.lock());
-        let count = peers.len() + usize::from(unit.is_some());
+        let Trusted {
+            peers,
+            unit,
+            expected,
+            ..
+        } = core::mem::take(&mut *self.lock());
+        let count = peers.len() + usize::from(unit.is_some()) + expected.len();
         self.touch();
         count
     }
@@ -594,7 +721,8 @@ impl TrustStore {
 
     /// Whether nothing is trusted — a node fresh out of the box, or freshly reset.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0 && self.unit().is_none()
+        let trusted = self.lock();
+        trusted.peers.is_empty() && trusted.unit.is_none() && trusted.expected.is_empty()
     }
 
     /// Every record, in SKI order, for persisting or for showing a user.
@@ -606,17 +734,21 @@ impl TrustStore {
 
     /// The store as JSON, for writing to disk.
     ///
-    /// Both halves: the peers trusted by SKI, and the control unit trusted by
-    /// certificate. The Pairing Service §10.4 is explicit that it needs no store of its
-    /// own — "a SHIP implementation is responsible to store trust from a shippairing
-    /// request like it stores trust from classic SHIP trust mechanisms" — so this is the
-    /// one file a device writes.
+    /// All of it: the peers trusted by SKI, and the nodes trusted by certificate. The one
+    /// file a device writes, since the Pairing Service needs no store of its own (§10.4).
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(&StoredTrust {
-            peers: self.peers(),
-            unit: self.unit(),
-            pin_awarded: self.lock().pin_awarded,
-        })
+        let stored = {
+            let trusted = self.lock();
+            let mut peers = trusted.peers.clone();
+            peers.sort_by_key(TrustedPeer::ski);
+            StoredTrust {
+                peers,
+                unit: trusted.unit.clone(),
+                expected: trusted.expected.clone(),
+                pin_awarded: trusted.pin_awarded,
+            }
+        };
+        serde_json::to_string_pretty(&stored)
     }
 
     /// A store read back from [`to_json`](Self::to_json).
@@ -625,6 +757,9 @@ impl TrustStore {
         let store = Self::restored(stored.peers);
         if let Some(unit) = stored.unit {
             store.trust_unit(unit);
+        }
+        for node in stored.expected {
+            store.trust_certificate(node.ship_id, node.fingerprint);
         }
         store.lock().pin_awarded |= stored.pin_awarded;
         Ok(store)
