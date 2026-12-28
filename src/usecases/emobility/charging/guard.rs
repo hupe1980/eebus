@@ -785,7 +785,24 @@ impl OverloadGuardActor {
         if let Some((superseded, _)) = session.sent {
             engine.cancel_request(superseded);
         }
-        let request = write_entries(engine, &self.client, &target, payload, now);
+        // A car that takes whole lists only and does not answer the read is limited all the
+        // same, with as much of its list as is known: a cable over its limit cannot wait.
+        let request = write_entries(
+            engine,
+            &self.client,
+            &target,
+            payload.clone(),
+            Vec::new(),
+            now,
+        )
+        .unwrap_or_else(|_| {
+            let known = engine
+                .remote_data(&target, &Function::LoadControlLimitListData)
+                .cloned()
+                .and_then(|mut held| held.apply(payload.clone(), true).is_ok().then_some(held))
+                .unwrap_or(payload);
+            engine.write(&target, &self.client, known, false, now)
+        });
         let session = &mut self.cars[index].session;
         session.sent = Some((request, targets));
         session.applied = None;

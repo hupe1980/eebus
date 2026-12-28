@@ -24,8 +24,14 @@ allow = [
 confidence-threshold = 0.9
 
 [bans]
-multiple-versions = "allow"
+# A second version of a crate is compiled and linked beside the first, on every device.
+multiple-versions = "deny"
 wildcards = "deny"
+skip = [
+    { crate = "getrandom@0.2", reason = "`ring` 0.17" },
+    { crate = "syn@2", reason = "`asn1-rs` 0.7, at build time only" },
+    { crate = "windows-sys@0.52", reason = "`ring` 0.17, on Windows only" },
+]
 
 [sources]
 unknown-registry = "deny"

@@ -1,9 +1,9 @@
 {% extends "base.html" %}
+{% block robots %}<meta name="robots" content="noindex">{% endblock %}
 {% block content %}
 <main id="main" class="prose-wide">
   <h1>Page not found</h1>
-  <p class="lede">That URL does not exist. It may have moved while the documentation was
-     being written — nothing here is stable yet.</p>
+  <p class="lede">There is no page at this address. The documentation lists every guide.</p>
   <div class="cta">
     <a class="btn btn-primary" href="{{ get_url(path='@/docs/_index.md') | safe }}">Documentation</a>
     <a class="btn" href="{{ get_url(path='@/_index.md') | safe }}">Home</a>

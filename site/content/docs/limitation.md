@@ -399,6 +399,10 @@ use eebus::usecases::limitation::{Direction, resolve_writable_limit};
 let id = resolve_writable_limit(&descriptions, &current, Direction::Production)?;
 ```
 
+It then writes with `limit_write_data`, `limit_withdrawals` and
+[`write_entries`](@/docs/spine.md#change-one-entry-of-a-peer-s-list), which withdraw the end
+time of the limit before (§3.4.1.4) and work for a peer without partial writes too.
+
 A failed lookup returns `LimitResolutionError`. The guard reports an unusable limit as
 `GuardEvent::LimitUnavailable { device, reason }`. Surface the reason to the installer.
 If refreshed lists invalidate a previously writable limit, the guard suspends limit writes

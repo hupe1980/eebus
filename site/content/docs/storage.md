@@ -146,8 +146,8 @@ An inverter may choose `auto` on its own, and the manager leaves it there
 manager tells them apart by an active setpoint the inverter dropped; where you require none,
 require the mode again.
 
-Without an actor, `cob::setpoint_write_data` and `read_setpoint_write` build and read the
-write, and `configured_power_payload` and `read_configured_power` do so for the default and
+Without an actor, `cob::setpoint_write_data` and `setpoint_withdrawals` build the write for
+[`write_entries`](@/docs/spine.md#change-one-entry-of-a-peer-s-list), `read_setpoint_write` reads it, and `configured_power_payload` and `read_configured_power` do so for the default and
 failsafe keys.
 
 **Which setpoint `power` mode uses depends on the machine.** A *battery inverter* has only

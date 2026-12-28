@@ -33,6 +33,8 @@ struct Pair {
     inverter_events: Vec<InverterEvent>,
     /// Whether the manager's datagrams arrive.
     connected: bool,
+    /// A list the inverter's answers with get lost.
+    losing: Option<Function>,
 }
 
 fn config() -> CobConfig {
@@ -53,6 +55,10 @@ impl Pair {
     }
 
     fn taking(operations: Operations) -> Self {
+        Self::losing(operations, None)
+    }
+
+    fn losing(operations: Operations, losing: Option<Function>) -> Self {
         let now = Duration::from_secs(1);
         let mut box_device =
             LocalDevice::new("i:12345", "CEM-1", DeviceType::EnergyManagementSystem).unwrap();
@@ -114,6 +120,7 @@ impl Pair {
             cem_events: Vec::new(),
             inverter_events: Vec::new(),
             connected: true,
+            losing,
         };
         pair.discover();
         pair
@@ -144,7 +151,11 @@ impl Pair {
                 moved = true;
             }
             while let Some(datagram) = self.device.poll_transmit() {
-                if self.connected {
+                let carries = datagram.payload.iter().flat_map(|p| p.cmd.iter().flatten());
+                let lost = carries
+                    .filter_map(|cmd| cmd.data.as_ref())
+                    .any(|data| Some(Function::from(data.key())) == self.losing);
+                if self.connected && !lost {
                     self.manager
                         .handle_datagram(&over_the_wire(&datagram), self.now);
                 }
@@ -694,6 +705,36 @@ fn full_writes_in_a_row_do_not_undo_each_other() {
     pair.tick();
     pair.advance(2 * MINUTE);
     all_there(&pair);
+}
+
+/// 031-list-writes/SR-020: without the inverter's list a full write would delete the other
+/// frame, so the manager asks for the list again and writes once it has it.
+#[test]
+fn a_full_write_waits_for_the_list_it_has_to_repeat() {
+    let mut pair = Pair::losing(
+        Operations::read_write_full(),
+        Some(Function::SetpointListData),
+    );
+    pair.control(Frame::Pcc, SetpointWrite::active(-1_000));
+    pair.control(Frame::Power, SetpointWrite::active(3_000));
+    let control = pair.inverter.control();
+    assert_eq!(control.state(), CobState::PowerControl);
+    for frame in Frame::ALL {
+        let held = control.setpoint(frame).filter(|held| held.is_active);
+        assert_eq!(held, None, "{frame:?}");
+    }
+
+    pair.losing = None;
+    pair.advance(MINUTE);
+    let control = pair.inverter.control();
+    assert_eq!(
+        control.effective(),
+        EffectiveControl::Setpoint(watts(3_000))
+    );
+    assert_eq!(
+        control.setpoint(Frame::Pcc).map(|held| held.value),
+        Some(watts(-1_000))
+    );
 }
 
 /// [COB-005/1]: a setpoint that was lost on the way is written again with what is left of its

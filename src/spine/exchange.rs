@@ -17,7 +17,7 @@ use crate::model::{Cmd, CmdData, Filter, FilterSelectors};
 /// it: one filter deletes a limit's `endTime`, the next writes the new value, so a
 /// Controllable System never observes the limit without one or the other.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Exchange {
+pub(crate) struct Exchange {
     /// The delete filters, in the order the command gives them.
     pub(super) deletes: Vec<Filter>,
     /// Whether a filter asked for a partial update.
@@ -27,7 +27,7 @@ pub(super) struct Exchange {
 }
 
 impl Exchange {
-    pub(super) fn of(cmd: &Cmd) -> Self {
+    pub(crate) fn of(cmd: &Cmd) -> Self {
         let filters = || cmd.filter.iter().flatten();
         Self {
             deletes: filters().filter(|f| f.is_delete()).cloned().collect(),
@@ -87,7 +87,7 @@ impl Exchange {
     }
 
     /// The state this command turns `stored` into.
-    pub(super) fn resolve(
+    pub(crate) fn resolve(
         &self,
         stored: Option<&CmdData>,
         update: &CmdData,

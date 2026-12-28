@@ -50,8 +50,8 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use crate::model::{
-    CmdData, FeatureAddress, HvacOperationModeId, HvacOperationModeType, HvacSystemFunctionType,
-    MsgCounter, ScopeType, SetpointId,
+    CmdData, FeatureAddress, Function, HvacOperationModeId, HvacOperationModeType,
+    HvacSystemFunctionType, MsgCounter, ScopeType, SetpointId,
 };
 use crate::spine::{Engine, SpineEvent};
 use crate::usecases::UnitId;
@@ -469,7 +469,8 @@ impl HvacApplianceActor {
                 .ok_or(ModeRefused::FunctionUnknown)?;
             (unit.hvac.clone(), tracked.reader.set_mode_named(mode)?)
         };
-        Ok(self.send(engine, &feature, write, now))
+        self.send(engine, &feature, write, now)
+            .ok_or(ModeRefused::ListNotRead)
     }
 
     /// Starts a system function's overrun — the one-time hot water loading ([CDSF-002]).
@@ -517,7 +518,8 @@ impl HvacApplianceActor {
             };
             (unit.hvac.clone(), write)
         };
-        Ok(self.send(engine, &feature, write, now))
+        self.send(engine, &feature, write, now)
+            .ok_or(ModeRefused::ListNotRead)
     }
 
     /// Sets the temperature the appliance is **currently reading** for a system function.
@@ -552,7 +554,8 @@ impl HvacApplianceActor {
             let feature = unit.setpoint.clone().ok_or(WriteRefused::UnknownSetpoint)?;
             (feature, setpoints.write_current(degrees, &tracked.reader)?)
         };
-        Ok(self.send(engine, &feature, write, now))
+        self.send(engine, &feature, write, now)
+            .ok_or(WriteRefused::ListNotRead)
     }
 
     /// Sets one named setpoint, checked against the mode the appliance is in.
@@ -582,7 +585,8 @@ impl HvacApplianceActor {
                 setpoints.write_effective(setpoint, degrees, &tracked.reader)?,
             )
         };
-        Ok(self.send(engine, &feature, write, now))
+        self.send(engine, &feature, write, now)
+            .ok_or(WriteRefused::ListNotRead)
     }
 
     /// Sets one setpoint **without** asking whether the current mode reads it.
@@ -607,19 +611,28 @@ impl HvacApplianceActor {
             let feature = unit.setpoint.clone().ok_or(WriteRefused::UnknownSetpoint)?;
             (feature, setpoints.write(setpoint, degrees)?)
         };
-        Ok(self.send(engine, &feature, write, now))
+        self.send(engine, &feature, write, now)
+            .ok_or(WriteRefused::ListNotRead)
     }
 
     /// Writes one entry of a list that carries every system function or setpoint the
     /// appliance has, leaving the others. Unbound, like every write in this family.
+    ///
+    /// Sends nothing where the appliance takes whole lists only and the list is not known in
+    /// full, but reads it.
     fn send(
         &self,
         engine: &mut Engine,
         feature: &FeatureAddress,
         write: CmdData,
         now: Duration,
-    ) -> MsgCounter {
-        write_entries(engine, &self.client, feature, write, now)
+    ) -> Option<MsgCounter> {
+        let function = Function::from(write.key());
+        let sent = write_entries(engine, &self.client, feature, write, Vec::new(), now);
+        if sent.is_err() {
+            engine.read(feature, &self.client, function, now);
+        }
+        sent.ok()
     }
 
     // ---- what arrives -------------------------------------------------------------------

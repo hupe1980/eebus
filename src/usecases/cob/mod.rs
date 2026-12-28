@@ -104,16 +104,19 @@ pub use inverter::{InverterActor, InverterEvent, InverterFeatures};
 
 use alloc::string::ToString;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::time::Duration;
 
+use crate::codec::ElementTag;
 use crate::model::{
     CmdData, DeviceConfigurationKeyId, DeviceConfigurationKeyName, DeviceConfigurationKeyValueData,
     DeviceConfigurationKeyValueDescriptionData, DeviceConfigurationKeyValueDescriptionListData,
     DeviceConfigurationKeyValueListData, DeviceConfigurationKeyValueType,
-    DeviceConfigurationKeyValueValue, EntityType, ErrorNumber, FeatureType, Function, IntoScaled,
-    Role, ScaledNumber, ScopeType, SetpointConstraintsData, SetpointConstraintsListData,
-    SetpointData, SetpointDescriptionData, SetpointDescriptionListData, SetpointId,
-    SetpointListData, SetpointType, UnitOfMeasurement,
+    DeviceConfigurationKeyValueValue, EntityType, ErrorNumber, FeatureType, Filter, FilterElements,
+    FilterSelectors, Function, IntoScaled, Role, ScaledNumber, ScopeType, SetpointConstraintsData,
+    SetpointConstraintsListData, SetpointData, SetpointDataElements, SetpointDescriptionData,
+    SetpointDescriptionListData, SetpointId, SetpointListData, SetpointListDataSelectors,
+    SetpointType, TimePeriodElements, UnitOfMeasurement,
 };
 use crate::spine::{LocalFeature, Operations};
 use crate::usecases::descriptor::{ActorRole, FunctionUse, Scenario, Support, UseCaseDescriptor};
@@ -1376,8 +1379,8 @@ pub fn read_setpoint_write(data: &CmdData, id: SetpointId) -> Option<SetpointWri
 /// numbers its setpoints the way this crate does. The duration goes out as a relative
 /// `endTime` ([COB-005/1]).
 ///
-/// Send it with [`write_entries`](crate::usecases::write_entries), which leaves the other
-/// setpoint standing on an inverter that takes full writes only.
+/// Send it with [`write_entries`](crate::usecases::write_entries), together with the
+/// [`setpoint_withdrawals`]. [`CemActor`] does all of this.
 ///
 /// ```
 /// use core::time::Duration;
@@ -1398,6 +1401,30 @@ pub fn setpoint_write_data(write: &SetpointWrite, id: SetpointId) -> CmdData {
             ..Default::default()
         }]),
     })
+}
+
+/// What a write of `write` has to withdraw: the old `endTime`, where `write` has no duration
+/// (§3.4.1.4). An element left out of a partial write is unchanged, so the duration of the
+/// setpoint before would end this one.
+pub fn setpoint_withdrawals(write: &SetpointWrite, id: SetpointId) -> Vec<Filter> {
+    if write.duration.is_some() {
+        return Vec::new();
+    }
+    vec![
+        Filter::delete()
+            .select(FilterSelectors::SetpointListDataSelectors(
+                SetpointListDataSelectors {
+                    setpoint_id: Some(id),
+                },
+            ))
+            .covering(FilterElements::SetpointDataElements(SetpointDataElements {
+                time_period: Some(TimePeriodElements {
+                    end_time: Some(ElementTag),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+    ]
 }
 
 /// A duration as the relative `endTime` it crosses the wire as ([COB-005/1]).

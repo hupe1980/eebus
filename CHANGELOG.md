@@ -4,6 +4,35 @@ Notable changes to `eebus`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/), with the usual pre-1.0 caveat that a minor bump may break.
 
+## [0.22.0] — 2026-12-28
+
+### Added
+
+- **`write_entries` withdraws elements as well.** One call replaces a timed limit with an
+  open-ended one, on peers with and without partial writes.
+- `limitation::limit_write_data` and `limit_withdrawals`, and `cob::setpoint_withdrawals`: the
+  payload of a write and what it has to withdraw (§3.4.1.4).
+- CI fails when a second version of a crate enters the dependency tree.
+
+### Changed
+
+- **Breaking:**
+
+  | | 0.21 | 0.22 |
+  |---|---|---|
+  | `usecases::write_entries` | `(engine, client, target, data, now) -> MsgCounter` | `(engine, client, target, data, withdraw, now) -> Result<MsgCounter, WriteError>` |
+  | `hvac::WriteRefused`, `hvac::ModeRefused` | | new variant `ListNotRead` |
+
+- RustCrypto moves to one generation: `sha1` and `sha2` 0.11, `hmac` 0.13, `aes` 0.9 and `cbc`
+  0.2. No RustCrypto crate is compiled twice.
+
+### Fixed
+
+- A write to a peer that takes whole lists only deleted entries when the list had been read in
+  part or not at all. `write_entries` now returns `WriteError::ListNotRead`, and `cob::CemActor`
+  and `HvacApplianceActor` read the list. `OverloadGuardActor` waits ten seconds for it and then
+  writes: a cable over its limit cannot wait longer.
+
 ## [0.21.0] — 2026-12-28
 
 ### Added

@@ -6,39 +6,89 @@
 //!   cases can share the one feature their specifications give them.
 //! * `Presence` says when a followed unit has gone and when it is back.
 
+use alloc::vec::Vec;
 use core::time::Duration;
 
-use crate::model::{CmdData, FeatureAddress, Function, MsgCounter, NetworkManagementStateChange};
+use crate::model::{
+    Cmd, CmdData, FeatureAddress, Filter, Function, MsgCounter, NetworkManagementStateChange,
+};
+use crate::spine::exchange::Exchange;
 use crate::spine::{Engine, SpineEvent};
 use crate::usecases::UnitId;
 
+/// Why [`write_entries`] sent nothing.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WriteError {
+    /// The peer takes whole lists only, and this function has not been read in full since it
+    /// connected. A write would delete the entries nobody here has seen: read the function,
+    /// and write once the reply is in.
+    #[error("the peer takes whole lists only, and its {0} has not been read in full")]
+    ListNotRead(Function),
+    /// This function has no entries to merge, or no element to withdraw that way.
+    #[error("{0} cannot be changed entry by entry")]
+    NotRestrictable(Function),
+}
+
 /// Writes the entries `data` names into a peer's list, leaving every other entry as it is.
 ///
-/// A partial write where the peer accepts one. A peer whose detailed discovery offers
-/// `write` without `partial` (the Porsche Mobile Charger Connect does) takes a **full**
-/// write only, and a full write replaces the list: an entry left out is an entry deleted.
-/// Such a peer is sent its own list back, as last read or notified, with `data` merged in.
-/// Read the list before the first write; with nothing read yet the write carries `data`
-/// alone.
+/// `withdraw` lists what to remove in the same write, each a [`Filter::delete`]: an element
+/// left out of `data` stays as it was, so leaving an `endTime` out does not end it.
+/// [`limit_withdrawals`](crate::usecases::limitation::limit_withdrawals) and
+/// [`setpoint_withdrawals`](crate::usecases::cob::setpoint_withdrawals) build it.
 ///
-/// A feature that declares no operations at all is taken to accept a partial write.
+/// The peer's detailed discovery decides how it is sent:
+///
+/// * A peer that takes partial writes gets the entries and the filters in one command. So
+///   does one that declares no operations at all.
+/// * A peer that offers `write` without `partial` (the Porsche Mobile Charger Connect does)
+///   replaces its list with what it is sent. It gets its own list back, as last read or
+///   notified, with the same changes made. A remaining duration in another entry goes back as
+///   it was last reported.
+///
+/// ```
+/// # use core::time::Duration;
+/// # use eebus::model::{FeatureAddress, LoadControlLimitId};
+/// # use eebus::spine::Engine;
+/// use eebus::usecases::limitation::{self, Direction, LimitWrite};
+/// use eebus::usecases::{WriteError, write_entries};
+///
+/// # fn example(
+/// #     engine: &mut Engine, client: &FeatureAddress, target: &FeatureAddress,
+/// #     id: LoadControlLimitId, now: Duration,
+/// # ) -> Result<(), WriteError> {
+/// // Until further notice: whatever end time the last limit had is withdrawn.
+/// let limit = LimitWrite::active(4_200);
+/// let data = limitation::limit_write_data(&limit, id, Direction::Consumption);
+/// let withdraw = limitation::limit_withdrawals(&limit, id);
+/// let request = write_entries(engine, client, target, data, withdraw, now)?;
+/// # Ok(())
+/// # }
+/// ```
 pub fn write_entries(
     engine: &mut Engine,
     client: &FeatureAddress,
     target: &FeatureAddress,
     data: CmdData,
+    mut withdraw: Vec<Filter>,
     now: Duration,
-) -> MsgCounter {
+) -> Result<MsgCounter, WriteError> {
     let function = Function::from(data.key());
+    withdraw.push(Filter::partial());
     if accepts_partial_write(engine, target, &function) {
-        return engine.write(target, client, data, true, now);
+        return Ok(engine.write_filtered(target, client, data, withdraw, now));
     }
-    let whole = engine
-        .remote_data(target, &function)
-        .cloned()
-        .and_then(|mut held| held.apply(data.clone(), true).is_ok().then_some(held))
-        .unwrap_or(data);
-    engine.write(target, client, whole, false, now)
+    let Some(held) = engine.complete_remote_data(target, &function) else {
+        return Err(WriteError::ListNotRead(function));
+    };
+    let cmd = Cmd {
+        filter: Some(withdraw),
+        ..Cmd::default()
+    };
+    let whole = Exchange::of(&cmd)
+        .resolve(Some(held), &data)
+        .map_err(|_| WriteError::NotRestrictable(function))?;
+    Ok(engine.write(target, client, whole, false, now))
 }
 
 /// Whether a peer's feature takes a partial write of `function`.
