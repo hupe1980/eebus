@@ -67,7 +67,8 @@ Everything above reads; COB writes. It has the same safety shape as the
 Minimum between two and twenty-four hours, and a state machine that fails *towards* a
 known-safe number rather than towards the last thing it was told.
 
-A manager may control a battery in either of two frames:
+A manager may control a battery in either of two frames. On the state machine,
+`BatteryControl`:
 
 ```rust
 use eebus::usecases::cob::{ControlMode, Frame, SetpointWrite};
@@ -103,23 +104,51 @@ is on [one page](@/docs/sign-conventions.md).
 `SetpointWrite::active` takes whole watts, a `ScaledNumber` or an `f64` (kept to a
 milliwatt). `ScaledNumber::to_i64()` returns whole watts without float arithmetic.
 
-**The manager uses the same types.** `cob::setpoint_write_data` builds the CEM's write, and
-`read_setpoint_write` recovers it unchanged. `configured_power_payload` and
-`read_configured_power` do the same for the default and failsafe keys.
+### Both sides on an engine
+
+`InverterActor` publishes the inverter, answers the manager's writes and watches its
+heartbeat:
 
 ```rust
-use eebus::usecases::cob::{self, SetpointWrite};
-use eebus::usecases::write_entries;
+let mut inverter = InverterActor::install(features, config, &mut engine, now);
 
-// The CEM: discharge at 2.5 kW for fifteen minutes, against the inverter's own setpoint id.
-let write = SetpointWrite::active_for(-2_500, fifteen_minutes);
-let payload = cob::setpoint_write_data(&write, inverter_setpoint_id);
-write_entries(&mut engine, &cem_client, &inverter_setpoint_feature, payload, now);
+for event in inverter.handle_event(&mut engine, &spine_event, now) {
+    if let InverterEvent::Decided { .. } = event {
+        store(inverter.control().config());     // §2.6.4.1: kept over a restart
+    }
+}
+drive_battery(inverter.control().effective());
 ```
 
-`usecases::write_entries` sends the entry alone where the peer takes partial writes, and
-otherwise the peer's whole list with this entry changed: a full write replaces the list, so the
-other frame's setpoint would be lost.
+One manager controls an inverter: it holds the bindings on both features, and only its
+heartbeat counts. A write is applied whole or not at all. One outside the constraints, or for
+the mode `auto`, is refused. `handle_event_with` also asks your code whether the machine can
+follow.
+
+`CemActor` finds the inverters, binds, reads what they offer, and writes:
+
+```rust
+for peer in cob::locate_all(engine.peer(&device).unwrap()) {
+    cem.attach(&mut engine, peer, now);
+}
+// Discharge at 2.5 kW for a quarter of an hour.
+cem.control(&mut engine, &unit, Frame::Power, SetpointWrite::active_for(-2_500, quarter), now)?;
+cem.require(&mut engine, &unit, Change::Failsafe(Frame::Power, ScaledNumber::whole(0)), now)?;
+```
+
+A requirement stands: it is written once the inverter can take it, after a heartbeat, and
+again after a reconnection or a failsafe. What goes unanswered is written anew with the
+duration that is left. `CemEvent` reports each answer. `bounds_of` gives the range the
+inverter accepts.
+
+An inverter may choose `auto` on its own, and the manager leaves it there
+(`CemEvent::ModeChanged`). A failsafe that only the inverter noticed ends in `auto` too. The
+manager tells them apart by an active setpoint the inverter dropped; where you require none,
+require the mode again.
+
+Without an actor, `cob::setpoint_write_data` and `read_setpoint_write` build and read the
+write, and `configured_power_payload` and `read_configured_power` do so for the default and
+failsafe keys.
 
 **Which setpoint `power` mode uses depends on the machine.** A *battery inverter* has only
 an AC side, so [COB-011] sets AC power. A *hybrid inverter* also has PV strings on its DC

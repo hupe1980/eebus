@@ -28,6 +28,8 @@ use crate::model::{
 };
 use crate::spine::{Engine, HeartbeatProducer, LocalFeature, Operations, SpineEvent};
 
+use crate::usecases::partner::{Partner, PartnerEvent};
+
 use super::audit::{AuditLog, LimitRecord};
 use super::state::{
     ControllableSystem, LimitWrite, LimitationState, LocalDecision, NackReason, WriteOutcome,
@@ -762,21 +764,11 @@ pub struct ControllableSystemActor {
     load_control: FeatureAddress,
     device_configuration: FeatureAddress,
     device_diagnosis: FeatureAddress,
-    /// The client-role `DeviceDiagnosis` this system subscribes to the guard's heartbeat
-    /// from (SPINE §5.3.6: a subscription runs client → server).
-    device_diagnosis_client: FeatureAddress,
     /// Where scenario 4's constraints are served from, for a device that publishes them.
     electrical_connection: Option<FeatureAddress>,
     heartbeat: HeartbeatProducer,
-    /// The Energy Guard entities holding each of the two bindings (§3.8).
-    bound_load_control: Option<FeatureAddress>,
-    bound_configuration: Option<FeatureAddress>,
-    guard: Option<FeatureAddress>,
-    /// The identified guard's heartbeat feature, and whether it has been subscribed to.
-    guard_diagnosis: Option<FeatureAddress>,
-    subscribed: bool,
-    /// Whether the guard's own discovery has been asked for, so it is asked once.
-    guard_discovery_asked: bool,
+    /// The Energy Guard: who holds both bindings, and whose heartbeat counts (§3.8).
+    guard: Partner,
     audit: AuditLog,
 }
 
@@ -975,18 +967,15 @@ impl ControllableSystemActor {
         ControllableSystemBuilder {
             actor: Self {
                 systems: Systems::default(),
+                guard: Partner::new(
+                    [load_control.clone(), device_configuration.clone()],
+                    device_diagnosis_client,
+                ),
                 load_control,
                 device_configuration,
                 device_diagnosis,
-                device_diagnosis_client,
                 electrical_connection: None,
                 heartbeat: HeartbeatProducer::new(Duration::ZERO),
-                bound_load_control: None,
-                bound_configuration: None,
-                guard: None,
-                guard_diagnosis: None,
-                subscribed: false,
-                guard_discovery_asked: false,
                 audit: AuditLog::new(),
             },
         }
@@ -1026,7 +1015,7 @@ impl ControllableSystemActor {
 
     /// The Energy Guard entity in control, once its bindings have settled (§3.8).
     pub fn guard(&self) -> Option<&FeatureAddress> {
-        self.guard.as_ref()
+        self.guard.client()
     }
 
     /// Publishes the descriptions and current values this actor serves, and notifies
@@ -1236,75 +1225,6 @@ impl ControllableSystemActor {
         decide: impl FnMut(Direction, &LimitWrite) -> LocalDecision,
     ) -> Vec<CsEvent> {
         match event {
-            SpineEvent::DataNotified {
-                feature, resolved, ..
-            }
-            | SpineEvent::ReplyReceived {
-                feature, resolved, ..
-            } => {
-                // A heartbeat from the Energy Guard is what keeps the failsafe at bay —
-                // from *the* Energy Guard, the one whose `DeviceDiagnosis` this system
-                // subscribed to once its bindings settled (§3.8). Any other peer on the
-                // network can notify a heartbeat too, and one that counted would keep the
-                // failsafe at bay on the word of a device that is not in control.
-                //
-                // `resolved`, not `data`: a notification may be partial, and a heartbeat
-                // that carries only its counter still has the timeout the peer announced.
-                let from_the_guard = self
-                    .guard_diagnosis
-                    .as_ref()
-                    .is_some_and(|guard| crate::spine::same_feature(guard, feature));
-                if !from_the_guard || read_heartbeat(resolved).is_none() {
-                    return Vec::new();
-                }
-                let events = self.advance(now);
-                for (_, system) in self.systems.iter_mut() {
-                    system.on_heartbeat(now);
-                }
-                if !events.is_empty() {
-                    self.publish(engine, now);
-                }
-                events
-            }
-            SpineEvent::BindingGranted { client, server } => {
-                let event = self.on_binding(client, server);
-                self.follow_the_guards_heartbeat(engine, now);
-                event.into_iter().collect()
-            }
-            SpineEvent::DiscoveryUpdated { .. } => {
-                // The Energy Guard's own features arrived; §3.8's subscription can now
-                // be addressed.
-                self.follow_the_guards_heartbeat(engine, now);
-                Vec::new()
-            }
-            SpineEvent::BindingReleased { client, server } => {
-                let binding = if crate::spine::same_feature(server, &self.load_control) {
-                    &mut self.bound_load_control
-                } else if crate::spine::same_feature(server, &self.device_configuration) {
-                    &mut self.bound_configuration
-                } else {
-                    return Vec::new();
-                };
-                if binding
-                    .as_ref()
-                    .is_some_and(|bound| crate::spine::same_feature(bound, client))
-                {
-                    *binding = None;
-                    self.forget_guard();
-                }
-                Vec::new()
-            }
-            SpineEvent::PeerRemoved { device } => {
-                for binding in [&mut self.bound_load_control, &mut self.bound_configuration] {
-                    if binding.as_ref().and_then(|client| client.device.as_ref()) == Some(device) {
-                        *binding = None;
-                    }
-                }
-                if self.guard.as_ref().and_then(|guard| guard.device.as_ref()) == Some(device) {
-                    self.forget_guard();
-                }
-                Vec::new()
-            }
             // The engine may have timed out or disconnected a peer while the event
             // was queued. Only a live request may change the appliance or its audit.
             SpineEvent::WriteRequested(write) if !engine.can_answer_write(write.token, now) => {
@@ -1322,88 +1242,20 @@ impl ControllableSystemActor {
                 self.publish(engine, now);
                 events
             }
-            _ => Vec::new(),
-        }
-    }
-
-    fn forget_guard(&mut self) {
-        self.guard = None;
-        self.guard_diagnosis = None;
-        self.subscribed = false;
-        self.guard_discovery_asked = false;
-    }
-
-    /// §3.8: the Energy Guard entity is the one that binds both features.
-    fn on_binding(&mut self, client: &FeatureAddress, server: &FeatureAddress) -> Option<CsEvent> {
-        if server == &self.load_control {
-            self.bound_load_control = Some(client.clone());
-        } else if server == &self.device_configuration {
-            self.bound_configuration = Some(client.clone());
-        } else {
-            return None;
-        }
-
-        let (Some(a), Some(b)) = (&self.bound_load_control, &self.bound_configuration) else {
-            return None;
-        };
-        // The engine's binding lock already refuses a second entity, so reaching here
-        // with two different ones is not possible; the check documents the rule and
-        // costs nothing.
-        if !crate::spine::same_entity(a, b) || self.guard.is_some() {
-            return None;
-        }
-        self.guard = Some(a.clone());
-        Some(CsEvent::GuardIdentified { guard: a.clone() })
-    }
-
-    /// §3.8 step 4: once one entity holds both bindings, subscribe to *its* heartbeat.
-    ///
-    /// Not before. An energy manager may expose several `CEM` entities and only one of
-    /// them is in control; subscribing to the wrong one's heartbeat would keep the
-    /// failsafe at bay on the word of an entity that is not the one writing limits.
-    fn follow_the_guards_heartbeat(&mut self, engine: &mut Engine, now: Duration) {
-        if self.subscribed {
-            return;
-        }
-        let Some(guard) = self.guard.clone() else {
-            return;
-        };
-        let Some(device) = guard.device.clone() else {
-            return;
-        };
-
-        let entity = crate::spine::entity_path(&guard);
-        let diagnosis = engine
-            .peer(&device)
-            .and_then(|remote| remote.entity(&entity))
-            .and_then(|entity| entity.feature(&FeatureType::DeviceDiagnosis, Role::Server))
-            .map(|feature| feature.address.clone());
-
-        match diagnosis {
-            Some(diagnosis) => {
-                // From the *client* feature: SPINE §5.3.6 runs a subscription client →
-                // server, and `spine-go` refuses one whose near end is a server feature.
-                let local = self.device_diagnosis_client.clone();
-                engine.request_subscription(&local, &diagnosis, now);
-                self.guard_diagnosis = Some(diagnosis);
-                self.subscribed = true;
-            }
-            None if !self.guard_discovery_asked => {
-                // Ask who it is; the answer brings us back here through
-                // `SpineEvent::DiscoveryUpdated`. Asked once: an Energy Guard that
-                // serves no `DeviceDiagnosis` will not grow one, and re-reading on every
-                // discovery update would answer its own reply forever.
-                self.guard_discovery_asked = true;
-                let source = crate::spine::node_management(engine.device().address());
-                let destination = crate::spine::node_management(&device);
-                engine.read(
-                    &destination,
-                    &source,
-                    Function::NodeManagementDetailedDiscoveryData,
-                    now,
-                );
-            }
-            None => {}
+            _ => match self.guard.handle_event(engine, event, now) {
+                Some(PartnerEvent::Identified(guard)) => vec![CsEvent::GuardIdentified { guard }],
+                Some(PartnerEvent::Heartbeat) => {
+                    let events = self.advance(now);
+                    for (_, system) in self.systems.iter_mut() {
+                        system.on_heartbeat(now);
+                    }
+                    if !events.is_empty() {
+                        self.publish(engine, now);
+                    }
+                    events
+                }
+                None => Vec::new(),
+            },
         }
     }
 
@@ -1658,7 +1510,7 @@ impl crate::usecases::signals::Signals for ControllableSystemActor {
         use alloc::borrow::Cow;
         use alloc::format;
 
-        let guard = match self.guard.as_ref() {
+        let guard = match self.guard.client() {
             Some(guard) => SignalValue::Text(Cow::Owned(format!(
                 "{} entity {:?} feature {}",
                 guard

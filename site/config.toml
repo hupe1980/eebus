@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/eebus"
 title = "eebus"
-description = "EEBUS in Rust: SHIP, SPINE and 28 use cases, for heat pumps, wallboxes, inverters, energy managers and § 14a EnWG control boxes (Steuerbox)."
+description = "EEBUS in Rust: SHIP, SPINE and 28 use cases, for heat pumps, wallboxes, inverters, batteries, energy managers and § 14a EnWG control boxes (Steuerbox)."
 default_language = "en"
 compile_sass = true
 build_search_index = true

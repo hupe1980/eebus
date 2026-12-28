@@ -38,7 +38,9 @@ use super::address::{
 };
 use super::counter::MsgCounterSource;
 use super::device::{DeviceError, LocalDevice, LocalEntity, WriteApproval};
-use super::discovery::{RemoteDevice, SPINE_VERSION, detailed_discovery, use_case_data};
+use super::discovery::{
+    LocalUseCase, RemoteDevice, SPINE_VERSION, detailed_discovery, use_case_data,
+};
 use super::exchange::Exchange;
 use super::relations::{BindingPolicy, Relation, Relations, within};
 use crate::usecases::UseCaseDescriptor;
@@ -375,12 +377,13 @@ fn mark_removed(data: &mut crate::model::NodeManagementDetailedDiscoveryData) {
 /// > If a peer is considered unresponsive (timeout), the device SHOULD implement a
 /// > staggered retry mechanism rather than immediately dropping the connection.
 ///
-/// These are the guide's own delays, and they are delays *before* each retry rather than
-/// response deadlines: an answer is awaited for the peer's `maxResponseDelay` (§5.2.5.3)
-/// first. A request therefore lives a little over twenty minutes before
-/// [`SpineEvent::RequestTimedOut`] gives up on it.
+/// These are delays *before* each retry rather than response deadlines: an answer is awaited
+/// for the peer's `maxResponseDelay` (§5.2.5.3) first, ten seconds unless it says otherwise.
+/// The first retry therefore goes out thirty seconds after the request, as the guide has it
+/// and `TC_SPINE_DDISC_002` measures it, and [`SpineEvent::RequestTimedOut`] gives up after a
+/// little over twenty minutes.
 pub const RETRY_SCHEDULE: [Duration; 3] = [
-    Duration::from_secs(30),
+    Duration::from_secs(20),
     Duration::from_secs(5 * 60),
     Duration::from_secs(15 * 60),
 ];
@@ -515,7 +518,7 @@ pub const MAX_DEFERRED_WRITES: usize = 16;
 pub struct Engine {
     device: LocalDevice,
     relations: Relations,
-    use_cases: Vec<(Vec<u32>, u32, &'static UseCaseDescriptor, Vec<u32>)>,
+    use_cases: Vec<LocalUseCase>,
     counters: MsgCounterSource,
     peers: Vec<Peer>,
     outbox: VecDeque<Datagram>,
@@ -550,15 +553,16 @@ impl Engine {
     /// device that implements optional scenarios too has to say so — see
     /// [`add_use_case_scenarios`](Self::add_use_case_scenarios) — because a peer decides
     /// what to ask for from this list, and will not look for what is not in it.
+    ///
+    /// Subscribers are told, so an entity added while peers are connected can be given its use
+    /// cases afterwards. [`set_scenarios`](Self::set_scenarios) changes one that is declared.
     pub fn add_use_case(
         &mut self,
         entity: impl Into<Vec<u32>>,
         feature: u32,
         descriptor: &'static UseCaseDescriptor,
     ) {
-        let scenarios = descriptor.required_scenarios().collect();
-        self.use_cases
-            .push((entity.into(), feature, descriptor, scenarios));
+        self.declare(LocalUseCase::new(entity, feature, descriptor));
     }
 
     /// Declares that an entity plays a use case, implementing exactly these scenarios.
@@ -573,13 +577,93 @@ impl Engine {
         descriptor: &'static UseCaseDescriptor,
         scenarios: &[u32],
     ) {
-        let scenarios = scenarios
-            .iter()
-            .copied()
-            .filter(|s| descriptor.defines_scenario(*s))
-            .collect();
-        self.use_cases
-            .push((entity.into(), feature, descriptor, scenarios));
+        self.declare(LocalUseCase::new(entity, feature, descriptor).with_scenarios(scenarios));
+    }
+
+    fn declare(&mut self, use_case: LocalUseCase) {
+        self.use_cases.push(use_case);
+        // A notification awaits no answer, so no deadline is reckoned from the time.
+        self.notify_use_cases(Duration::ZERO);
+    }
+
+    /// The use cases this device's entities play, including the ones withdrawn for now.
+    pub fn use_cases(&self) -> &[LocalUseCase] {
+        &self.use_cases
+    }
+
+    /// Changes the scenarios an entity supports for a use case while peers are connected,
+    /// and tells subscribers (§7.5.4).
+    ///
+    /// With no scenarios the use case is withdrawn: peers no longer see it, the entity and
+    /// its data stay, and a later call resumes it. Returns whether anything changed; an
+    /// unchanged list notifies nobody, and neither does a use case the entity was never
+    /// declared to play.
+    ///
+    /// ```
+    /// # use core::time::Duration;
+    /// # use eebus::prelude::*;
+    /// # use eebus::usecases::lpc;
+    /// # let mut device = LocalDevice::new("i:46925", "HeatPump-1", DeviceType::HeatGenerationSystem)?;
+    /// # device.add_entity(LocalEntity::new([1], EntityType::HeatPumpAppliance))?;
+    /// # let mut engine = Engine::new(device);
+    /// # let now = Duration::ZERO;
+    /// engine.add_use_case([1], 1, &lpc::CONTROLLABLE_SYSTEM);
+    ///
+    /// assert!(engine.set_scenarios(&[1], &lpc::CONTROLLABLE_SYSTEM, &[], now));
+    /// assert!(engine.set_scenarios(&[1], &lpc::CONTROLLABLE_SYSTEM, &[1, 2, 3, 4], now));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn set_scenarios(
+        &mut self,
+        entity: &[u32],
+        descriptor: &'static UseCaseDescriptor,
+        scenarios: &[u32],
+        now: Duration,
+    ) -> bool {
+        self.change_use_case(entity, descriptor, now, |use_case| {
+            use_case.scenarios = use_case.defined(scenarios);
+        })
+    }
+
+    /// States whether a client actor can act now, and tells subscribers.
+    ///
+    /// Sent as `useCaseAvailable`. Only a client actor has it (SPINE implementation guide
+    /// §2.2): for a server actor nothing changes, and
+    /// [`set_scenarios`](Self::set_scenarios) is the call. Returns whether anything changed.
+    pub fn set_available(
+        &mut self,
+        entity: &[u32],
+        descriptor: &'static UseCaseDescriptor,
+        available: bool,
+        now: Duration,
+    ) -> bool {
+        matches!(descriptor.role, crate::usecases::ActorRole::Client)
+            && self.change_use_case(entity, descriptor, now, |use_case| {
+                use_case.available = available;
+            })
+    }
+
+    fn change_use_case(
+        &mut self,
+        entity: &[u32],
+        descriptor: &UseCaseDescriptor,
+        now: Duration,
+        change: impl Fn(&mut LocalUseCase),
+    ) -> bool {
+        let mut changed = false;
+        for use_case in self.use_cases.iter_mut().filter(|played| {
+            played.entity == entity
+                && played.descriptor.name == descriptor.name
+                && played.descriptor.actor == descriptor.actor
+        }) {
+            let before = use_case.clone();
+            change(use_case);
+            changed |= *use_case != before;
+        }
+        if changed {
+            self.notify_use_cases(now);
+        }
+        changed
     }
 
     /// The local device.
@@ -664,9 +748,11 @@ impl Engine {
         }
         let announced = self.use_cases.len();
         self.use_cases
-            .retain(|(entity, feature, ..)| entity != address || !removed.contains(feature));
+            .retain(|played| played.entity != address || !removed.contains(&played.feature));
         self.notify_discovery_change(data, now);
-        self.notify_use_case_change(announced, now);
+        if self.use_cases.len() != announced {
+            self.notify_use_cases(now);
+        }
         Ok(result)
     }
 
@@ -731,20 +817,20 @@ impl Engine {
         });
         let announced = self.use_cases.len();
         self.use_cases
-            .retain(|(entity, ..)| !entity.starts_with(address));
+            .retain(|played| !played.entity.starts_with(address));
 
         let data = super::discovery::entities_removed(&removed);
         self.notify_discovery_change(data, now);
-        self.notify_use_case_change(announced, now);
+        if self.use_cases.len() != announced {
+            self.notify_use_cases(now);
+        }
         Ok(removed)
     }
 
-    /// Re-sends the use cases this device plays, if there are no longer `announced` of them.
-    fn notify_use_case_change(&mut self, announced: usize, now: Duration) {
-        if self.use_cases.len() != announced {
-            let source = node_management(self.device.address());
-            self.notify(&source, &Function::NodeManagementUseCaseData, now);
-        }
+    /// Re-sends the use cases this device plays, whole: a partial update can only add.
+    fn notify_use_cases(&mut self, now: Duration) {
+        let source = node_management(self.device.address());
+        self.notify(&source, &Function::NodeManagementUseCaseData, now);
     }
 
     /// Sends one §7.1.5 change to every subscriber of the primary NodeManagement feature.
@@ -845,6 +931,15 @@ impl Engine {
         if let Some(index) = self.pending.iter().position(|p| p.request == request) {
             let pending = self.pending.remove(index);
             self.discard_transmissions(&pending);
+        }
+    }
+
+    /// Has a request end with [`SpineEvent::RequestTimedOut`] after its first response
+    /// deadline. For an actor whose message is out of date by the time of a retry, and which
+    /// therefore writes it anew on the same [`RETRY_SCHEDULE`].
+    pub(crate) fn expect_first_answer(&mut self, request: MsgCounter) {
+        if let Some(pending) = self.pending.iter_mut().find(|p| p.request == request) {
+            pending.retries = RETRY_SCHEDULE.len();
         }
     }
 
@@ -2573,19 +2668,9 @@ impl Engine {
             Function::NodeManagementDetailedDiscoveryData => Some(
                 CmdData::NodeManagementDetailedDiscoveryData(detailed_discovery(&self.device)),
             ),
-            Function::NodeManagementUseCaseData => {
-                let entries: Vec<_> = self
-                    .use_cases
-                    .iter()
-                    .map(|(entity, feature, descriptor, scenarios)| {
-                        (entity.clone(), *feature, *descriptor, scenarios.clone())
-                    })
-                    .collect();
-                Some(CmdData::NodeManagementUseCaseData(use_case_data(
-                    &self.device,
-                    &entries,
-                )))
-            }
+            Function::NodeManagementUseCaseData => Some(CmdData::NodeManagementUseCaseData(
+                use_case_data(&self.device, &self.use_cases),
+            )),
             // §7.3.2 and §7.4.2: the tables report the relations actually held, not a
             // stored copy that would answer an empty list.
             //

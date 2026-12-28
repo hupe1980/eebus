@@ -1571,7 +1571,7 @@ async fn a_unit_paired_by_certificate_survives_a_restart_before_it_first_connect
 
     // The unit's identity, as it was when the pairing request named its fingerprint.
     let paired = cert::self_signed(CertParams::new(unit_id)).expect("a certificate");
-    manager_trust.trust_unit(PairedUnit::new(unit_id, paired.fingerprint(), "secp256r1"));
+    manager_trust.trust_unit(PairedUnit::new(unit_id, paired.fingerprint()));
     assert!(
         !manager_trust.is_trusted(&paired.ski),
         "no SKI is known yet"
@@ -1626,7 +1626,6 @@ fn pairing_a_second_control_unit_untrusts_the_first() {
     let first = PairedUnit {
         ship_id: "i:983327_u:Old".into(),
         fingerprint: Fingerprint::from_bytes([1; 32]),
-        curve: "secp256r1".into(),
         ski: Some(first_ski),
         paired_at: None,
     };
@@ -1636,7 +1635,6 @@ fn pairing_a_second_control_unit_untrusts_the_first() {
     let second = PairedUnit {
         ship_id: "i:983327_u:New".into(),
         fingerprint: Fingerprint::from_bytes([2; 32]),
-        curve: "secp256r1".into(),
         ski: None,
         paired_at: None,
     };
@@ -1663,7 +1661,6 @@ fn forgetting_a_paired_unit_by_ski_removes_the_certificate_trust() {
     store.trust_unit(PairedUnit {
         ship_id: "i:983327_u:Unit".into(),
         fingerprint,
-        curve: "secp256r1".into(),
         ski: Some(ski),
         paired_at: None,
     });
@@ -1690,7 +1687,6 @@ fn a_paired_unit_survives_a_round_trip_through_json() {
     let unit = PairedUnit {
         ship_id: "i:983327_u:Unit".into(),
         fingerprint: Fingerprint::from_bytes([4; 32]),
-        curve: "secp256r1".into(),
         ski: None,
         paired_at: Some("2026-09-03T10:00:00Z".into()),
     };
@@ -1713,7 +1709,6 @@ fn an_eebus_reset_forgets_the_paired_unit() {
     store.trust_unit(PairedUnit {
         ship_id: "i:983327_u:Unit".into(),
         fingerprint: Fingerprint::from_bytes([5; 32]),
-        curve: "secp256r1".into(),
         ski: None,
         paired_at: None,
     });
@@ -2900,4 +2895,76 @@ async fn a_connection_that_ends_takes_its_opening_reads_along() {
     .await;
     assert_eq!(hub.engine().poll_timeout(), None, "nothing left to retry");
     server.abort();
+}
+
+/// `TC_SHIP_AMDATA_003`: a peer that owes the discovery reply is answered its access-methods
+/// request meanwhile, and its late reply still counts.
+#[tokio::test]
+async fn tc_ship_amdata_003_access_methods_are_answered_while_data_is_awaited() {
+    let (control_box, heat_pump) = pair();
+    let listener = heat_pump.listen("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // The tool asks for the access methods as soon as the data phase opens.
+        let mut connection = heat_pump.accept(stream).await.unwrap();
+        let mut engine = pump_engine();
+        let read = connection.recv().await.expect("the discovery read");
+        let next = connection.recv().await.expect("the use-case read");
+        // Nothing more comes until the replies are sent, but the answer does.
+        let quiet = tokio::time::timeout(Duration::from_millis(300), connection.recv()).await;
+        assert!(quiet.is_err(), "{quiet:?}");
+        assert_eq!(connection.peer_ship_id(), Some("i:46925_u:ControlBox-1"));
+        for datagram in [read, next] {
+            engine.handle_datagram(&datagram, Duration::ZERO);
+            while let Some(answer) = engine.poll_transmit() {
+                connection.send(&answer).await.unwrap();
+            }
+        }
+        while connection.recv().await.is_ok() {}
+    });
+
+    let mut hub = Hub::new(control_box, box_engine());
+    hub.dial(address);
+    wait_for(&mut hub, Duration::from_secs(5), |_, event| match event {
+        HubEvent::PeerDiscovered { .. } => Some(()),
+        HubEvent::Disconnected { reason, .. } => panic!("{reason}"),
+        _ => None,
+    })
+    .await;
+    assert!(!server.is_finished(), "the connection stands");
+    server.abort();
+}
+
+/// `TC_SHIP_ROLE_003`: server on one connection and client on another, both handshakes at the
+/// same time.
+#[tokio::test]
+async fn tc_ship_role_003_a_node_is_server_and_client_at_once() {
+    let trust = TrustStore::new();
+    let dut = node("i:46925_u:HeatPump-1", trust.clone());
+    let peer = |name: &str| {
+        let peer = node(name, TrustStore::with([dut.ski()]));
+        trust.trust(peer.ski());
+        (peer.ski(), Hub::new(peer, box_engine()))
+    };
+    let (dials, mut a) = peer("i:46925_u:A");
+    let (listens, mut b) = peer("i:46925_u:B");
+    let to_b = b.listen("127.0.0.1:0").await.unwrap();
+
+    let mut hub = Hub::new(dut, pump_engine());
+    let to_dut = hub.listen("127.0.0.1:0").await.unwrap();
+    hub.dial(to_b);
+    a.dial(to_dut);
+    let (a, b) = (serve(a), serve(b));
+    let mut connected = Vec::new();
+    wait_for(&mut hub, Duration::from_secs(5), |_, event| {
+        if let HubEvent::Connected { ski, .. } = event {
+            connected.push(ski);
+        }
+        (connected.len() == 2).then_some(())
+    })
+    .await;
+    assert!(connected.contains(&dials) && connected.contains(&listens));
+    a.abort();
+    b.abort();
 }

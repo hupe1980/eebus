@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use crate::model::{
-    CmdData, DeviceDiagnosisOperatingState, EntityType, FeatureAddress, FeatureType, Function,
-    MsgCounter, Role,
+    AddressDevice, CmdData, DeviceDiagnosisOperatingState, EntityType, FeatureAddress, FeatureType,
+    Function, MsgCounter, Role,
 };
 use crate::spine::{
     Engine, ErrorNumber, HeartbeatProducer, LocalFeature, Operations, RemoteDevice, SpineEvent,
@@ -50,7 +50,10 @@ pub struct EvPeer {
 pub fn locate_all(remote: &RemoteDevice) -> Vec<EvPeer> {
     let mut found: Vec<EvPeer> = Vec::new();
     for purpose in [Purpose::OverloadProtection, Purpose::SelfConsumption] {
-        for played in remote.use_cases_played(purpose.use_case_name(), actors::EV) {
+        for played in remote
+            .use_cases_played(purpose.use_case_name(), actors::EV)
+            .filter(|played| played.supports_scenario(1))
+        {
             let entity = played
                 .address
                 .as_ref()
@@ -137,6 +140,17 @@ pub enum GuardEvent {
         /// The car.
         unit: UnitId,
     },
+    /// The car stopped or resumed a use case, as a car without flexibility does with OSCEV
+    /// ([OSCEV-009]).
+    ///
+    /// Nothing is written for a purpose that is not among them. What was required is kept
+    /// and written again once it is.
+    PurposesChanged {
+        /// The car.
+        unit: UnitId,
+        /// What it supports now.
+        purposes: Vec<Purpose>,
+    },
     /// The car was unplugged, or its device went away (EVCC scenario 8).
     ///
     /// What was required of it is kept and written again to whatever is plugged in there
@@ -171,6 +185,8 @@ struct Targets {
 #[derive(Debug)]
 struct Channel {
     purpose: Purpose,
+    /// Whether the car supports it now. What was required stays while it does not.
+    played: bool,
     required: Option<ChargingCurrents>,
     /// Which `limitId` this car keeps each phase under for this purpose.
     limits: PhaseLimits,
@@ -230,7 +246,10 @@ impl TrackedEv {
         let band = self.band();
         let mut targets = Targets::default();
         for channel in &self.channels {
-            let Some(required) = channel.required.filter(|_| channel.limits.is_known()) else {
+            let Some(required) = channel
+                .required
+                .filter(|_| channel.played && channel.limits.is_known())
+            else {
                 continue;
             };
             let within = required.within(&band);
@@ -349,6 +368,7 @@ impl OverloadGuardActor {
                 .iter()
                 .map(|purpose| Channel {
                     purpose: *purpose,
+                    played: true,
                     required: known
                         .iter()
                         .find(|channel| channel.purpose == *purpose)
@@ -473,7 +493,7 @@ impl OverloadGuardActor {
         let channel = car
             .channels
             .iter_mut()
-            .find(|channel| channel.purpose == purpose)
+            .find(|channel| channel.purpose == purpose && channel.played)
             .ok_or(RequireError::NotPlayed)?;
         if channel.required != Some(currents) {
             channel.required = Some(currents);
@@ -523,11 +543,23 @@ impl OverloadGuardActor {
                     events.push(GuardEvent::Gone { unit: unit.clone() });
                     self.suspend(engine, index);
                 }
-                Some(Presence::Back) => self.commission(engine, index, now),
+                Some(Presence::Back) => {
+                    self.commission(engine, index, now);
+                    let device = self.cars[index].peer.unit.device.clone();
+                    if engine
+                        .peer(&device)
+                        .is_some_and(|peer| !locate_all(peer).is_empty())
+                    {
+                        events.extend(self.follow_purposes(engine, &device, now));
+                    }
+                }
                 None => {}
             }
         }
         events.extend(match event {
+            SpineEvent::UseCasesUpdated { device } => {
+                return self.follow_purposes(engine, device, now);
+            }
             SpineEvent::ReplyReceived {
                 feature, resolved, ..
             }
@@ -542,6 +574,63 @@ impl OverloadGuardActor {
             }
             _ => None,
         });
+        events
+    }
+
+    /// Takes over which purposes the cars of a device support now.
+    fn follow_purposes(
+        &mut self,
+        engine: &mut Engine,
+        device: &AddressDevice,
+        now: Duration,
+    ) -> Vec<GuardEvent> {
+        let mut events = Vec::new();
+        let announced = engine.peer(device).map(locate_all).unwrap_or_default();
+        for index in 0..self.cars.len() {
+            let car = &mut self.cars[index];
+            // An unplugged car's use cases go too. They are the same once it is back.
+            if !car.live || car.peer.unit.device != *device {
+                continue;
+            }
+            let purposes = announced
+                .iter()
+                .find(|peer| peer.unit == car.peer.unit)
+                .map(|peer| peer.purposes.clone())
+                .unwrap_or_default();
+            if car.peer.purposes == purposes {
+                continue;
+            }
+            let resumed = purposes
+                .iter()
+                .any(|purpose| !car.peer.purposes.contains(purpose));
+            for purpose in &purposes {
+                if !car.channels.iter().any(|known| known.purpose == *purpose) {
+                    car.channels.push(Channel {
+                        purpose: *purpose,
+                        played: true,
+                        required: None,
+                        limits: PhaseLimits::new(),
+                    });
+                }
+            }
+            for channel in &mut car.channels {
+                channel.played = purposes.contains(&channel.purpose);
+            }
+            car.peer.purposes.clone_from(&purposes);
+            if !purposes.contains(&Purpose::SelfConsumption)
+                && let Some(applied) = &mut car.session.applied
+            {
+                // Nothing is left to take back: the car dropped the offer itself.
+                applied.offer = None;
+            }
+            events.push(GuardEvent::PurposesChanged {
+                unit: car.peer.unit.clone(),
+                purposes,
+            });
+            if resumed {
+                self.commission(engine, index, now);
+            }
+        }
         events
     }
 

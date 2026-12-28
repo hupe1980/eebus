@@ -212,7 +212,7 @@ impl FunctionUse {
 }
 
 /// One scenario of a use case.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scenario {
     /// The scenario number, as `useCaseScenarioSupport` reports it.
     pub number: u32,
@@ -259,7 +259,7 @@ impl Scenario {
 }
 
 /// Everything one actor of one use case has to offer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UseCaseDescriptor {
     /// The `useCaseName` this actor announces.
     pub name: &'static str,

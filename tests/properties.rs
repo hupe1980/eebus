@@ -776,7 +776,7 @@ proptest! {
         prop_assert!(inverter.on_setpoint(Frame::Power, &received, true, Duration::from_secs(3)).is_accepted());
         prop_assert_eq!(inverter.effective(), EffectiveControl::Setpoint(value.canonical()));
 
-        let published = cob::read_setpoint_write(&cob::setpoint_data(&inverter), cob::POWER_SETPOINT_ID).expect("published");
+        let published = cob::read_setpoint_write(&cob::setpoint_data(&inverter, Duration::from_secs(3)), cob::POWER_SETPOINT_ID).expect("published");
         prop_assert_eq!(published.scaled(), value.canonical());
     }
 }

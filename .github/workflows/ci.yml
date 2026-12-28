@@ -184,6 +184,15 @@ jobs:
       # an `openssl` that offers nothing else. The runner has one.
       - run: cargo test --features interop,full --test interop_tls
 
+  # The SHIP Pairing Service in both roles, against a pinned `ship-go`: each side's example
+  # finds the other by mDNS and trusts it from a QR code alone.
+  interop-pairing:
+    name: Pairing Service against ship-go
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/interop/pairing.sh
+
   # The same suite against the head of `eebus-go`'s `dev`, nightly only. A pin that ages
   # unnoticed tests against a museum piece; this says how far it has aged and whether the
   # two still talk. It is not part of a push: a failure here is a divergence to look at,

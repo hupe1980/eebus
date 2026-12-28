@@ -479,7 +479,7 @@ fn the_energy_broker_writes_a_charging_summary_into_the_wallbox() {
 /// use case announcement (SPINE 1.1.1) means every car that has the features.
 #[test]
 fn a_wallbox_with_two_sockets_has_two_cars() {
-    use eebus::spine::{RemoteDevice, detailed_discovery, use_case_data};
+    use eebus::spine::{LocalUseCase, RemoteDevice, detailed_discovery, use_case_data};
 
     let mut wallbox =
         LocalDevice::new("i:46925", "Wallbox-3", DeviceType::ChargingStation).unwrap();
@@ -498,8 +498,8 @@ fn a_wallbox_with_two_sockets_has_two_cars() {
     let mut announced = use_case_data(
         &wallbox,
         &[
-            (vec![1, 1], 1, &opev::EV, vec![1, 2, 3]),
-            (vec![2, 1], 1, &opev::EV, vec![1, 2, 3]),
+            LocalUseCase::new([1, 1], 1, &opev::EV),
+            LocalUseCase::new([2, 1], 1, &opev::EV),
         ],
     );
     for named in [true, false] {

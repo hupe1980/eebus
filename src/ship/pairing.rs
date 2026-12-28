@@ -21,8 +21,7 @@
 //! [`Requester`] is `devZ`'s end: it decides *when* the announcement is on the air — up
 //! from the moment it is configured, down once one connection has held for fifteen
 //! minutes (§4.2). Neither touches a socket or a clock: the
-//! [`runtime::Hub`](crate::runtime::Hub) drives the receiver, and an mDNS responder
-//! carries out what the requester asks for.
+//! [`runtime::Hub`](crate::runtime::Hub) drives both.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -33,7 +32,7 @@ use core::time::Duration;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use super::{Fingerprint, constant_time_eq};
+use super::{Fingerprint, ShipId, ShipQr, Ski, constant_time_eq};
 
 /// The DNS-SD service type of the pairing service.
 pub const SERVICE_TYPE: &str = super::PAIRING_SERVICE_TYPE;
@@ -212,6 +211,118 @@ pub enum PairingError {
     /// The digest has been seen before; this is a replay (§9 step 2, §11).
     #[error("digest replay: this announcement was already processed")]
     Replay,
+}
+
+/// The device a control unit asks for trust: `devA`, as its QR code describes it (§4.1).
+///
+/// ```
+/// use eebus::ship::ShipQr;
+/// use eebus::ship::pairing::PairingTarget;
+///
+/// let code: ShipQr = "SHIP;SKI:5555 AAAA FFFF 1111 CCCC 3333 EEEE DDDD 9999 2222;\
+///     ID:i:983327_u:C8277H008F-3;\
+///     FPH256:C74B7855D3479415F62CC01E5F6D9A93EBC676057D85417ADA16FD1384338943;\
+///     SPSEC:7A37DCF81BDB50F8E92CFA4160CCB3DE;ENDSHIP;"
+///     .parse()
+///     .unwrap();
+/// let target = PairingTarget::from_qr(&code).unwrap();
+/// assert_eq!(target.ship_id().as_str(), "i:983327_u:C8277H008F-3");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingTarget {
+    ship_id: ShipId,
+    fingerprint: Fingerprint,
+    secret: PairingSecret,
+    pin: Option<DevicePin>,
+}
+
+/// A PIN off a QR code, and the SKI it is for. Key material, so never printed.
+#[derive(Clone, PartialEq, Eq)]
+struct DevicePin {
+    ski: Ski,
+    pin: String,
+}
+
+impl fmt::Debug for DevicePin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl PairingTarget {
+    /// A device known by its SHIP ID, the fingerprint of its certificate and its secret.
+    pub fn new(ship_id: ShipId, fingerprint: Fingerprint, secret: PairingSecret) -> Self {
+        Self {
+            ship_id,
+            fingerprint,
+            secret,
+            pin: None,
+        }
+    }
+
+    /// The device a scanned QR code describes.
+    ///
+    /// # Errors
+    ///
+    /// [`PairingError::Missing`] names the QR key the code lacks: `ID`, `FPH256` or `SPSEC`.
+    /// Such a device has to be paired by SKI (§4.1 note 2).
+    pub fn from_qr(code: &ShipQr) -> Result<Self, PairingError> {
+        let missing = |field| PairingError::Missing { field };
+        let ship_id = code.id.clone().ok_or(missing("ID"))?;
+        let fingerprint = code.certificate_fingerprint.ok_or(missing("FPH256"))?;
+        let secret = code.pairing_secret.as_deref().ok_or(missing("SPSEC"))?;
+        Ok(Self {
+            pin: code.pin.clone().map(|pin| DevicePin { ski: code.ski, pin }),
+            ..Self::new(ship_id, fingerprint, PairingSecret::from_hex(secret)?)
+        })
+    }
+
+    /// The device's SHIP ID, which names the request from here on.
+    pub fn ship_id(&self) -> &ShipId {
+        &self.ship_id
+    }
+
+    /// The certificate it has to present.
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.fingerprint
+    }
+
+    /// Its PIN with the SKI to enter it for, where the code had one.
+    #[cfg(all(feature = "runtime", feature = "mdns"))]
+    pub(crate) fn pin(&self) -> Option<(Ski, &str)> {
+        self.pin.as_ref().map(|pin| (pin.ski, pin.pin.as_str()))
+    }
+
+    /// The signed request that asks this device to trust `ship_id` and its certificate
+    /// (chapter 8). The nonce is fresh and random for every request (§5.4, §6.3).
+    ///
+    /// # Errors
+    ///
+    /// An empty `ship_id`.
+    pub fn request(
+        &self,
+        ship_id: &str,
+        fingerprint: Fingerprint,
+        nonce: Nonce,
+    ) -> Result<PairingAnnouncement, PairingError> {
+        PairingRequest::new(
+            self.ship_id.as_str(),
+            self.fingerprint,
+            ship_id,
+            fingerprint,
+            nonce,
+        )
+        .sign(&self.secret)
+    }
+}
+
+/// The value of a TXT key. RFC 6763 §6.4: the case of a key is ignored, and of two that are
+/// the same only the first counts.
+pub(crate) fn value_of<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.as_str())
 }
 
 /// A `_shippairing._tcp` request, before it is signed.
@@ -423,7 +534,8 @@ impl PairingAnnouncement {
     /// [`Receiver`]'s.
     pub fn from_pairs(pairs: &[(String, String)]) -> Result<Self, PairingError> {
         match pairs.first() {
-            Some((key, value)) if key == "txtvers" && value == super::TXTVERS => {}
+            Some((key, value))
+                if key.eq_ignore_ascii_case("txtvers") && value == super::TXTVERS => {}
             _ => {
                 return Err(PairingError::InvalidField {
                     field: "txtvers",
@@ -432,11 +544,7 @@ impl PairingAnnouncement {
             }
         }
         let get = |field: &'static str| -> Result<&str, PairingError> {
-            pairs
-                .iter()
-                .find(|(key, _)| key == field)
-                .map(|(_, value)| value.as_str())
-                .ok_or(PairingError::Missing { field })
+            value_of(pairs, field).ok_or(PairingError::Missing { field })
         };
         let exactly = |field: &'static str, expected: &str| -> Result<(), PairingError> {
             let value = get(field)?;
@@ -635,13 +743,17 @@ impl Receiver {
     pub fn evaluate(&mut self, pairs: &[(String, String)]) -> Result<PairingRequest, PairingError> {
         // Step 1, the cheap half first: a record for some other devA is not looked at
         // closely, and not reported either.
-        let addressed = pairs
-            .iter()
-            .any(|(key, value)| key == "forId" && *value == self.ship_id);
-        if !addressed {
+        if value_of(pairs, "forId") != Some(self.ship_id.as_str()) {
             return Err(PairingError::NotForThisNode);
         }
         let announcement = PairingAnnouncement::from_pairs(pairs)?;
+        // §5.4: invalid if the curve is one this node cannot connect over.
+        if announcement.request.trust_curve != CURVE_SECP256R1 {
+            return Err(PairingError::Unsupported {
+                field: "trustCurve",
+                value: announcement.request.trust_curve,
+            });
+        }
         if announcement.request.for_par != self.fingerprint {
             return Err(PairingError::NotForThisNode);
         }
@@ -760,6 +872,11 @@ impl Requester {
     /// The next thing for the caller to do with its mDNS responder, if anything.
     pub fn poll_action(&mut self) -> Option<RequesterAction> {
         self.pending.take()
+    }
+
+    /// Whether a connection with `devA` is up and being timed.
+    pub fn is_connected(&self) -> bool {
+        matches!(self.state, RequesterState::Announcing { since: Some(_) })
     }
 
     /// Whether the request is on the air.
@@ -1157,5 +1274,309 @@ mod tests {
         let secret = PairingSecret::from_hex("7A37DCF81BDB50F8E92CFA4160CCB3DE").unwrap();
         assert_eq!(alloc::format!("{secret:?}"), "PairingSecret(<redacted>)");
         assert_eq!(secret.to_hex(), "7A37DCF81BDB50F8E92CFA4160CCB3DE");
+    }
+
+    /// The keys and values a control unit announces for the device of Annex A.
+    fn announced_pairs() -> Vec<(String, String)> {
+        let (request, secret) = annex_a();
+        request.sign(&secret).unwrap().to_pairs()
+    }
+
+    /// Replaces the digest with the one the specification's formula gives for the values as
+    /// they stand, valid or not: what a test tool does to isolate the format checks.
+    fn resign(pairs: &mut Vec<(String, String)>) {
+        const ORDER: [&str; 10] = [
+            "txtvers",
+            "parType",
+            "forId",
+            "forPar",
+            "trustId",
+            "trustPar",
+            "trustCurve",
+            "type",
+            "trustNonce",
+            "alg",
+        ];
+        let message: String = ORDER
+            .iter()
+            .map(|key| alloc::format!("{key}={};", value_of(pairs, key).unwrap_or_default()))
+            .collect();
+        let (_, secret) = annex_a();
+        let mut key = secret.as_bytes().to_vec();
+        key.extend(decode_hex(value_of(pairs, "trustNonce").unwrap_or_default()).unwrap());
+        let mut mac = <Hmac<Sha256>>::new_from_slice(&key).unwrap();
+        mac.update(message.as_bytes());
+        pairs.retain(|(key, _)| key != "digest");
+        pairs.push((
+            "digest".into(),
+            encode_hex_upper(&mac.finalize().into_bytes()),
+        ));
+    }
+
+    /// Section 2.8.9 of the test specification: what each error type does to a value.
+    fn malformed(error: &str, value: &str) -> Vec<String> {
+        let each = |values: &[&str]| values.iter().map(|v| v.to_string()).collect();
+        let cut = |lengths: core::ops::Range<usize>, step: usize| {
+            lengths
+                .step_by(step)
+                .map(|n| value[..n].to_string())
+                .collect()
+        };
+        let appended = |ends: &[&str]| ends.iter().map(|e| alloc::format!("{value}{e}")).collect();
+        match error {
+            "E03" => each(&["0", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]),
+            "E04" => each(&["fpsha256", "fpSha2560", "fpSha25", "fpSha512"]),
+            "E05" => cut(0..64, 1),
+            "E06" => cut(0..32, 1),
+            "E07" => appended(&["G", "+", "A", "9B"]),
+            "E08" => alloc::vec![value.to_lowercase()],
+            "E09" => each(&["secp256R1", "secp256r11", "P-256", "NIST P-256"]),
+            "E10" => each(&["addcu", "addC", "addCuj"]),
+            "E11" => each(&["hmacsha256", "hmacSha2561", "hmacSha25", "hmacSha512"]),
+            "E12" => each(&[""]),
+            "E13" => alloc::vec![value.replacen('i', "I", 1), value.to_uppercase()],
+            "E14" => appended(&["00", "8C", "FF"]),
+            "E15" => cut(0..32, 2),
+            other => panic!("no such error type: {other}"),
+        }
+    }
+
+    /// `TC_SPS_TXT_002`, `TC_SPS_TXT_005`: after `txtvers` the order of the keys is free, and
+    /// keys this version does not know are passed over.
+    #[test]
+    fn a_rearranged_or_extended_record_is_accepted() {
+        let good = announced_pairs();
+        let rearranged: Vec<_> = [
+            "txtvers",
+            "parType",
+            "trustId",
+            "forPar",
+            "forId",
+            "trustPar",
+            "type",
+            "trustCurve",
+            "alg",
+            "digest",
+            "trustNonce",
+        ]
+        .iter()
+        .map(|key| (key.to_string(), value_of(&good, key).unwrap().to_string()))
+        .collect();
+        assert!(receiver().evaluate(&rearranged).is_ok());
+
+        let mut extended = good.clone();
+        extended.insert(1, ("futurekey1".into(), "123".into()));
+        extended.push(("futurekey2".into(), "456".into()));
+        assert!(receiver().evaluate(&extended).is_ok());
+    }
+
+    /// `TC_SPS_TXT_003`: every key of Table 1 is mandatory.
+    #[test]
+    fn a_record_that_lacks_any_key_is_refused() {
+        let good = announced_pairs();
+        assert_eq!(good.len(), 11);
+        for (missing, _) in &good {
+            let pairs: Vec<_> = good
+                .iter()
+                .filter(|(key, _)| key != missing)
+                .cloned()
+                .collect();
+            assert!(receiver().evaluate(&pairs).is_err(), "without {missing}");
+        }
+    }
+
+    /// `TC_SPS_TXT_004`: a mistyped key or a malformed value is refused although the digest
+    /// is the right one for the intended record (Table 4).
+    #[test]
+    fn a_malformed_record_with_the_right_digest_is_refused() {
+        const ERRORS: [(&str, &[&str]); 11] = [
+            ("txtvers", &["E03", "E12"]),
+            ("parType", &["E04", "E12"]),
+            ("forId", &["E13"]),
+            ("forPar", &["E05", "E07", "E08"]),
+            ("trustId", &["E13"]),
+            ("trustPar", &["E05", "E07", "E08"]),
+            ("trustCurve", &["E09", "E12"]),
+            ("type", &["E10", "E12"]),
+            ("trustNonce", &["E06", "E07", "E08"]),
+            ("alg", &["E11", "E12"]),
+            ("digest", &["E05", "E07", "E08"]),
+        ];
+        let good = announced_pairs();
+        for (index, (key, errors)) in ERRORS.into_iter().enumerate() {
+            assert_eq!(good[index].0, key);
+            // E01 and E02, which apply to every key.
+            let mut names = alloc::vec![key[..key.len() - 1].to_string()];
+            names.extend(('a'..='z').map(|letter| alloc::format!("{key}{letter}")));
+            for name in names {
+                let mut pairs = good.clone();
+                pairs[index].0 = name.clone();
+                assert!(receiver().evaluate(&pairs).is_err(), "key {name}");
+            }
+            for error in errors {
+                for value in malformed(error, &good[index].1) {
+                    let mut pairs = good.clone();
+                    pairs[index].1 = value.clone();
+                    let outcome = receiver().evaluate(&pairs);
+                    assert!(outcome.is_err(), "{error}: {key}={value}");
+                }
+            }
+        }
+    }
+
+    /// `TC_SPS_TXT_009`: a malformed value is refused although the digest was calculated over
+    /// it (Table 5), so the format is checked and not left to the digest.
+    #[test]
+    fn a_malformed_record_with_a_digest_to_match_is_refused() {
+        const ERRORS: [(&str, &[&str]); 10] = [
+            ("txtvers", &["E03", "E12"]),
+            ("parType", &["E04", "E12"]),
+            ("forId", &["E13"]),
+            ("forPar", &["E05", "E07", "E08"]),
+            ("trustId", &["E12"]),
+            ("trustPar", &["E05", "E07", "E08"]),
+            ("trustCurve", &["E09", "E12"]),
+            ("type", &["E10", "E12"]),
+            ("trustNonce", &["E08", "E14", "E15"]),
+            ("alg", &["E11", "E12"]),
+        ];
+        let mut control = announced_pairs();
+        resign(&mut control);
+        assert_eq!(
+            control,
+            announced_pairs(),
+            "the formula of the test is ours"
+        );
+
+        for (index, (key, errors)) in ERRORS.into_iter().enumerate() {
+            for error in errors {
+                for value in malformed(error, &control[index].1) {
+                    let mut pairs = control.clone();
+                    pairs[index].1 = value.clone();
+                    resign(&mut pairs);
+                    let outcome = receiver().evaluate(&pairs);
+                    assert!(outcome.is_err(), "{error}: {key}={value}");
+                }
+            }
+        }
+    }
+
+    /// `TC_SPS_TXT_006`: an authentic request on a curve this node cannot connect over is
+    /// refused, and leaves nothing in the replay guard.
+    #[test]
+    fn a_request_on_an_unsupported_curve_is_refused() {
+        for curve in ["brainpoolP256r1", "brainpoolP384r1"] {
+            let (mut request, secret) = annex_a();
+            request.trust_curve = curve.into();
+            let mut receiver = receiver();
+            assert_eq!(
+                receiver.evaluate(&request.sign(&secret).unwrap().to_pairs()),
+                Err(PairingError::Unsupported {
+                    field: "trustCurve",
+                    value: curve.into()
+                })
+            );
+            assert!(receiver.guard().entries().is_empty());
+        }
+    }
+
+    /// `TC_SPS_TXT_007`: a second `trustPar` never gets its certificate trusted, wherever in
+    /// the record it stands.
+    #[test]
+    fn a_smuggled_second_fingerprint_is_never_trusted() {
+        let rogue = Fingerprint::from_bytes([0xAB; 32]);
+        for position in 1..=11 {
+            let mut pairs = announced_pairs();
+            pairs.insert(position, ("trustPar".into(), rogue.to_hex()));
+            if let Ok(request) = receiver().evaluate(&pairs) {
+                assert_ne!(request.trust_par, rogue, "at {position}");
+            }
+        }
+    }
+
+    /// `TC_SPS_DIGEST_001`: the digest decides, request by request.
+    #[test]
+    fn only_requests_with_a_valid_digest_are_accepted() {
+        let (template, secret) = annex_a();
+        let mut receiver = receiver();
+        for unit in 0..10u8 {
+            let mut request = template.clone();
+            request.trust_id = alloc::format!("i:46925_u:Unit-{unit}");
+            request.trust_nonce = Nonce::from_bytes([unit; 16]);
+            let mut announcement = request.sign(&secret).unwrap();
+            let valid = unit % 2 == 0;
+            if !valid {
+                // Well formed, and wrong.
+                let last = announcement.digest.pop().unwrap();
+                announcement
+                    .digest
+                    .push(if last == '0' { '1' } else { '0' });
+            }
+            assert_eq!(
+                receiver.evaluate(&announcement.to_pairs()).is_ok(),
+                valid,
+                "unit {unit}"
+            );
+        }
+    }
+
+    /// `TC_SPS_DIGEST_002`: every request the ring buffer remembers is blocked, across a
+    /// restart too, and the oldest makes room for the newest (§11).
+    #[test]
+    fn a_replayed_request_is_blocked_for_as_long_as_it_is_remembered() {
+        const SIZE: u8 = 10;
+        let (template, secret) = annex_a();
+        let request = |unit: u8| {
+            let mut request = template.clone();
+            request.trust_nonce = Nonce::from_bytes([unit; 16]);
+            request.sign(&secret).unwrap().to_pairs()
+        };
+        let mut first = receiver().with_guard(ReplayGuard::new(SIZE.into()));
+        for unit in 0..SIZE {
+            assert!(first.evaluate(&request(unit)).is_ok());
+            for earlier in 0..=unit {
+                assert_eq!(first.evaluate(&request(earlier)), Err(PairingError::Replay));
+            }
+        }
+
+        // A power cycle: the entries are what the application persisted.
+        let entries = first.guard().entries().to_vec();
+        let mut second = receiver().with_guard(ReplayGuard::from_entries(entries, SIZE.into()));
+        for unit in 0..SIZE {
+            assert_eq!(second.evaluate(&request(unit)), Err(PairingError::Replay));
+        }
+
+        // One more than fits: the oldest is forgotten, and would be honoured again.
+        assert!(second.evaluate(&request(SIZE)).is_ok());
+        assert_eq!(second.evaluate(&request(1)), Err(PairingError::Replay));
+        assert!(second.evaluate(&request(0)).is_ok());
+    }
+
+    /// 030-complete-the-engine/SR-023: a target built from a code says what the code lacks,
+    /// and never prints its secret or PIN.
+    #[test]
+    fn a_target_comes_off_a_qr_code_and_keeps_its_secrets() {
+        let mut code = ShipQr::new(Ski::from_bytes([5; 20]), DEV_A_ID.parse().unwrap());
+        for missing in ["FPH256", "SPSEC"] {
+            assert_eq!(
+                PairingTarget::from_qr(&code),
+                Err(PairingError::Missing { field: missing })
+            );
+            code.certificate_fingerprint = Some(DEV_A_PAR.parse().unwrap());
+        }
+        code.pairing_secret = Some("7A37DCF81BDB50F8E92CFA4160CCB3DE".into());
+        code.pin = Some("12345678".into());
+        let target = PairingTarget::from_qr(&code).unwrap();
+        let printed = alloc::format!("{target:?}");
+        assert!(!printed.contains("7A37DCF8") && !printed.contains("12345678"));
+
+        let announcement = target
+            .request(
+                DEV_Z_ID,
+                DEV_Z_PAR.parse().unwrap(),
+                "BDCEE427FA7208DF3C1F2A749BA6F4D4".parse().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(announcement.digest, DIGEST);
     }
 }

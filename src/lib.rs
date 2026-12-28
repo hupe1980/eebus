@@ -1,5 +1,5 @@
 //! An unofficial EEBUS implementation in Rust: SHIP transport, SPINE data model and
-//! protocol, and the certifiable grid use cases on top.
+//! protocol, and both actors of 28 use cases on top.
 //!
 //! Guides, and the standard explained alongside the code:
 //! <https://hupe1980.github.io/eebus/docs/>
@@ -106,7 +106,7 @@
 //! control unit installed by somebody who never sees the household's screen: it is
 //! configured from that device's QR code and announces a `_shippairing._tcp` request whose
 //! digest proves it knows the printed secret. [`runtime::Hub::accept_pairing_requests`]
-//! and [`runtime::Hub::browse_pairing`] receive; [`ship::pairing::Requester`] sends. What
+//! and [`runtime::Hub::browse_pairing`] receive; [`runtime::Hub::request_pairing`] sends. What
 //! is trusted is a [`ship::Fingerprint`], which §10.2 makes equivalent to a SKI.
 //!
 //! See `examples/grid_limit.rs` for the whole §14a exchange against a virtual clock, and

@@ -2251,79 +2251,36 @@ fn coverage_of_the_certifiable_use_cases() {
 
 use eebus::conformance::protocol::{self, Specification};
 
-/// The cases of each specification that no test names, in catalogue order.
+/// The cases of each specification that no test names, in catalogue order, each with the
+/// reason.
 ///
 /// These lists are the claim. A test that starts naming one of these fails the suite until
 /// it is removed here, and a test that stops naming a covered case fails it until it is
 /// added — so the figure moves neither by dropping a test nor by relabelling one.
-const UNCOVERED: [(Specification, &[&str]); 3] = [
+const UNCOVERED: [(Specification, &[(&str, &str)]); 3] = [
     (
         Specification::Ship,
-        &[
-            "TC_SHIP_ROLE_003",
-            "TC_SHIP_AMDATA_002",
-            "TC_SHIP_AMDATA_003",
+        &[(
             "TC_SHIP_AMDATA_004",
-        ],
+            "for a device that declares PAR_queryAccessMethods = no, and this one asks",
+        )],
     ),
-    (
-        Specification::Spine,
-        &[
-            "TC_SPINE_COMP_004",
-            "TC_SPINE_DDISC_002",
-            "TC_SPINE_ENTITY_001",
-            "TC_SPINE_ENTITY_002",
-            "TC_SPINE_RTS_001",
-            "TC_SPINE_RTS_002",
-            "TC_SPINE_RTS_003",
-            "TC_SPINE_RTC_001",
-            "TC_SPINE_RTC_002",
-            "TC_SPINE_RTC_003",
-        ],
-    ),
+    (Specification::Spine, &[]),
     (
         Specification::PairingService,
         &[
-            "TC_SPS_DISC_001",
-            "TC_SPS_DISC_002",
-            "TC_SPS_DISC_003",
-            "TC_SPS_DISC_004",
-            "TC_SPS_DISC_005",
-            "TC_SPS_DISC_006",
-            "TC_SPS_DISC_007",
-            "TC_SPS_DISC_008",
-            "TC_SPS_DISC_009",
-            "TC_SPS_TXT_001",
-            "TC_SPS_TXT_002",
-            "TC_SPS_TXT_003",
-            "TC_SPS_TXT_004",
-            "TC_SPS_TXT_005",
-            "TC_SPS_TXT_006",
-            "TC_SPS_TXT_007",
-            "TC_SPS_TXT_008",
-            "TC_SPS_TXT_009",
-            "TC_SPS_DIGEST_001",
-            "TC_SPS_DIGEST_002",
-            "TC_SPS_DIGEST_003",
-            "TC_SPS_PROC_001",
-            "TC_SPS_PROC_002",
-            "TC_SPS_PROC_003",
-            "TC_SPS_PROC_004",
-            "TC_SPS_PROC_005",
-            "TC_SPS_PROC_006",
-            "TC_SPS_PROC_007",
-            "TC_SPS_PROC_008",
-            "TC_SPS_PROC_009",
-            "TC_SPS_TRUST_001",
-            "TC_SPS_TRUST_002",
-            "TC_SPS_QR_001",
-            "TC_SPS_FP_001",
-            "TC_SPS_FP_002",
-            "TC_SPS_PARA_001",
-            "TC_SPS_PARA_002",
-            "TC_SPS_PARA_003",
-            "TC_SPS_PARA_004",
-            "TC_SPS_PARA_005",
+            (
+                "TC_SPS_DISC_003",
+                "for choice 1 of PAR_spsSvcDelTime; the request is timed by choice 2",
+            ),
+            (
+                "TC_SPS_DISC_008",
+                "for option 2 of PAR_spsSvcCorrection; a correction has a new name, option 1",
+            ),
+            (
+                "TC_SPS_DIGEST_003",
+                "the device's: its ring buffer has to survive a power cycle",
+            ),
         ],
     ),
 ];
@@ -2463,7 +2420,8 @@ fn coverage_of_the_protocol_test_specifications() {
         "\nEEBUS protocol-level test specification coverage\n\
          =================================================\n\n",
     );
-    for (spec, named) in UNCOVERED {
+    for (spec, listed) in UNCOVERED {
+        let named: Vec<&str> = listed.iter().map(|(id, _)| *id).collect();
         let coverage = spec.coverage(&claimed);
         assert!(coverage.unknown().is_empty(), "{:?}", coverage.unknown());
         let total = spec.cases().len();
@@ -2499,12 +2457,15 @@ fn coverage_of_the_protocol_test_specifications() {
     report.push_str("\nNot named by any test:\n");
     for (spec, named) in UNCOVERED {
         report.push_str(&format!("  {}\n", spec.name()));
-        for id in named {
+        for (id, reason) in named {
             let case = protocol::find(id).expect("a real case");
             let owed = case
                 .owed_by_device()
                 .map_or(String::new(), |_| "  [device-level]".to_string());
-            report.push_str(&format!("    {id:<20} {}{owed}\n", case.title));
+            report.push_str(&format!(
+                "    {id:<20} {}{owed}\n{:<25}{reason}\n",
+                case.title, ""
+            ));
         }
     }
     println!("{report}");
@@ -2512,7 +2473,9 @@ fn coverage_of_the_protocol_test_specifications() {
     // The device-level case is never claimed by the library's own suite.
     for owed in protocol::DEVICE_LEVEL {
         assert!(
-            UNCOVERED.iter().any(|(_, named)| named.contains(&owed.id)),
+            UNCOVERED
+                .iter()
+                .any(|(_, named)| named.iter().any(|(id, _)| *id == owed.id)),
             "{} is the device's, yet a test here names it",
             owed.id
         );

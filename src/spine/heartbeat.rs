@@ -227,9 +227,12 @@ impl HeartbeatMonitor {
         true
     }
 
-    /// When the peer's silence becomes an absence, if a heartbeat has ever arrived.
+    /// When the peer's silence becomes an absence. [`None`] while no heartbeat has arrived,
+    /// and once the absence has been reported.
     pub fn poll_timeout(&self) -> Option<Duration> {
-        self.last.map(|last| last.saturating_add(self.timeout))
+        self.last
+            .filter(|_| !self.reported_lost)
+            .map(|last| last.saturating_add(self.timeout))
     }
 
     /// Whether the peer has been heard from recently enough.

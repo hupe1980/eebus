@@ -4216,3 +4216,52 @@ fn a_discovery_read_for_two_feature_types_returns_both() {
     };
     assert_eq!(found.feature_information.as_ref().unwrap().len(), 2);
 }
+
+/// A use case comes and goes while its entity stays. Subscribers hear about it once per
+/// change, and not at all when nothing changed.
+#[test]
+fn a_use_case_is_withdrawn_and_resumed_on_an_open_connection() {
+    let now = Duration::ZERO;
+    let (mut pump_side, mut guard) = (heat_pump(), control_box());
+    let device = pump_side.device().address().clone();
+    let pump_nm = node_management(&device);
+    let guard_nm = node_management(guard.device().address());
+    for function in [
+        Function::NodeManagementDetailedDiscoveryData,
+        Function::NodeManagementUseCaseData,
+    ] {
+        guard.read(&pump_nm, &guard_nm, function, now);
+    }
+    guard.request_subscription(&guard_nm, &pump_nm, now);
+    pump(&mut guard, &mut pump_side, now);
+    events(&mut guard);
+
+    let role = &lpc::CONTROLLABLE_SYSTEM;
+    let mut change = |scenarios: &[u32]| {
+        let changed = pump_side.set_scenarios(&[1], role, scenarios, now);
+        pump(&mut guard, &mut pump_side, now);
+        let announced = guard
+            .peer(&device)
+            .unwrap()
+            .use_case(role.name, "ControllableSystem")
+            .map(|played| (1..=4).filter(|n| played.supports_scenario(*n)).collect());
+        let updates = events(&mut guard)
+            .iter()
+            .filter(|event| matches!(event, SpineEvent::UseCasesUpdated { .. }))
+            .count();
+        (changed, updates, announced)
+    };
+    assert_eq!(change(&[]), (true, 1, None), "withdrawn");
+    assert_eq!(change(&[]), (false, 0, None), "already");
+    let all: Option<Vec<u32>> = Some(vec![1, 2, 3, 4]);
+    assert_eq!(change(&[1, 2, 3, 4]), (true, 1, all.clone()));
+    // Scenarios the use case does not define are nobody's to announce.
+    assert_eq!(change(&[1, 2, 3, 4, 9]), (false, 0, all));
+
+    assert!(
+        !pump_side.set_available(&[1], role, false, now),
+        "a server actor has no availability"
+    );
+    assert!(guard.set_available(&[1], &lpc::ENERGY_GUARD, false, now));
+    assert!(!guard.set_available(&[1], &lpc::ENERGY_GUARD, false, now));
+}

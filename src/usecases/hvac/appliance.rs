@@ -786,7 +786,9 @@ mod tests {
     use alloc::vec;
 
     use crate::model::{DeviceType, EntityType};
-    use crate::spine::{LocalDevice, LocalEntity, RemoteDevice, detailed_discovery, use_case_data};
+    use crate::spine::{
+        LocalDevice, LocalEntity, LocalUseCase, RemoteDevice, detailed_discovery, use_case_data,
+    };
     use crate::usecases::hvac::{self, crhsf, crht, system_function};
 
     /// A gateway with two rooms, each an `HVACRoom` entity with its own `HVAC` feature.
@@ -811,10 +813,10 @@ mod tests {
         remote.apply_use_case_data(&use_case_data(
             device,
             &[
-                (vec![1], 2, &crhsf::HVAC_ROOM, vec![1]),
-                (vec![2], 2, &crhsf::HVAC_ROOM, vec![1]),
-                (vec![1], 2, &crht::HVAC_ROOM, vec![1]),
-                (vec![2], 2, &crht::HVAC_ROOM, vec![1]),
+                LocalUseCase::new([1], 2, &crhsf::HVAC_ROOM).with_scenarios(&[1]),
+                LocalUseCase::new([2], 2, &crhsf::HVAC_ROOM).with_scenarios(&[1]),
+                LocalUseCase::new([1], 2, &crht::HVAC_ROOM).with_scenarios(&[1]),
+                LocalUseCase::new([2], 2, &crht::HVAC_ROOM).with_scenarios(&[1]),
             ],
         ));
         remote

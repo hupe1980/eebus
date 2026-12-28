@@ -66,7 +66,7 @@ fn acknowledged(counter: u64, classifier: &'static str, cmd: impl Into<String>) 
 }
 
 impl Message {
-    fn decode(&self) -> Datagram {
+    fn json(&self) -> String {
         let mut header = format!(
             r#"{{"specificationVersion":"{}"}},{{"addressSource":{}}},{{"addressDestination":{}}},{{"msgCounter":{}}}"#,
             self.version, self.source, self.destination, self.counter
@@ -78,10 +78,14 @@ impl Message {
         if let Some(ack) = self.ack {
             header += &format!(r#",{{"ackRequest":{ack}}}"#);
         }
-        let json = format!(
+        format!(
             r#"{{"datagram":[{{"header":[{header}]}},{{"payload":[{{"cmd":[[{}]]}}]}}]}}"#,
             self.cmd
-        );
+        )
+    }
+
+    fn decode(&self) -> Datagram {
+        let json = self.json();
         eebus::model::from_json_str(&json).unwrap_or_else(|error| panic!("{error}: {json}"))
     }
 
@@ -221,6 +225,32 @@ fn comp_003_unknown_elements_and_types_are_ignored() {
     assert!(answers.is_empty(), "{answers:?}");
     let peer = dut.peers().next().expect("the reply was taken up");
     assert_eq!(peer.entity(&[99]).expect("entity 99").features.len(), 1);
+}
+
+/// `TC_SPINE_COMP_004`: a reply that breaks the schema, with an acknowledgement asked for. A
+/// connection drops what does not parse, and no error goes back.
+#[test]
+fn comp_004_an_invalid_reply_is_not_answered_with_an_error() {
+    let mut dut = dut();
+    let [request, _] = dut.start_discovery(Duration::ZERO);
+    sent_by(&mut dut);
+    let invalid = Message {
+        reference: Some(request.get()),
+        ..acknowledged(
+            1,
+            "reply",
+            r#"{"nodeManagementDetailedDiscoveryData":[
+                {"entityInformation":[[{"description":[
+                    {"entityAddress":[{"entity":["InvalidStringValue"]}]}]}]]}]}"#,
+        )
+    };
+    if let Ok(datagram) = eebus::model::from_json_str(&invalid.json()) {
+        dut.handle_datagram(&datagram, Duration::ZERO);
+    }
+    for answer in sent_by(&mut dut) {
+        assert!(result(&[answer]).is_success());
+    }
+    assert!(dut.peers().next().is_none(), "and nothing was taken up");
 }
 
 /// `TC_SPINE_COMP_005`: every version string this device sends, and the sub-revision.
@@ -477,6 +507,24 @@ fn ddisc_001_a_new_partner_is_sent_a_discovery_read() {
     assert_eq!(data(first).key(), DISCOVERY);
 }
 
+/// `TC_SPINE_DDISC_002`: a partner that says nothing is tried again after thirty seconds,
+/// within the two seconds of tolerance the specification grants.
+#[test]
+fn ddisc_002_a_silent_partner_is_tried_again_after_thirty_seconds() {
+    let mut dut = dut();
+    dut.start_discovery(Duration::ZERO);
+    sent_by(&mut dut);
+    let retried = loop {
+        let at = dut.poll_timeout().expect("a retry is planned");
+        dut.handle_timeout(at);
+        if let Some(retry) = sent_by(&mut dut).first() {
+            assert_eq!(data(retry).key(), DISCOVERY);
+            break at.as_secs();
+        }
+    };
+    assert!((30..=32).contains(&retried), "after {retried} s");
+}
+
 /// `TC_SPINE_BIND_001`: nobody may bind to NodeManagement.
 #[test]
 fn bind_001_a_binding_to_node_management_is_denied() {
@@ -715,4 +763,235 @@ fn rts_005_a_missing_scale_is_merged() {
             Some(number as f64 * 10_f64.powi(scale.get().into()))
         );
     }
+}
+
+/// `PRE_SPINE_Scenario_LpcLpp_S1_S3` between the two actors of this crate: the bindings, the
+/// heartbeats, the failsafe values, and a limit that is applied.
+fn completes_the_scenario(pair: &mut common::Pair) {
+    pair.forget_history();
+    pair.trace.clear();
+    pair.commission();
+    let device = pair.device();
+    let limit = limitation::LimitWrite::active(4_000.0);
+    pair.guard
+        .require(&device, pair.direction, Some(limit))
+        .expect("a valid limit");
+    for _ in 0..12 {
+        pair.advance(Duration::from_secs(10));
+    }
+    assert!(pair.guard.is_ready(&device, pair.direction));
+    assert_eq!(pair.accepted().last(), Some(&limit));
+    let system = pair.pump.system(pair.direction).unwrap();
+    assert_eq!(
+        system.effective_limit(),
+        limitation::EffectiveLimit::active(4_000.0)
+    );
+    let accepted = |report: &limitation::GuardEvent| {
+        matches!(report, limitation::GuardEvent::FailsafeAccepted { .. })
+    };
+    assert!(pair.reports.iter().any(accepted), "scenario 2");
+}
+
+/// Commissions an appliance and a guard, with what is on the wire changed by `edit`.
+fn completes_with(edit: fn(&'static str, String) -> String) {
+    for direction in [Direction::Consumption, Direction::Production] {
+        let mut pair = common::Pair::with_direction(direction);
+        pair.on_the_wire = edit;
+        completes_the_scenario(&mut pair);
+    }
+}
+
+/// Replaces what has to be there to be replaced, in the messages that carry it.
+fn replaced(json: String, marker: &str, from: &str, to: &str) -> String {
+    if !json.contains(marker) {
+        return json;
+    }
+    assert!(json.contains(from), "{from} in {json}");
+    json.replace(from, to)
+}
+
+fn from_the_future(json: String) -> String {
+    json.replace(
+        r#""specificationVersion":"1.3.0""#,
+        r#""specificationVersion":"1.999.999""#,
+    )
+}
+
+/// `TC_SPINE_ENTITY_001`: the Controllable System comes back on another entity, with other
+/// limit identifiers. The Energy Guard finds both again and keeps nothing it knew.
+#[test]
+fn entity_001_a_moved_controllable_system_is_found_again() {
+    fn renumbered(from: &'static str, json: String) -> String {
+        let own = [Direction::Consumption, Direction::Production]
+            .map(|direction| limitation::limit_id(direction).0);
+        own.into_iter().fold(json, |json, id| {
+            let (here, there) = (
+                format!(r#""limitId":{id}}}"#),
+                format!(r#""limitId":{}}}"#, id + 70),
+            );
+            match from {
+                "pump" => json.replace(&here, &there),
+                _ => json.replace(&there, &here),
+            }
+        })
+    }
+    for direction in [Direction::Consumption, Direction::Production] {
+        let mut pair = common::Pair::with_direction(direction);
+        completes_the_scenario(&mut pair);
+        pair.move_pump(1 + 51);
+        pair.on_the_wire = renumbered;
+        completes_the_scenario(&mut pair);
+        let moved: Vec<String> = pair
+            .wire()
+            .into_iter()
+            .filter(|line| line.contains(r#""cmdClassifier":"write""#))
+            .collect();
+        assert!(!moved.is_empty());
+        let elsewhere = moved.iter().find(|l| !l.contains(r#""entity":[52]"#));
+        assert_eq!(elsewhere, None);
+    }
+}
+
+/// `TC_SPINE_ENTITY_002`: the Energy Guard comes back on another entity, and the Controllable
+/// System subscribes to the heartbeat there.
+#[test]
+fn entity_002_a_moved_energy_guard_is_subscribed_to_again() {
+    for direction in [Direction::Consumption, Direction::Production] {
+        let mut pair = common::Pair::with_direction(direction);
+        completes_the_scenario(&mut pair);
+        pair.move_guard(1 + 37);
+        completes_the_scenario(&mut pair);
+        let heartbeat = pair.guard_engine.device().address_of(&[38], 2);
+        let relations = pair.guard_engine.relations().subscriptions();
+        assert!(relations.iter().any(|held| held.server == heartbeat));
+    }
+}
+
+/// `TC_SPINE_RTS_001`: the Energy Guard's client feature has a type nobody would expect.
+#[test]
+fn rts_001_an_arbitrary_client_feature_type_is_tolerated() {
+    completes_with(|from, json| match from {
+        "box" => replaced(
+            json,
+            r#""featureInformation""#,
+            r#""featureType":"Generic""#,
+            r#""featureType":"DeviceClassification""#,
+        ),
+        _ => json,
+    });
+}
+
+/// `TC_SPINE_RTS_002`: nor does a type of a future release matter.
+#[test]
+fn rts_002_an_unknown_client_feature_type_is_tolerated() {
+    completes_with(|from, json| match from {
+        "box" => from_the_future(replaced(
+            json,
+            r#""featureInformation""#,
+            r#""featureType":"Generic""#,
+            r#""featureType":"unsupportedFeatureType""#,
+        )),
+        _ => json,
+    });
+}
+
+/// `TC_SPINE_RTS_003`: of two Energy Guards on one device, the heartbeat of the one that
+/// binds is subscribed to.
+#[test]
+fn rts_003_the_binding_says_which_guard_to_subscribe_to() {
+    use eebus::model::{DeviceType, EntityType};
+    use eebus::spine::node_management;
+
+    let mut pair = common::Pair::new();
+    let mut tool =
+        LocalDevice::new("i:11111", "TestTool-1", DeviceType::ElectricitySupplySystem).unwrap();
+    for entity in [1, 2] {
+        tool.add_entity(
+            LocalEntity::new([entity], EntityType::GridGuard)
+                .with_feature(limitation::client_feature(1))
+                .with_feature(limitation::device_diagnosis_feature(2)),
+        )
+        .unwrap();
+    }
+    let mut tool = Engine::new(tool);
+    for entity in [1, 2] {
+        tool.add_use_case([entity], 1, &eebus::usecases::lpc::ENERGY_GUARD);
+    }
+    let tool_nm = node_management(tool.device().address());
+    let pump_nm = node_management(pair.pump_engine.device().address());
+    let now = Duration::ZERO;
+    for function in [
+        eebus::model::Function::NodeManagementDetailedDiscoveryData,
+        eebus::model::Function::NodeManagementUseCaseData,
+    ] {
+        pair.pump_engine.read(&tool_nm, &pump_nm, function, now);
+    }
+    // The second entity is client A of the case.
+    let client = tool.device().address_of(&[2], 1);
+    for feature in [1, 2] {
+        let server = pair.pump_engine.device().address_of(&[1], feature);
+        tool.request_binding(&client, &server, now);
+    }
+    for _ in 0..32 {
+        for datagram in sent_by(&mut tool) {
+            pair.pump_engine.handle_datagram(&datagram, now);
+        }
+        while let Some(event) = pair.pump_engine.poll_event() {
+            pair.pump.handle_event(&mut pair.pump_engine, &event, now);
+        }
+        for datagram in sent_by(&mut pair.pump_engine) {
+            tool.handle_datagram(&datagram, now);
+        }
+    }
+    let heartbeats: Vec<&FeatureAddress> = tool
+        .relations()
+        .subscriptions()
+        .iter()
+        .map(|held| &held.server)
+        .filter(|server| !is_primary(Some(server)))
+        .collect();
+    assert_eq!(heartbeats, [&tool.device().address_of(&[2], 2)]);
+}
+
+/// `TC_SPINE_RTC_001`: a standard element the use case does not ask for.
+#[test]
+fn rtc_001_an_extra_element_in_a_limit_description_is_ignored() {
+    completes_with(|from, json| match from {
+        "pump" => replaced(
+            json,
+            r#""loadControlLimitDescriptionData""#,
+            r#""scopeType":"activePowerLimit"}"#,
+            r#""scopeType":"activePowerLimit"},{"label":"testLabel"}"#,
+        ),
+        _ => json,
+    });
+}
+
+/// `TC_SPINE_RTC_002`: and one of a future release.
+#[test]
+fn rtc_002_an_unknown_element_in_a_limit_description_is_ignored() {
+    completes_with(|from, json| match from {
+        "pump" => from_the_future(replaced(
+            json,
+            r#""loadControlLimitDescriptionData""#,
+            r#""scopeType":"activePowerLimit"}"#,
+            r#""scopeType":"activePowerLimit"},{"notInAnySchema":"testData"}"#,
+        )),
+        _ => json,
+    });
+}
+
+/// `TC_SPINE_RTC_003`, 030-complete-the-engine/SR-024: `useCaseAvailable` of a server actor
+/// says nothing, so a Controllable System that sends `false` is limited all the same.
+#[test]
+fn rtc_003_the_availability_flag_of_a_server_actor_is_ignored() {
+    completes_with(|from, json| match from {
+        "pump" => replaced(
+            json,
+            r#""useCaseSupport""#,
+            r#"{"scenarioSupport""#,
+            r#"{"useCaseAvailable":false},{"scenarioSupport""#,
+        ),
+        _ => json,
+    });
 }

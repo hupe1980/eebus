@@ -53,7 +53,7 @@ body = "Limits and battery setpoints keep the exact value from the wire. One tab
 
 [[extra.features]]
 title = "Measured conformance"
-body = "Library tests exercise 189 of 203 abstract test cases for the grid use cases. CI exchanges LPC and LPP limits with eebus-go in both roles."
+body = "Library tests exercise 189 of 203 abstract test cases for the grid use cases. CI exchanges LPC and LPP limits with eebus-go and pairs with ship-go, in both roles."
 
 [[extra.faq]]
 q = "What is EEBUS?"
@@ -73,7 +73,15 @@ a = "No. It drives 189 of 203 abstract test cases of LPC, LPP, MPC and MGCP and 
 
 [[extra.faq]]
 q = "Does eebus work with eebus-go?"
-a = "Yes. CI runs eebus-go at a pinned revision and exchanges LPC and LPP limits and failsafe values in both roles, over TLS."
+a = "Yes. CI runs eebus-go at a pinned revision and exchanges LPC and LPP limits and failsafe values in both roles, over TLS. It also pairs with ship-go, the SHIP library of eebus-go, from a QR code."
+
+[[extra.faq]]
+q = "How do EEBUS devices pair?"
+a = "Either a person approves the other device's SKI, or a control unit scans the device's QR code and the SHIP Pairing Service establishes trust in both directions. With eebus the second is one call, `Hub::request_pairing`. See [On a network](@/docs/networking.md)."
+
+[[extra.faq]]
+q = "Can EEBUS control a battery?"
+a = "Yes, with the use case Control of Battery (COB): an energy manager sets charge and discharge power, and the inverter falls back to a failsafe setpoint when the manager goes silent. eebus implements both sides. See [Inverters, PV and batteries](@/docs/storage.md)."
 
 [[extra.faq]]
 q = "Can eebus run on a microcontroller?"

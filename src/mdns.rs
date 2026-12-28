@@ -180,6 +180,15 @@ impl Interface {
 /// How long a peer may believe a record it has not heard again.
 const TTL_SECONDS: u32 = 120;
 
+/// The SRV port of a pairing request (Pairing Service §5.3): required by DNS-SD, and to be
+/// one nothing listens on. IANA reserves this one, so no service is assigned to it.
+#[cfg(feature = "pairing")]
+const UNUSED_PORT: u16 = 1023;
+
+/// The longest DNS label, in bytes, and so the longest instance name.
+#[cfg(feature = "pairing")]
+const MAX_LABEL: usize = 63;
+
 /// The domain mDNS-SD service types live in.
 const LOCAL: &str = ".local.";
 
@@ -262,8 +271,47 @@ pub struct Discovered {
 /// One daemon serves both directions; drop it and the announcement is withdrawn.
 pub struct Mdns {
     daemon: mdns_sd::ServiceDaemon,
-    /// Every registration: the service type it was made under, and its full name.
-    announced: Vec<(&'static str, String)>,
+    /// The full name of every `_ship._tcp` registration.
+    announced: Vec<String>,
+    /// The instance name and addresses last announced.
+    ship: Option<(String, Addresses)>,
+    /// How many pairing requests have been announced: the counter in their names.
+    #[cfg(feature = "pairing")]
+    pairings: u32,
+}
+
+/// A pairing request on the air. Dropping it withdraws the request, with a goodbye.
+#[cfg(feature = "pairing")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pairing")))]
+#[must_use = "dropping it withdraws the request"]
+pub struct AnnouncedPairing {
+    daemon: mdns_sd::ServiceDaemon,
+    fullname: String,
+}
+
+#[cfg(feature = "pairing")]
+impl AnnouncedPairing {
+    /// The instance name it is announced under.
+    pub fn instance(&self) -> String {
+        instance_of(&self.fullname)
+    }
+}
+
+#[cfg(feature = "pairing")]
+impl core::fmt::Debug for AnnouncedPairing {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("AnnouncedPairing")
+            .field(&self.instance())
+            .finish()
+    }
+}
+
+#[cfg(feature = "pairing")]
+impl Drop for AnnouncedPairing {
+    fn drop(&mut self) {
+        // The daemon has stopped, and the announcement with it, or it says goodbye.
+        let _ = self.daemon.unregister(&self.fullname);
+    }
 }
 
 impl core::fmt::Debug for Mdns {
@@ -280,6 +328,9 @@ impl Mdns {
         Ok(Self {
             daemon: mdns_sd::ServiceDaemon::new()?,
             announced: Vec::new(),
+            ship: None,
+            #[cfg(feature = "pairing")]
+            pairings: 0,
         })
     }
 
@@ -297,75 +348,66 @@ impl Mdns {
         port: u16,
         addresses: impl Into<Addresses>,
     ) -> Result<(), MdnsError> {
-        self.register(SERVICE_TYPE, instance, record.to_pairs()?, port, addresses)
+        let addresses = addresses.into();
+        let service = service_info(
+            SERVICE_TYPE,
+            instance,
+            &record.to_pairs()?,
+            port,
+            &addresses,
+        )?;
+        let fullname = service.get_fullname().to_string();
+        self.daemon.register(service)?;
+        self.announced.push(fullname);
+        self.ship = Some((instance.to_string(), addresses));
+        Ok(())
     }
 
-    /// Announces a signed pairing request as `_shippairing._tcp` (Pairing Service §5).
+    /// Announces a signed pairing request as `_shippairing._tcp` (Pairing Service §5), for as
+    /// long as the result is kept.
     ///
-    /// This is `devZ`'s side — a control unit asking to be trusted — and
-    /// [`Requester`](crate::ship::pairing::Requester) says when to call it. `port` is
-    /// required by DNS-SD and meaningless here: §5.3 says it SHALL be one nothing listens
-    /// on, so pass one that is not the SHIP port. The instance name SHOULD be the SHIP
-    /// service's, with a counter appended where more than one request is announced
-    /// (§5.2).
+    /// [`Hub::request_pairing`](crate::runtime::Hub::request_pairing) is `devZ`'s whole side
+    /// and calls this; use it directly only without a hub.
+    ///
+    /// Each request gets a name of its own, the SHIP instance with a counter (§5.2), so a
+    /// corrected one is never taken for the one it replaces (§5.5). It is announced on the
+    /// addresses of the `_ship._tcp` announcement, or on the host's own.
     #[cfg(feature = "pairing")]
     #[cfg_attr(docsrs, doc(cfg(feature = "pairing")))]
     pub fn announce_pairing(
         &mut self,
-        instance: &str,
         announcement: &crate::ship::pairing::PairingAnnouncement,
-        port: u16,
-        addresses: impl Into<Addresses>,
-    ) -> Result<(), MdnsError> {
-        self.register(
+    ) -> Result<AnnouncedPairing, MdnsError> {
+        self.pairings += 1;
+        let ship = self.ship.as_ref();
+        let instance = numbered(
+            ship.map_or(announcement.request.trust_id.as_str(), |(name, _)| name),
+            self.pairings,
+        );
+        let service = service_info(
             PAIRING_SERVICE_TYPE,
-            instance,
-            announcement.to_pairs(),
-            port,
-            addresses,
-        )
-    }
-
-    fn register(
-        &mut self,
-        service_type: &'static str,
-        instance: &str,
-        properties: Vec<(String, String)>,
-        port: u16,
-        addresses: impl Into<Addresses>,
-    ) -> Result<(), MdnsError> {
-        let service = service_info(service_type, instance, &properties, port, &addresses.into())?;
-        let full = service.get_fullname().to_string();
+            &instance,
+            &announcement.to_pairs(),
+            UNUSED_PORT,
+            &ship.map_or_else(Addresses::auto, |(_, addresses)| addresses.clone()),
+        )?;
+        let fullname = service.get_fullname().to_string();
         self.daemon.register(service)?;
-        self.announced.push((service_type, full));
-        Ok(())
+        Ok(AnnouncedPairing {
+            daemon: self.daemon.clone(),
+            fullname,
+        })
     }
 
-    /// Withdraws every announcement this node made.
+    /// Withdraws the `_ship._tcp` announcement. A pairing request stays up: it is withdrawn
+    /// by dropping its [`AnnouncedPairing`].
     ///
     /// SHIP asks a node to stop announcing while it cannot accept another connection, so
     /// this is called when the connection table fills as well as at shutdown.
     pub fn withdraw(&mut self) -> Result<(), MdnsError> {
-        for (_, fullname) in self.announced.drain(..) {
+        for fullname in self.announced.drain(..) {
             self.daemon.unregister(&fullname)?;
         }
-        Ok(())
-    }
-
-    /// Withdraws the pairing requests, leaving the `_ship._tcp` announcement up.
-    ///
-    /// The Pairing Service §4.2 wants the request gone once a connection has held for
-    /// fifteen minutes, and the node itself still findable.
-    pub fn withdraw_pairing(&mut self) -> Result<(), MdnsError> {
-        let mut kept = Vec::with_capacity(self.announced.len());
-        for (service_type, fullname) in self.announced.drain(..) {
-            if service_type == PAIRING_SERVICE_TYPE {
-                self.daemon.unregister(&fullname)?;
-            } else {
-                kept.push((service_type, fullname));
-            }
-        }
-        self.announced = kept;
         Ok(())
     }
 
@@ -613,6 +655,17 @@ fn service_info(
         service = service.enable_addr_auto();
     }
     Ok(service)
+}
+
+/// `<SHIP instance>#<counter>` (Pairing Service §5.2), with the name cut to fit a label.
+#[cfg(feature = "pairing")]
+fn numbered(instance: &str, counter: u32) -> String {
+    let suffix = alloc::format!("#{counter}");
+    let mut end = instance.len().min(MAX_LABEL - suffix.len());
+    while !instance.is_char_boundary(end) {
+        end -= 1;
+    }
+    alloc::format!("{}{suffix}", &instance[..end])
 }
 
 /// Makes an instance name usable as a host name.

@@ -69,6 +69,11 @@ pub struct ShipQr {
     pub brainpool_p256r1_ski: Option<Ski>,
     /// The `brainpoolP384r1` SKI, for nodes that support that curve (SHIP 1.1.0).
     pub brainpool_p384r1_ski: Option<Ski>,
+    /// The fingerprint of the `brainpoolP256r1` certificate (`BFPH256`), which the Pairing
+    /// Service wants beside [`brainpool_p256r1_ski`](Self::brainpool_p256r1_ski).
+    pub brainpool_p256r1_fingerprint: Option<Fingerprint>,
+    /// The fingerprint of the `brainpoolP384r1` certificate (`B2FPH256`).
+    pub brainpool_p384r1_fingerprint: Option<Fingerprint>,
     /// The `secp256r1` public key, hex encoded, offered instead of a certificate URL
     /// when stronger initial trust than a SKI is wanted.
     pub public_key: Option<String>,
@@ -142,6 +147,8 @@ impl ShipQr {
             nominal_power: None,
             brainpool_p256r1_ski: None,
             brainpool_p384r1_ski: None,
+            brainpool_p256r1_fingerprint: None,
+            brainpool_p384r1_fingerprint: None,
             public_key: None,
             certificate_url: None,
             certificate_fingerprint: None,
@@ -235,10 +242,17 @@ impl ShipQr {
             out.push_str(&alloc::format!("{production},{consumption}"));
             out.push(';');
         }
-        if let Some(fingerprint) = &self.certificate_fingerprint {
-            out.push_str("FPH256:");
-            out.push_str(&fingerprint.to_hex());
-            out.push(';');
+        for (key, fingerprint) in [
+            ("FPH256", &self.certificate_fingerprint),
+            ("BFPH256", &self.brainpool_p256r1_fingerprint),
+            ("B2FPH256", &self.brainpool_p384r1_fingerprint),
+        ] {
+            if let Some(fingerprint) = fingerprint {
+                out.push_str(key);
+                out.push(':');
+                out.push_str(&fingerprint.to_hex());
+                out.push(';');
+            }
         }
         if let Some(secret) = &self.pairing_secret {
             out.push_str("SPSEC:");
@@ -301,6 +315,14 @@ impl fmt::Debug for ShipQr {
             .field("nominal_power", &self.nominal_power)
             .field("brainpool_p256r1_ski", &self.brainpool_p256r1_ski)
             .field("brainpool_p384r1_ski", &self.brainpool_p384r1_ski)
+            .field(
+                "brainpool_p256r1_fingerprint",
+                &self.brainpool_p256r1_fingerprint,
+            )
+            .field(
+                "brainpool_p384r1_fingerprint",
+                &self.brainpool_p384r1_fingerprint,
+            )
             .field("public_key", &self.public_key)
             .field("certificate_url", &self.certificate_url)
             .field("certificate_fingerprint", &self.certificate_fingerprint)
@@ -353,12 +375,18 @@ impl FromStr for ShipQr {
                 "TYPE" => qr.device_type = Some(value.to_owned()),
                 "MODEL" => qr.model = Some(value.to_owned()),
                 "SERIAL" => qr.serial = Some(value.to_owned()),
-                "PKEY" | "PBKEY" | "PB2KEY" => qr.public_key = Some(strip_spaces(value)),
-                "CERTURL" | "CERTBURL" | "CERTB2URL" => {
+                "PKEY" => qr.public_key = Some(strip_spaces(value)),
+                "CERTURL" => {
                     let raw = field.split_once(':').map(|(_, v)| v).unwrap_or(value);
                     qr.certificate_url = Some(raw.trim().to_owned());
                 }
                 "FPH256" => qr.certificate_fingerprint = Some(strip_spaces(value).parse()?),
+                "BFPH256" => {
+                    qr.brainpool_p256r1_fingerprint = Some(strip_spaces(value).parse()?);
+                }
+                "B2FPH256" => {
+                    qr.brainpool_p384r1_fingerprint = Some(strip_spaces(value).parse()?);
+                }
                 "SPSEC" => qr.pairing_secret = Some(strip_spaces(value)),
                 "CAT" => {
                     for part in value.split(',').filter(|p| !p.is_empty()) {
@@ -420,12 +448,10 @@ const KNOWN_KEYS: &[&str] = &[
     "MODEL",
     "SERIAL",
     "PKEY",
-    "PBKEY",
-    "PB2KEY",
     "CERTURL",
-    "CERTBURL",
-    "CERTB2URL",
     "FPH256",
+    "BFPH256",
+    "B2FPH256",
     "SPSEC",
     "CAT",
     "NOMINALPOWER",
@@ -541,7 +567,9 @@ mod tests {
                 "NOMINALPOWER" => "0,11000",
                 "ID" => "i:12345_u:1",
                 "SKI" | "BSKI" | "B2SKI" => "5555AAAAFFFF1111CCCC3333EEEEDDDD99992222",
-                "FPH256" => "C74B7855D3479415F62CC01E5F6D9A93EBC676057D85417ADA16FD1384338943",
+                "FPH256" | "BFPH256" | "B2FPH256" => {
+                    "C74B7855D3479415F62CC01E5F6D9A93EBC676057D85417ADA16FD1384338943"
+                }
                 _ => "x",
             };
             let text = alloc::format!("SHIP;{SKI};{key}:{value};ENDSHIP;");
@@ -682,5 +710,32 @@ mod tests {
                 .contains("5555AAAAFFFF1111CCCC3333EEEEDDDD99992222"),
             "and the SKI, which is not secret, is still there: {printed}"
         );
+    }
+
+    /// `TC_SPS_QR_001`: a code for the Pairing Service carries `ID`, `FPH256` and `SPSEC`, and
+    /// a fingerprint for every further curve it names a SKI for. The keys of one curve never
+    /// stand in for another's.
+    #[test]
+    fn a_pairing_code_carries_a_fingerprint_per_curve() {
+        let mut qr = ShipQr::new(Ski::from_bytes([1; 20]), ShipId::new("46925", "HeatPump-1"));
+        qr.certificate_fingerprint = Some(Fingerprint::from_bytes([1; 32]));
+        qr.pairing_secret = Some("7A37DCF81BDB50F8E92CFA4160CCB3DE".into());
+        qr.brainpool_p256r1_ski = Some(Ski::from_bytes([2; 20]));
+        qr.brainpool_p256r1_fingerprint = Some(Fingerprint::from_bytes([2; 32]));
+        qr.brainpool_p384r1_ski = Some(Ski::from_bytes([3; 20]));
+        qr.brainpool_p384r1_fingerprint = Some(Fingerprint::from_bytes([3; 32]));
+        let payload = qr.to_payload();
+        for key in ["ID:", "FPH256:", "SPSEC:", "BFPH256:", "B2FPH256:"] {
+            assert!(payload.contains(&alloc::format!(";{key}")), "{key}");
+        }
+        assert_eq!(payload.parse::<ShipQr>().unwrap(), qr);
+
+        let foreign = payload.replace("ENDSHIP;", "PBKEY:AB;CERTBURL:https://example.com;ENDSHIP;");
+        let read: ShipQr = foreign.parse().unwrap();
+        assert_eq!(
+            (read.public_key.as_ref(), read.certificate_url.as_ref()),
+            (None, None)
+        );
+        assert_eq!(read.to_payload(), foreign, "kept, as what they are");
     }
 }

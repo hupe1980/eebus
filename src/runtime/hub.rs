@@ -137,6 +137,10 @@ const MAX_HELD_REQUESTS: usize = 4;
 #[cfg(feature = "mdns")]
 const MAX_SIGHTINGS: usize = 64;
 
+/// The most nodes dialled at a time on the strength of an announced SHIP ID alone.
+#[cfg(feature = "mdns")]
+const MAX_UNPROVED: usize = 8;
+
 /// Why a connection ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -388,7 +392,8 @@ pub enum HubEvent {
     Found {
         /// What was announced.
         peer: crate::mdns::Discovered,
-        /// Whether this node already trusts it, and so has taken it up.
+        /// Whether this node already trusts it, by its SKI or by a certificate it has yet to
+        /// present, and so has taken it up.
         trusted: bool,
     },
     /// A SHIP node withdrew its announcement, and has been dropped from the redial
@@ -436,6 +441,17 @@ pub enum HubEvent {
         instance: String,
         /// Why it was refused.
         error: crate::ship::pairing::PairingError,
+    },
+    /// A request made with [`Hub::request_pairing`] has done its work and is withdrawn: one
+    /// connection with the device has held for fifteen minutes.
+    ///
+    /// Delete the stored request. §4.2 forbids announcing it again, "after reboot or other
+    /// kinds of connection interruptions".
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "mdns", feature = "pairing"))))]
+    PairingSettled {
+        /// The SHIP ID of the device that now trusts this node.
+        ship_id: String,
     },
     /// The SPINE engine reported something.
     Spine(SpineEvent),
@@ -553,6 +569,9 @@ struct Known {
     /// Where mDNS says it is, and under which instance name. A withdrawal names the
     /// instance and nothing else.
     discovered: Option<(String, Endpoint)>,
+    /// The SHIP ID it was taken up for, while it has not proved the certificate trusted for
+    /// that ID. Its SKI is only a claim until then.
+    unproved: Option<String>,
     /// How many attempts have failed since the last connection that lasted.
     attempts: u32,
     /// When to dial next, if it is not connected. [`None`] once the peer has said it
@@ -573,8 +592,42 @@ impl Known {
 #[derive(Clone, Debug)]
 struct Sighting {
     ski: Ski,
+    #[cfg_attr(not(feature = "mdns"), allow(dead_code))]
+    ship_id: String,
     instance: String,
     endpoint: Endpoint,
+}
+
+/// A pairing request this node has on the air: `devZ`'s end of the Pairing Service.
+#[cfg(all(feature = "mdns", feature = "pairing"))]
+#[derive(Debug)]
+struct Request {
+    /// The device it asks for trust.
+    ship_id: String,
+    requester: crate::ship::pairing::Requester,
+    /// Dropped with the request, which is what withdraws it.
+    _announced: crate::mdns::AnnouncedPairing,
+}
+
+/// Why [`Hub::request_pairing`] could not ask a device for trust. Nothing is announced
+/// then, and no device is trusted that was not before.
+#[cfg(all(feature = "mdns", feature = "pairing"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "mdns", feature = "pairing"))))]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RequestPairingError {
+    /// The QR code is this node's own.
+    #[error("the pairing request is addressed to this node itself")]
+    OwnCode,
+    /// The request could not be built.
+    #[error(transparent)]
+    Request(#[from] crate::ship::pairing::PairingError),
+    /// There was no randomness for the nonce.
+    #[error(transparent)]
+    Random(#[from] crate::tls::TlsError),
+    /// The request could not be announced.
+    #[error(transparent)]
+    Announce(#[from] crate::mdns::MdnsError),
 }
 
 /// `devA`'s end of the SHIP Pairing Service, and the §4.3 policy over it.
@@ -664,6 +717,12 @@ pub struct Hub {
     /// `devA`'s end of the SHIP Pairing Service, once an application has turned it on.
     #[cfg(all(feature = "mdns", feature = "pairing"))]
     pairing: Option<Pairing>,
+    /// `devZ`'s end: the requests on the air, one per device.
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    requests: Vec<Request>,
+    /// Woken by the trust store, so a revocation withdraws a request at once.
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    trust_changed: tokio::sync::watch::Receiver<u64>,
     /// The listener and browse tasks this hub owns, ended with it.
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -673,6 +732,10 @@ impl Hub {
     pub fn new(node: Node, engine: Engine) -> Self {
         let (inbox_tx, inbox) = mpsc::unbounded_channel();
         Self {
+            #[cfg(all(feature = "mdns", feature = "pairing"))]
+            trust_changed: node.trust_store().watch(),
+            #[cfg(all(feature = "mdns", feature = "pairing"))]
+            requests: Vec::new(),
             node: Arc::new(node),
             engine,
             links: Vec::new(),
@@ -1191,6 +1254,7 @@ impl Hub {
                     ski,
                     configured: None,
                     discovered: None,
+                    unproved: None,
                     attempts: 0,
                     next_attempt: Some(now),
                     dialing: None,
@@ -1254,20 +1318,95 @@ impl Hub {
         }
         let endpoint = Endpoint::from(found);
         // By the record, because a renewal may have given the peer a second SKI.
-        let Some(peer) = self.node.trust_store().get(&found.ski) else {
-            self.sightings.retain(|s| s.ski != found.ski);
-            if self.sightings.len() >= MAX_SIGHTINGS {
-                self.sightings.remove(0);
-            }
-            self.sightings.push(Sighting {
-                ski: found.ski,
-                instance: found.instance.clone(),
+        if let Some(peer) = self.node.trust_store().get(&found.ski) {
+            self.note_discovered(peer.ski(), found.instance.clone(), endpoint);
+            return true;
+        }
+        self.set_aside(Sighting {
+            ski: found.ski,
+            ship_id: found.record.id.as_str().into(),
+            instance: found.instance.clone(),
+            endpoint,
+        });
+        self.take_up_expected();
+        self.known
+            .iter()
+            .any(|k| k.ski == found.ski && k.unproved.is_some())
+    }
+
+    /// Keeps what mDNS said of a peer that is not to be dialled, until that changes.
+    #[cfg(feature = "mdns")]
+    fn set_aside(&mut self, sighting: Sighting) {
+        self.sightings.retain(|s| s.ski != sighting.ski);
+        if self.sightings.len() >= MAX_SIGHTINGS {
+            self.sightings.remove(0);
+        }
+        self.sightings.push(sighting);
+    }
+
+    /// Stops dialling a node that is no longer trusted. mDNS reports a peer once, so where it
+    /// is stays on hand for the day it is trusted again.
+    #[cfg(feature = "mdns")]
+    fn release(&mut self, ski: &Ski, ship_id: &str) {
+        let Some(index) = self.known.iter().position(|k| &k.ski == ski) else {
+            return;
+        };
+        if let Some((instance, endpoint)) = self.known.remove(index).discovered {
+            self.set_aside(Sighting {
+                ski: *ski,
+                ship_id: ship_id.into(),
+                instance,
                 endpoint,
             });
-            return false;
-        };
-        self.note_discovered(peer.ski(), found.instance.clone(), endpoint);
-        true
+        }
+    }
+
+    /// Dials the nodes on the network whose certificate is trusted and has not been seen yet.
+    ///
+    /// They are found by SHIP ID (Pairing Service §4.1), which anybody may announce, so the
+    /// number taken up is bounded, and TLS decides whether one gets in.
+    #[cfg(feature = "mdns")]
+    fn take_up_expected(&mut self) {
+        let store = self.node.trust_store().clone();
+        let mut index = 0;
+        while let Some(sighting) = self.sightings.get(index) {
+            let unproved = self.known.iter().filter(|k| k.unproved.is_some()).count();
+            if unproved >= MAX_UNPROVED || store.expected(&sighting.ship_id).is_none() {
+                index += 1;
+                continue;
+            }
+            let Sighting {
+                ski,
+                ship_id,
+                instance,
+                endpoint,
+            } = self.sightings.remove(index);
+            self.note_discovered(ski, instance, endpoint);
+            if let Some(known) = self.known.iter_mut().find(|k| k.ski == ski) {
+                known.unproved = Some(ship_id);
+            }
+        }
+    }
+
+    /// Drops what was dialled for a certificate that has since been presented, by this node
+    /// or another, or is no longer trusted.
+    #[cfg(feature = "mdns")]
+    fn settle_unproved(&mut self) {
+        let store = self.node.trust_store();
+        let mut released = Vec::new();
+        for known in &mut self.known {
+            let Some(ship_id) = &known.unproved else {
+                continue;
+            };
+            if store.is_trusted(&known.ski) {
+                known.unproved = None;
+            } else if store.expected(ship_id).is_none() && known.configured.is_none() {
+                released.push((known.ski, ship_id.clone()));
+            }
+        }
+        for (ski, ship_id) in released {
+            self.release(&ski, &ship_id);
+        }
     }
 
     /// Forgets where mDNS said a peer was, once the announcement is withdrawn.
@@ -1446,10 +1585,7 @@ impl Hub {
             return;
         };
         if now < pairing.accepts_at(paired) {
-            let for_this_node = pairs
-                .iter()
-                .any(|(key, value)| key == "forId" && value == self.node.ship_id());
-            if for_this_node {
+            if crate::ship::pairing::value_of(&pairs, "forId") == Some(self.node.ship_id()) {
                 if pairing.held.len() >= MAX_HELD_REQUESTS {
                     pairing.held.remove(0);
                 }
@@ -1488,12 +1624,16 @@ impl Hub {
             pairing.last_exchange = Some(now);
         }
         let former = former.filter(|_| displaced.is_some());
+        // §4.2 step 3: both ends dial, whichever finds the other first.
+        self.take_up_expected();
         // Before the disconnection it causes.
         self.pending.push_back(HubEvent::Paired { unit, displaced });
         // A unit that has been displaced is gone: its connection is not authorised any
         // more, and leaving it up would let the old control unit keep writing limits.
         if let Some(former) = former {
+            let ship_id = former.ship_id.unwrap_or_default();
             for ski in former.keys.skis() {
+                self.release(&ski, &ship_id);
                 self.close(&ski, ConnectionCloseReason::RemovedConnection);
             }
         }
@@ -1534,6 +1674,153 @@ impl Hub {
                 pairing.last_exchange = Some(now);
             }
         }
+    }
+
+    /// Asks a device for trust: `devZ`'s end of the SHIP Pairing Service, a control unit's.
+    ///
+    /// Everything it takes comes off the device's QR code. The hub trusts the device's
+    /// certificate, dials the device as soon as [`browse`](Self::browse) finds it, and
+    /// announces a signed request that makes the device trust this node in return. The
+    /// request stays up until one connection has held for fifteen minutes (§4.2), which is
+    /// [`HubEvent::PairingSettled`].
+    ///
+    /// Until then the application stores the QR code, beside the trust store, and calls this
+    /// again after a restart. Calling it again for the same SHIP ID is also how a mistyped
+    /// secret is corrected (§5.5): the earlier request is withdrawn first.
+    ///
+    /// # Errors
+    ///
+    /// Where the request cannot be announced, a device that was not trusted before is not
+    /// trusted afterwards.
+    ///
+    /// ```no_run
+    /// # fn example(hub: &mut eebus::runtime::Hub, mdns: &mut eebus::mdns::Mdns, scanned: &str)
+    /// #     -> Result<(), Box<dyn std::error::Error>> {
+    /// use eebus::ship::pairing::PairingTarget;
+    ///
+    /// hub.request_pairing(mdns, PairingTarget::from_qr(&scanned.parse()?)?)?;
+    /// # Ok(()) }
+    /// ```
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "mdns", feature = "pairing"))))]
+    pub fn request_pairing(
+        &mut self,
+        mdns: &mut crate::mdns::Mdns,
+        target: crate::ship::pairing::PairingTarget,
+    ) -> Result<(), RequestPairingError> {
+        use crate::ship::pairing::{Nonce, Requester};
+
+        let ship_id: String = target.ship_id().as_str().into();
+        if ship_id == self.node.ship_id() || target.fingerprint() == self.node.fingerprint() {
+            return Err(RequestPairingError::OwnCode);
+        }
+        let mut nonce = [0; Nonce::LEN];
+        crate::tls::random(&mut nonce)?;
+        let announcement = target.request(
+            self.node.ship_id(),
+            self.node.fingerprint(),
+            Nonce::from_bytes(nonce),
+        )?;
+
+        let known = self.node.trust_store().knows(&ship_id);
+        // §5.5: the goodbye goes out before the request that corrects it.
+        self.requests.retain(|request| request.ship_id != ship_id);
+        // §4.2 step 1: trust, and a connection attempt, come before the announcement.
+        let store = self.node.trust_store().clone();
+        store.trust_certificate(ship_id.clone(), target.fingerprint());
+        for link in &self.links {
+            if link.connection.peer_fingerprint() == target.fingerprint() {
+                store.admit(link.ski, &target.fingerprint());
+            }
+        }
+        if let Some((ski, pin)) = target.pin() {
+            self.node.enter_pin(ski, pin);
+        }
+        self.take_up_expected();
+        // Also a device that once removed this node: the installer is standing in front of it.
+        let mut skis = store.skis_of(&ship_id);
+        let unproved = self
+            .known
+            .iter()
+            .filter(|k| k.unproved.as_ref() == Some(&ship_id));
+        skis.extend(unproved.map(|k| k.ski));
+        for ski in skis {
+            self.redial_now(&ski);
+        }
+        self.redial(self.now());
+
+        match mdns.announce_pairing(&announcement) {
+            Ok(announced) => {
+                self.requests.push(Request {
+                    ship_id,
+                    requester: Requester::new(announcement),
+                    _announced: announced,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                if !known {
+                    self.cancel_pairing(&ship_id);
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Withdraws trust in a device, and with it the request for its trust, if one is up.
+    ///
+    /// §4.2: the request is gone "immediately". The device is no longer dialled, and an open
+    /// connection to it is closed. [Forgetting](super::TrustStore::forget_ship_id) the device
+    /// in the trust store withdraws the request too. Returns whether there was anything to
+    /// withdraw.
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "mdns", feature = "pairing"))))]
+    pub fn cancel_pairing(&mut self, ship_id: &str) -> bool {
+        let known = self.node.trust_store().knows(ship_id);
+        let announced = self.requests.len();
+        self.requests.retain(|request| request.ship_id != ship_id);
+        for ski in self.node.trust_store().forget_ship_id(ship_id) {
+            self.release(&ski, ship_id);
+            self.close(&ski, ConnectionCloseReason::RemovedConnection);
+        }
+        known || self.requests.len() != announced
+    }
+
+    /// Keeps the requests on the air in step with the trust store and the connections.
+    /// Returns whether one was settled.
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    fn follow_requests(&mut self) -> bool {
+        if self.requests.is_empty() {
+            return false;
+        }
+        let now = self.now();
+        let store = self.node.trust_store().clone();
+        // The SHIP ID is on the record since the device presented its certificate, and stays
+        // on it when the device renews that.
+        let connected: Vec<String> = self
+            .links
+            .iter()
+            .filter_map(|link| store.get(&link.ski)?.ship_id)
+            .collect();
+        let before = self.pending.len();
+        let pending = &mut self.pending;
+        self.requests.retain_mut(|request| {
+            let requester = &mut request.requester;
+            match connected.contains(&request.ship_id) {
+                true if !requester.is_connected() => requester.on_connected(now),
+                false => requester.on_disconnected(),
+                true => {}
+            }
+            requester.handle_timeout(now);
+            if requester.is_settled() {
+                pending.push_back(HubEvent::PairingSettled {
+                    ship_id: core::mem::take(&mut request.ship_id),
+                });
+                return false;
+            }
+            store.knows(&request.ship_id)
+        });
+        self.pending.len() > before
     }
 
     /// Browses for `_ship._tcp` on `mdns` for as long as the hub lives.
@@ -1807,7 +2094,7 @@ impl Hub {
                 continue;
             }
             #[cfg(all(feature = "mdns", feature = "pairing"))]
-            if self.evaluate_held_requests() {
+            if self.evaluate_held_requests() || self.follow_requests() {
                 continue;
             }
 
@@ -1825,9 +2112,24 @@ impl Hub {
 
             self.turn = self.turn.wrapping_add(1);
             let wake = {
+                #[cfg(all(feature = "mdns", feature = "pairing"))]
+                let requesting = !self.requests.is_empty();
                 let Hub {
-                    inbox, links, turn, ..
+                    inbox,
+                    links,
+                    turn,
+                    #[cfg(all(feature = "mdns", feature = "pairing"))]
+                    trust_changed,
+                    ..
                 } = &mut *self;
+                // A request is withdrawn as soon as the trust behind it is.
+                let revoked = async {
+                    #[cfg(all(feature = "mdns", feature = "pairing"))]
+                    if requesting && trust_changed.changed().await.is_ok() {
+                        return;
+                    }
+                    core::future::pending::<()>().await;
+                };
                 let wait = deadline.map(|at| at.saturating_sub(now));
                 let start = *turn;
                 // Every branch is cancel-safe: the channel hands a message over whole
@@ -1843,6 +2145,7 @@ impl Hub {
                         None => Wake::Deadline,
                     },
                     io = core::future::poll_fn(|cx| poll_io(links, start, cx)) => io,
+                    () = revoked => Wake::Deadline,
                     _ = tokio::time::sleep(wait.unwrap_or(Duration::ZERO)), if wait.is_some() => {
                         Wake::Deadline
                     }
@@ -2068,6 +2371,7 @@ impl Hub {
         if let Some(merged) = same.into_iter().reduce(|a, b| Known {
             configured: a.configured.or(b.configured),
             discovered: b.discovered.or(a.discovered),
+            unproved: a.unproved.or(b.unproved),
             dialing: a.dialing.or(b.dialing),
             next_attempt: a.next_attempt.or(b.next_attempt),
             ..a
@@ -2475,6 +2779,12 @@ impl Hub {
         {
             consider(pairing.accepts_at(self.node.trust_store().unit().is_some()));
         }
+        #[cfg(all(feature = "mdns", feature = "pairing"))]
+        for request in &self.requests {
+            if let Some(at) = request.requester.poll_timeout() {
+                consider(at);
+            }
+        }
         for link in &self.links {
             // SHIP timers are on the connection's clock; convert to the hub's.
             if let Some(at) = link.connection.poll_timeout() {
@@ -2623,6 +2933,8 @@ impl Hub {
     /// Starts a dial for every remembered peer that is not connected, not already being
     /// dialled, and whose backoff has expired.
     fn redial(&mut self, now: Duration) {
+        #[cfg(feature = "mdns")]
+        self.settle_unproved();
         let due: Vec<(Ski, Vec<Endpoint>)> = self
             .known
             .iter()
@@ -2631,7 +2943,18 @@ impl Hub {
                     && known.next_attempt.is_some_and(|at| now >= at)
                     && !self.links.iter().any(|l| l.ski == known.ski)
             })
-            .map(|known| (known.ski, known.endpoints()))
+            .map(|known| {
+                #[cfg_attr(not(feature = "mdns"), expect(unused_mut))]
+                let mut endpoints = known.endpoints();
+                #[cfg(feature = "mdns")]
+                if let Some(ship_id) = &known.unproved {
+                    let expected = self.node.trust_store().expected(ship_id);
+                    for endpoint in &mut endpoints {
+                        endpoint.fingerprint = expected;
+                    }
+                }
+                (known.ski, endpoints)
+            })
             .collect();
         for (ski, endpoints) in due {
             self.spawn_dial(endpoints, Some(ski));
@@ -2770,6 +3093,10 @@ impl core::fmt::Display for Disconnect {
     }
 }
 
+#[cfg(all(test, feature = "mdns", feature = "pairing"))]
+#[path = "hub_pairing_tests.rs"]
+mod pairing_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2878,7 +3205,7 @@ mod tests {
 
         for withdrawn in [false, true] {
             let trust = super::super::TrustStore::new();
-            let old = PairedUnit::new("i:1_u:Old", Fingerprint::from_bytes([1; 32]), "secp256r1");
+            let old = PairedUnit::new("i:1_u:Old", Fingerprint::from_bytes([1; 32]));
             trust.trust_unit(old.clone());
             let mut hub = a_hub(trust.clone());
             let secret = || PairingSecret::from_hex("7A37DCF81BDB50F8E92CFA4160CCB3DE").unwrap();
@@ -2937,7 +3264,7 @@ mod tests {
             "i:1_u:Old",
             super::super::TrustStore::with([hub.node().ski()]),
         );
-        let old = PairedUnit::new("i:1_u:Old", unit.fingerprint(), "secp256r1");
+        let old = PairedUnit::new("i:1_u:Old", unit.fingerprint());
         trust.trust_unit(old);
         hub.accept_pairing_requests(Receiver::new(hub.ship_id(), hub.fingerprint(), secret()));
 

@@ -130,6 +130,11 @@ The two usually run over the same connection at the same time, and one `EvActor`
 `ceiling()` is what the car may not exceed, and `offer()` is the surplus, which is never more
 than the ceiling.
 
+A car with no flexibility left, because its battery is full or its driver is in a hurry, stops
+taking surplus ([OSCEV-009]): `ev.set_flexible(&mut engine, false, now)`. The manager hears
+`GuardEvent::PurposesChanged`, keeps what it required, and writes it again when the car
+resumes. OPEV is untouched.
+
 They are one implementation, `usecases::emobility::charging`, pointed by a `Purpose` —
 the same shape as `Direction` for [LPC and LPP](@/docs/limitation.md).
 

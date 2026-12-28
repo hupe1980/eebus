@@ -16,7 +16,7 @@ Install with `cargo add eebus --features full`, or `--no-default-features` for t
 - [LPC and LPP](https://hupe1980.github.io/eebus/docs/limitation/): power limits, failsafe values, Energy Guard and Controllable System
 - [MPC and MGCP](https://hupe1980.github.io/eebus/docs/monitoring/): power monitoring
 - [E-mobility](https://hupe1980.github.io/eebus/docs/e-mobility/): EVSECC, EVCC, OPEV, OSCEV, EVCEM, EVSOC, EVCS
-- [Inverters, PV and batteries](https://hupe1980.github.io/eebus/docs/storage/): MOI, MPS, MOB, COB
+- [Inverters, PV and batteries](https://hupe1980.github.io/eebus/docs/storage/): MOI, MPS and MOB report, COB controls a battery
 - [Heat pumps](https://hupe1980.github.io/eebus/docs/hot-water/): the HVAC use cases and OHPCF
 - [Sign conventions](https://hupe1980.github.io/eebus/docs/sign-conventions/)
 
@@ -26,11 +26,12 @@ Install with `cargo add eebus --features full`, or `--no-default-features` for t
 
 ## Deploy
 
-- [Networking and pairing](https://hupe1980.github.io/eebus/docs/networking/)
+- [Networking and pairing](https://hupe1980.github.io/eebus/docs/networking/): pairing by SKI, PIN or QR code, mDNS discovery, reconnection
 - [Security model](https://hupe1980.github.io/eebus/docs/security/)
 - [Embedded targets](https://hupe1980.github.io/eebus/docs/embedded/)
 
 ## Evidence
 
 - [Status](https://hupe1980.github.io/eebus/docs/status/): what is proven and what is not
-- [Conformance](https://hupe1980.github.io/eebus/docs/conformance/) and [certification test cases](https://hupe1980.github.io/eebus/docs/certification/)
+- [Conformance](https://hupe1980.github.io/eebus/docs/conformance/): test cases covered, interop with eebus-go and ship-go
+- [Certification test cases](https://hupe1980.github.io/eebus/docs/certification/)

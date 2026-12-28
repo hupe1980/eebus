@@ -29,18 +29,20 @@ figure per specification and asserts the uncovered cases by name, in both direct
 
 | Test specification | Named by a test |
 |---|---|
-| SHIP TS 1.0.0 | 29/33 |
-| SPINE TS 1.0.0 | 21/31 |
-| SHIP Pairing Service TestSpec 1.0.0 | 0/40 |
+| SHIP TS 1.0.0 | 32/33 |
+| SPINE TS 1.0.0 | 31/31 |
+| SHIP Pairing Service TestSpec 1.0.0 | 37/40 |
 
 ```sh
 cargo test --test conformance -- --nocapture protocol
 ```
 
-prints the table and the uncovered cases. Every case in these three specifications is
-mandatory *where it applies*, and the parameter sheet decides where: a SHIP case that
-needs an announced SHIP server applies only where `PAR_shipSvc` is `"yes"`, a SPINE case
-about the Energy Guard only to a device whose `DUT Actor` includes `EG`.
+prints the table and the uncovered cases, each with its reason. Three cover an option of the
+parameter sheet this implementation does not take, and one is the device's to answer. Every
+case in these three specifications is mandatory *where it applies*, and the parameter sheet
+decides where: a SHIP case that needs an announced SHIP server applies only where
+`PAR_shipSvc` is `"yes"`, a SPINE case about the Energy Guard only to a device whose `DUT
+Actor` includes `EG`.
 
 ```rust
 use eebus::conformance::protocol::{ParameterSheet, Specification};
@@ -132,10 +134,9 @@ failsafe at bay.
 `hello: pending` state and reported; approving its SKI completes the handshake it is
 waiting in, refusing it answers `hello: aborted`.
 
-**The SHIP Pairing Service is implemented, and trusts a certificate.** No reference
-implementation has it. Its request names no SKI, so the trust store holds a `PairedUnit`
-beside its SKI records and admits a peer whose fingerprint matches — which §10.2 says
-"SHALL be seen like a successful trust in an SKI".
+**The SHIP Pairing Service trusts a certificate.** Its request names no SKI, so the trust
+store holds a `PairedUnit` beside its SKI records and admits a peer whose fingerprint
+matches — which §10.2 says "SHALL be seen like a successful trust in an SKI".
 
 **A write the application never decides is abandoned** once §5.2.5's maximum response delay
 has passed, and reported as `SpineEvent::WriteAbandoned`: an answer after that would reach a

@@ -9,7 +9,7 @@ use crate::model::{
 };
 use crate::spine::{Engine, ErrorNumber, RemoteDevice, SpineEvent, WriteRequest};
 use crate::usecases::UnitId;
-use crate::usecases::emobility::evsecc;
+use crate::usecases::emobility::{evsecc, oscev};
 use crate::usecases::exchange::{Presence, describe_entries, publish_entries};
 
 use super::payload::{
@@ -278,6 +278,10 @@ pub enum EvRefused {
     /// The engine could not store it.
     #[error("the write could not be stored")]
     NotStored,
+    /// It offers self-produced current while the car takes none
+    /// ([`EvActor::set_flexible`]).
+    #[error("the car takes no self-produced current at present")]
+    NotFlexible,
 }
 
 /// A car playing OPEV, OSCEV or both, wired to a SPINE engine.
@@ -320,6 +324,8 @@ pub struct EvActor {
     /// Who wrote the limits that are standing.
     writer: Option<AddressDevice>,
     last_source: CurrentSource,
+    /// Whether the car can take self-produced current ([OSCEV-009]).
+    flexible: bool,
 }
 
 impl EvActor {
@@ -345,6 +351,7 @@ impl EvActor {
             guard_live: false,
             writer: None,
             last_source: CurrentSource::NotYetCurtailed,
+            flexible: true,
         }
     }
 
@@ -396,6 +403,35 @@ impl EvActor {
             .as_ref()
             .map(|charging| charging.effective_currents().at_most(&self.ceiling()))
             .unwrap_or_default()
+    }
+
+    /// Stops or resumes taking self-produced current ([OSCEV-009]): a car without
+    /// flexibility, because its battery is full or its driver is in a hurry, "SHALL stop to
+    /// support this scenario".
+    ///
+    /// Peers are told that scenario 1 of OSCEV is gone, and no offer stands until it is back
+    /// and the manager has written a new one. OPEV and its ceiling are untouched. Returns
+    /// whether anything changed.
+    pub fn set_flexible(&mut self, engine: &mut Engine, flexible: bool, now: Duration) -> bool {
+        let Some(charging) = &mut self.recommendation else {
+            return false;
+        };
+        if core::mem::replace(&mut self.flexible, flexible) == flexible {
+            return false;
+        }
+        if !flexible {
+            charging.limit = None;
+        }
+        let scenarios: &[u32] = if flexible { &[1, 2, 3] } else { &[2, 3] };
+        let entity = crate::spine::entity_path(&self.load_control);
+        engine.set_scenarios(&entity, &oscev::EV, scenarios, now);
+        self.publish_limits(engine, now);
+        true
+    }
+
+    /// Whether the car takes self-produced current ([`set_flexible`](Self::set_flexible)).
+    pub fn is_flexible(&self) -> bool {
+        self.flexible
     }
 
     /// Publishes what this car serves: the limit descriptions and limits, the parameter
@@ -634,6 +670,16 @@ impl EvActor {
             let standing = charging.limit().unwrap_or(charging.safe_current());
             let limits = PhaseLimits::own(purpose, &self.phases);
             if let Some(currents) = read_limits(&write.data, &write.resolved, &limits, standing)? {
+                if purpose == Purpose::SelfConsumption && !self.flexible {
+                    // A full write carries the withdrawn entries too, not active.
+                    if PHASES
+                        .into_iter()
+                        .any(|phase| currents.get(phase).is_some())
+                    {
+                        return Err(EvRefused::NotFlexible);
+                    }
+                    continue;
+                }
                 charging.on_limit(currents, now);
                 addressed = true;
             }

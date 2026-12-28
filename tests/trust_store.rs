@@ -43,6 +43,42 @@ fn a_store_survives_a_round_trip_through_json() {
     assert!(!json.contains("\"name\": null"), "{json}");
 }
 
+/// A device trusted by its certificate, before it has shown an SKI, is still trusted after a
+/// restart, and forgetting it by SHIP ID leaves nothing of it in the file.
+#[test]
+fn a_certificate_yet_to_be_presented_survives_the_round_trip() {
+    let device = "i:46925_u:HeatPump-1";
+    let fingerprint = eebus::cert::self_signed(eebus::cert::CertParams::new(device))
+        .expect("a certificate")
+        .fingerprint();
+    let store = TrustStore::new();
+    store.trust_certificate(device, fingerprint);
+
+    let restored = TrustStore::from_json(&store.to_json().unwrap()).expect("readable");
+    assert!(restored.is_certificate_trusted(&fingerprint));
+    assert!(!restored.is_empty());
+    assert!(restored.peers().is_empty(), "no SKI is claimed for it");
+
+    assert!(restored.forget_ship_id(device).is_empty());
+    assert!(!restored.is_certificate_trusted(&fingerprint));
+    assert!(!restored.to_json().unwrap().contains(device));
+}
+
+/// A device asked for its trust again after a restart is in the store twice, by SKI and by
+/// the certificate it has yet to present. Forgetting its SKI forgets it.
+#[test]
+fn forgetting_a_peer_forgets_its_expected_certificate() {
+    let device = "i:46925_u:HeatPump-1";
+    let identity = eebus::cert::self_signed(eebus::cert::CertParams::new(device)).unwrap();
+    let store = TrustStore::new();
+    store.remember(TrustedPeer::new(identity.ski).with_ship_id(device));
+    store.trust_certificate(device, identity.fingerprint());
+
+    store.forget(&identity.ski);
+    assert!(!store.is_certificate_trusted(&identity.fingerprint()));
+    assert!(store.is_empty());
+}
+
 /// SHIP §12.2.2: "at least the SHIP node SHALL offer a possibility to delete all stored
 /// foreign public keys".
 #[test]

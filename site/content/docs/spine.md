@@ -82,6 +82,17 @@ engine.modify_entity(&[1], |entity| entity.remove_feature(AddressFeature(3)), no
 that were added, removed or redeclared. Removing an entity or a feature also releases the
 bindings and subscriptions that named it, and withdraws the use cases anchored on it.
 
+A use case can go while its entity stays, as OSCEV does for a car without flexibility:
+
+```rust
+engine.set_scenarios(&[1], &oscev::EV, &[2, 3], now);     // scenario 1 is gone; subscribers hear it
+engine.set_scenarios(&[1], &oscev::EV, &[], now);         // the whole use case is
+engine.set_available(&[1], &lpc::ENERGY_GUARD, false, now); // a client actor that cannot act now
+```
+
+`useCaseAvailable` belongs to client actors only (IG §2.2): the engine does not send it for a
+server actor and ignores it from one.
+
 * **Subscribe, or hear nothing.** §7.5.4: "a device that uses use case discovery **should
   always subscribe** to use case discovery". An *arrival* shows up in any re-read; a
   *departure* does not, because a discovery document merges. Only `lastStateChange: removed`
@@ -271,7 +282,7 @@ it, and it is how long the engine holds a *deferred write* on that feature open.
 A `resultData` carrying an error is a completed exchange, and §2.6.1 forbids retrying it.
 For no answer at all, §2.6.2 gives the escalation path: retry after 30 seconds, then 5
 minutes, then 15, then give up. `RETRY_SCHEDULE` holds those numbers, and the engine walks
-them.
+them. The first retry leaves 30 seconds after the request: the ten for an answer, then twenty.
 
 Each retry goes out under a new `msgCounter`, and the acknowledgement still arrives under
 the counter you were handed. `Engine::request_for` maps the counter of any transmission to

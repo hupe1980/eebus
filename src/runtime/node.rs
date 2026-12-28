@@ -61,6 +61,11 @@ pub struct Endpoint {
     /// hands and the device that has it now may be connected already. [`None`] takes
     /// whoever answers.
     pub ski: Option<Ski>,
+    /// The certificate expected there, for a peer known by that alone (Pairing Service §10.2).
+    ///
+    /// Any other is refused with [`ConnectionError::UnexpectedCertificate`] before SHIP
+    /// starts, and nobody is asked to trust it.
+    pub fingerprint: Option<Fingerprint>,
 }
 
 impl From<SocketAddr> for Endpoint {
@@ -70,6 +75,7 @@ impl From<SocketAddr> for Endpoint {
             host: None,
             path: DEFAULT_PATH.into(),
             ski: None,
+            fingerprint: None,
         }
     }
 }
@@ -83,6 +89,7 @@ impl From<&crate::mdns::Discovered> for Endpoint {
             host: Some(found.host.clone()),
             path: found.record.path.clone(),
             ski: Some(found.ski),
+            fingerprint: None,
         }
     }
 }
@@ -546,6 +553,7 @@ impl Node {
             host: None,
             path: DEFAULT_PATH.into(),
             ski: None,
+            fingerprint: None,
         };
         let (stream, _) = endpoint.open().await?;
         self.connect_over_reporting(stream, &endpoint, None).await
@@ -587,6 +595,12 @@ impl Node {
             {
                 let found = peer.ski;
                 return Err(ConnectionError::UnexpectedPeer { expected, found });
+            }
+            if let Some(expected) = endpoint.fingerprint
+                && expected != peer.fingerprint
+            {
+                let found = peer.fingerprint;
+                return Err(ConnectionError::UnexpectedCertificate { expected, found });
             }
 
             let mut request = uri

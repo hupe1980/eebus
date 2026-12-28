@@ -177,35 +177,32 @@ store and the replay guard. One addressed to this node that fails arrives as
 `HubEvent::PairingRefused`, the mistyped-secret case §5.5 expects to be corrected; a
 request for *another* node is not reported at all.
 
-**`devZ` sends them**, from the other device's QR payload:
+**`devZ` sends them**, in one call with the other device's QR payload:
 
 ```rust
-let qr: ShipQr = payload.parse()?;                  // ID, FPH256 and SPSEC come off it
-let request = PairingRequest::new(
-    qr.id.unwrap().as_str(), qr.certificate_fingerprint.unwrap(),
-    node.ship_id(), node.fingerprint(), Nonce::from_bytes(random),
-);
-let mut requester = Requester::new(request.sign(&secret)?);
+use eebus::ship::pairing::PairingTarget;
 
-// after construction, and after every hub event
-match requester.poll_action() {
-    Some(RequesterAction::Announce) => mdns.announce_pairing(&instance, requester.announcement(), port, Addresses::auto())?,
-    Some(RequesterAction::Withdraw) => mdns.withdraw_pairing()?,
-    None => {}
-}
+hub.browse(&mdns)?;
+hub.request_pairing(&mut mdns, PairingTarget::from_qr(&payload.parse()?)?)?;
 ```
 
-`Requester` is §4.2's timing, sans-IO. The request goes up **when it is configured**, not
-when a connection succeeds — `devA` cannot trust `devZ` until it has heard it. A connection
-decides when it comes *down*: `on_connected` starts the clock, `on_disconnected` stops it,
-and fifteen uninterrupted minutes settle it for good, reboots included. The SRV port is
-required by DNS-SD but unused: §5.3 says it SHALL be one nothing listens on.
+The hub trusts the certificate the QR code names, announces the signed request, and dials the
+device once discovery finds it. After fifteen uninterrupted minutes of connection the request
+comes down and `HubEvent::PairingSettled` follows (§4.2). Until then store the QR payload and
+make the same call after a restart. A second call for the same SHIP ID replaces the first,
+which is how a mistyped secret is corrected; `cancel_pairing(ship_id)` withdraws the request
+and the trust.
 
-**What gets trusted is a certificate**, not a key identifier — the request names no SKI —
-so the store holds a `PairedUnit` beside its `TrustedPeer`s, and a matching fingerprint
-admits a peer exactly as an approved SKI would (§10.2). The SKI is recorded once a
-connection proves one, so persist on `Connected` as well as on `Paired`. A node holds
-**one** unit (§10.3): pairing a second untrusts the first and closes its connection.
+`ship::pairing::Requester` is the same timing without a hub, for your own event loop.
+`Mdns::announce_pairing` returns the announcement as a handle, and dropping it says goodbye.
+
+**What gets trusted is a certificate**, not a key identifier — the request names no SKI — so
+the store holds a `PairedUnit` beside its `TrustedPeer`s, and a matching fingerprint admits
+a peer exactly as an approved SKI would (§10.2). `TrustStore::trust_certificate` is the same
+trust for a device whose SKI is not known yet, and `forget_ship_id` withdraws it. The SKI is
+recorded once a connection proves one, so persist on `Connected` as well as on `Paired`. A
+node holds **one** unit (§10.3): pairing a second untrusts the first and closes its
+connection.
 
 **A working pairing is not replaceable.** §4.3 stops `devA` processing requests once it
 has accepted one, and resumes only after fifteen minutes of being unable to reach the unit
