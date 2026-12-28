@@ -187,7 +187,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(SessionMeasurementRelationData => SessionMeasurementRelationListDataSelectors { session_id } unsupported { measurement_id: "measurementId" });
+crate::eebus_selectors!(SessionMeasurementRelationData => SessionMeasurementRelationListDataSelectors { session_id } unsupported { measurement_id });
 
 crate::eebus_struct! {
     /// `SessionMeasurementRelationListDataType`.

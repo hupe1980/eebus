@@ -47,7 +47,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(PowerSequenceAlternativesRelationData => PowerSequenceAlternativesRelationListDataSelectors { alternatives_id } unsupported { sequence_id: "sequenceId" });
+crate::eebus_selectors!(PowerSequenceAlternativesRelationData => PowerSequenceAlternativesRelationListDataSelectors { alternatives_id } unsupported { sequence_id });
 
 crate::eebus_struct! {
     /// `PowerSequenceAlternativesRelationListDataType`.
@@ -234,7 +234,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(PowerSequencePriceData => PowerSequencePriceListDataSelectors { sequence_id } unsupported { potential_start_time_interval: "potentialStartTimeInterval" });
+crate::eebus_selectors!(PowerSequencePriceData => PowerSequencePriceListDataSelectors { sequence_id } unsupported { potential_start_time_interval });
 
 crate::eebus_struct! {
     /// `PowerSequencePriceListDataType`.

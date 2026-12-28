@@ -42,7 +42,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::net::IpAddr;
+use core::net::{IpAddr, SocketAddr, SocketAddrV6};
 
 use crate::ship::{DiscoveryError, PAIRING_SERVICE_TYPE, SERVICE_TYPE, ShipTxtRecord, Ski};
 
@@ -177,6 +177,9 @@ impl Interface {
     }
 }
 
+/// How long a peer may believe a record it has not heard again.
+const TTL_SECONDS: u32 = 120;
+
 /// The domain mDNS-SD service types live in.
 const LOCAL: &str = ".local.";
 
@@ -238,21 +241,20 @@ pub struct Discovered {
     pub ski: Ski,
     /// The rest of the TXT record: SHIP ID, brand, model, device categories.
     pub record: ShipTxtRecord,
-    /// The addresses it can be reached at.
-    pub addresses: Vec<IpAddr>,
-    /// The port SHIP is listening on.
-    pub port: u16,
+    /// Where it can be reached: every address it announced, with the port SHIP listens on,
+    /// in the order to try them.
+    ///
+    /// IPv4 first, then routable IPv6, then link-local IPv6 with the scope of the interface
+    /// it was heard on, without which it cannot be dialled. The order is the same every time
+    /// the same addresses are announced.
+    pub addresses: Vec<SocketAddr>,
+    /// The host name it announced, as in `HeatPump-1.local`.
+    ///
+    /// SHIP §9.4 and §10.2 have a client name the server by it;
+    /// [`Endpoint`](crate::runtime::Endpoint) converts from this type and does.
+    pub host: String,
     /// The instance name, which is what identifies the service to mDNS.
     pub instance: String,
-}
-
-impl Discovered {
-    /// The first address and port, in the form [`crate::runtime::Node::connect`] takes.
-    pub fn socket_address(&self) -> Option<core::net::SocketAddr> {
-        self.addresses
-            .first()
-            .map(|address| core::net::SocketAddr::new(*address, self.port))
-    }
 }
 
 /// Announces this node, and browses for others.
@@ -549,10 +551,32 @@ fn read(service: &mdns_sd::ResolvedService) -> Option<Discovered> {
     Some(Discovered {
         ski: record.ski,
         record,
-        addresses: service.addresses.iter().map(|a| a.to_ip_addr()).collect(),
-        port: service.port,
+        addresses: dialable(&service.addresses, service.port),
+        host: service.host.trim_end_matches('.').to_string(),
         instance: instance_of(&service.fullname),
     })
+}
+
+/// The announced addresses as sockets, in the order to try them.
+fn dialable<'a>(
+    addresses: impl IntoIterator<Item = &'a mdns_sd::ScopedIp>,
+    port: u16,
+) -> Vec<SocketAddr> {
+    let mut sockets: Vec<SocketAddr> = addresses
+        .into_iter()
+        .map(|address| match address {
+            // Only a link-local address is ambiguous without its interface.
+            mdns_sd::ScopedIp::V6(v6) if v6.addr().is_unicast_link_local() => {
+                SocketAddrV6::new(*v6.addr(), port, 0, v6.scope_id().index).into()
+            }
+            other => SocketAddr::new(other.to_ip_addr(), port),
+        })
+        .collect();
+    sockets.sort_by_key(|socket| {
+        let link_local = matches!(socket, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local());
+        (link_local, *socket)
+    });
+    sockets
 }
 
 /// The registration for one announcement, before it is handed to the responder.
@@ -577,6 +601,10 @@ fn service_info(
         port,
         properties,
     )?;
+    // SHIP §7: "DNS-SD records SHOULD have a TTL of 2 minutes." The responder's default for
+    // the PTR and TXT records is seventy-five.
+    service.set_other_ttl(TTL_SECONDS)?;
+    service.set_host_ttl(TTL_SECONDS)?;
     if let Mode::Auto(interfaces) = &addresses.0 {
         // An empty selection means every interface, which is the responder's default.
         if !interfaces.is_empty() {
@@ -673,6 +701,38 @@ mod tests {
         assert!(!fixed.is_addr_auto());
         assert_eq!(fixed.get_addresses().len(), 1);
         assert!(fixed.get_addresses().iter().any(|a| *a == pinned));
+    }
+
+    /// SHIP §7: "DNS-SD records SHOULD have a TTL of 2 minutes" — every record of them.
+    #[test]
+    fn every_record_lives_two_minutes() {
+        let pairs = a_record().to_pairs().unwrap();
+        for service_type in [SERVICE_TYPE, PAIRING_SERVICE_TYPE] {
+            let service =
+                service_info(service_type, "i:1_u:A", &pairs, 4712, &Addresses::auto()).unwrap();
+            assert_eq!(service.get_other_ttl(), 120);
+            assert_eq!(service.get_host_ttl(), 120);
+        }
+    }
+
+    /// The order does not depend on how the responder's set iterates, and the addresses most
+    /// likely to be reachable come first.
+    #[test]
+    fn addresses_are_tried_in_a_fixed_order() {
+        let announced: Vec<mdns_sd::ScopedIp> =
+            ["fe80::7", "2001:db8::1", "192.0.2.9", "192.0.2.1"]
+                .iter()
+                .map(|address| address.parse::<IpAddr>().unwrap().into())
+                .collect();
+        let expected = [
+            "192.0.2.1:4712",
+            "192.0.2.9:4712",
+            "[2001:db8::1]:4712",
+            "[fe80::7]:4712",
+        ]
+        .map(|address| address.parse::<SocketAddr>().unwrap());
+        assert_eq!(dialable(&announced, 4712), expected);
+        assert_eq!(dialable(announced.iter().rev(), 4712), expected);
     }
 
     #[test]

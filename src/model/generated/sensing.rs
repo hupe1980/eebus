@@ -76,8 +76,6 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(SensingData => SensingListDataSelectors {  } unsupported { timestamp_interval: "timestampInterval" });
-
 crate::eebus_struct! {
     /// `SensingListDataType`.
     pub struct SensingListData {

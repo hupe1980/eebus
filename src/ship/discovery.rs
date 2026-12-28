@@ -63,7 +63,7 @@ pub enum DiscoveryError {
         ch: char,
     },
     /// A value exceeded the length the specification allows.
-    #[error("`{key}` is limited to {max} characters, found {found}")]
+    #[error("`{key}` is limited to {max} bytes, found {found}")]
     TooLong {
         /// The key whose value was rejected.
         key: &'static str,
@@ -282,7 +282,7 @@ impl ShipTxtRecord {
         check_value("id", self.id.as_str(), 63)?;
         out.push(("id".to_string(), self.id.as_str().to_string()));
 
-        check_value("path", &self.path, 255)?;
+        check_value("path", &self.path, 32)?;
         out.push(("path".to_string(), self.path.clone()));
 
         out.push(("ski".to_string(), self.ski.to_txt_value()));
@@ -353,13 +353,15 @@ impl ShipTxtRecord {
             Some(raw) => {
                 let mut out = Vec::new();
                 for part in raw.split(',').filter(|p| !p.is_empty()) {
-                    let n: u8 = part
+                    let n: u32 = part
                         .trim()
                         .parse()
                         .map_err(|_| DiscoveryError::Categories(raw.to_owned()))?;
-                    let cat = DeviceCategory::from_number(n)
-                        .ok_or_else(|| DiscoveryError::Categories(raw.to_owned()))?;
-                    if !out.contains(&cat) {
+                    // A category this version does not know is a newer peer's, and says
+                    // nothing against the rest of its record.
+                    if let Some(cat) = u8::try_from(n).ok().and_then(DeviceCategory::from_number)
+                        && !out.contains(&cat)
+                    {
                         out.push(cat);
                     }
                 }
@@ -395,11 +397,12 @@ fn check_value(key: &'static str, value: &str, max: usize) -> Result<(), Discove
     if value.is_empty() {
         return Err(DiscoveryError::Empty(key));
     }
-    if value.chars().count() > max {
+    // SHIP §7.3.2 counts bytes of UTF-8, not characters.
+    if value.len() > max {
         return Err(DiscoveryError::TooLong {
             key,
             max,
-            found: value.chars().count(),
+            found: value.len(),
         });
     }
     for ch in value.chars() {
@@ -535,5 +538,39 @@ mod tests {
         ]);
         let pairs = record.to_pairs().unwrap();
         assert!(pairs.contains(&("cat".to_string(), "2,5".to_string())));
+    }
+
+    /// A peer built to a later version of the category list is still a peer.
+    #[test]
+    fn a_category_this_version_does_not_know_is_skipped() {
+        let mut pairs = example().to_pairs().unwrap();
+        pairs.retain(|(key, _)| key != "cat");
+        pairs.push(("cat".to_string(), "2,77,300".to_string()));
+        assert_eq!(
+            ShipTxtRecord::from_pairs(&pairs).unwrap().categories,
+            [DeviceCategory::EnergyManagementSystem]
+        );
+        pairs.last_mut().unwrap().1 = "two".to_string();
+        assert!(matches!(
+            ShipTxtRecord::from_pairs(&pairs),
+            Err(DiscoveryError::Categories(_))
+        ));
+    }
+
+    /// §7.3.2: "The maximum length of the path value will be 32 bytes of UTF-8 data."
+    #[test]
+    fn a_path_is_limited_to_thirty_two_bytes() {
+        let mut record = example();
+        record.path = alloc::format!("/{}", "x".repeat(31));
+        assert!(record.to_pairs().is_ok());
+        record.path.push('x');
+        assert!(matches!(
+            record.to_pairs(),
+            Err(DiscoveryError::TooLong {
+                key: "path",
+                max: 32,
+                found: 33
+            })
+        ));
     }
 }

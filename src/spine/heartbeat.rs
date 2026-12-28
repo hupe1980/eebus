@@ -68,7 +68,7 @@ impl HeartbeatProducer {
             period: DEFAULT_HEARTBEAT_PERIOD,
             timeout: DEFAULT_HEARTBEAT_PERIOD,
             counter: 0,
-            next: now + DEFAULT_HEARTBEAT_PERIOD,
+            next: now.saturating_add(DEFAULT_HEARTBEAT_PERIOD),
         }
     }
 
@@ -91,7 +91,7 @@ impl HeartbeatProducer {
     pub fn with_period(mut self, period: Duration, now: Duration) -> Self {
         self.period = period;
         self.timeout = period;
-        self.next = now + period;
+        self.next = now.saturating_add(period);
         self
     }
 
@@ -137,7 +137,7 @@ impl HeartbeatProducer {
     /// need not check it — so a monotonic uptime must not be passed off as one.
     pub fn beat(&mut self, now: Duration) -> DeviceDiagnosisHeartbeatData {
         self.counter = self.counter.wrapping_add(1);
-        self.next = now + self.period;
+        self.next = now.saturating_add(self.period);
         DeviceDiagnosisHeartbeatData {
             timestamp: None,
             heartbeat_counter: Some(self.counter),
@@ -229,7 +229,7 @@ impl HeartbeatMonitor {
 
     /// When the peer's silence becomes an absence, if a heartbeat has ever arrived.
     pub fn poll_timeout(&self) -> Option<Duration> {
-        self.last.map(|last| last + self.timeout)
+        self.last.map(|last| last.saturating_add(self.timeout))
     }
 
     /// Whether the peer has been heard from recently enough.

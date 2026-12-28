@@ -16,6 +16,8 @@ use crate::model::{
 use crate::spine::{Engine, LocalFeature, Operations};
 
 use super::measurand::Measurand;
+use crate::usecases::emobility::charging;
+use crate::usecases::exchange::{describe_entries, publish_entries};
 
 /// How many decimal places a measurement keeps on the wire.
 ///
@@ -119,7 +121,8 @@ impl MonitoredUnit {
         self
     }
 
-    /// Names the energies from the grid's side, as MGCP scenarios 3 and 4 require.
+    /// Names the measurements as another use case does. Call it before adding any: a car's
+    /// use cases share their features, so their identifiers depend on it.
     pub fn naming(mut self, naming: Naming) -> Self {
         self.naming = naming;
         self
@@ -139,7 +142,7 @@ impl MonitoredUnit {
         if let Some(slot) = self.slots.iter().find(|s| s.measurand == measurand) {
             return slot.measurement_id;
         }
-        let next = self.slots.len() as u32 + 1;
+        let next = self.next_id(&measurand);
         let measurement_id = MeasurementId(next);
         self.slots.push(Slot {
             measurand,
@@ -151,6 +154,29 @@ impl MonitoredUnit {
             taken_at: None,
         });
         measurement_id
+    }
+
+    /// The identifier a measurand gets, disjoint from those of the other use cases that
+    /// share a car's features. A car's current on a phase has the one its OPEV limit
+    /// points at.
+    fn next_id(&self, measurand: &Measurand) -> u32 {
+        let first = match self.naming {
+            Naming::EvCharging => {
+                if let (super::Quantity::Current, Some(phase)) =
+                    (measurand.quantity, &measurand.phases)
+                    && let Some(id) = charging::phase_id(phase)
+                {
+                    return id;
+                }
+                charging::FIRST_EVCEM_ID
+            }
+            Naming::EvBattery => charging::FIRST_EVSOC_ID,
+            Naming::Appliance | Naming::GridConnectionPoint => 1,
+        };
+        self.slots
+            .iter()
+            .map(|slot| slot.measurement_id.get() + 1)
+            .fold(first, u32::max)
     }
 
     /// The `measurementId` a measurand was assigned, if it has one.
@@ -387,22 +413,20 @@ impl MonitoredUnit {
     }
 
     /// Publishes the descriptions and the current values onto two features.
+    ///
+    /// Entries other units and use cases have published on the same features stay.
     pub fn publish(
         &self,
         engine: &mut Engine,
         electrical_connection: &crate::model::FeatureAddress,
         measurement: &crate::model::FeatureAddress,
     ) {
-        let ec = electrical_connection.clone();
-        let m = measurement.clone();
-        if let Some(feature) = engine.device_mut().resolve_mut(&ec) {
-            let _ = feature.set_data(self.connection_description());
-            let _ = feature.set_data(self.parameter_descriptions());
+        for description in [self.connection_description(), self.parameter_descriptions()] {
+            describe_entries(engine, electrical_connection, description);
         }
-        if let Some(feature) = engine.device_mut().resolve_mut(&m) {
-            let _ = feature.set_data(self.measurement_descriptions());
-            let _ = feature.set_data(self.constraints());
-            let _ = feature.set_data(self.measurements());
+        describe_entries(engine, measurement, self.measurement_descriptions());
+        for values in [self.constraints(), self.measurements()] {
+            publish_entries(engine, measurement, values);
         }
     }
 
@@ -413,15 +437,9 @@ impl MonitoredUnit {
         measurement: &crate::model::FeatureAddress,
         now: Duration,
     ) {
-        let address = measurement.clone();
-        let changed = engine
-            .device_mut()
-            .resolve_mut(&address)
-            .and_then(|feature| feature.set_data(self.measurements()).ok())
-            .unwrap_or(false);
         // Implementation guide §2.4: a reading that has not moved is not news.
-        if changed {
-            engine.notify(&address, &Function::MeasurementListData, now);
+        if publish_entries(engine, measurement, self.measurements()) {
+            engine.notify(measurement, &Function::MeasurementListData, now);
         }
     }
 }

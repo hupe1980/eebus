@@ -1,8 +1,9 @@
 +++
 title = "SPINE: the model and the protocol"
-description = "The SPINE device model, addressing, NodeManagement discovery, bindings and subscriptions, acknowledgements, and Restricted Function Exchange with its merge rule."
+description = "SPINE, the EEBUS information model: entities and features, discovery, bindings and subscriptions, acknowledgements, and restricted function exchange."
 weight = 60
 [extra]
+seo_title = "SPINE protocol explained: model, bindings and partial updates"
 group = "Protocol"
 +++
 
@@ -74,10 +75,12 @@ what changed.
 engine.subscribe_to_discovery(&peer_device, now);  // `Hub` does this for you
 engine.add_entity(LocalEntity::new([2], EntityType::Compressor), now)?;
 let gone = engine.remove_entity(&[1, 1], now)?;    // and everything beneath it
+engine.modify_entity(&[1], |entity| entity.remove_feature(AddressFeature(3)), now)?;
 ```
 
-A removal also releases the bindings and subscriptions that named the entity's features, and
-drops the use cases it announced.
+`modify_entity` compares the entity before and after, and announces exactly the features
+that were added, removed or redeclared. Removing an entity or a feature also releases the
+bindings and subscriptions that named it, and withdraws the use cases anchored on it.
 
 * **Subscribe, or hear nothing.** §7.5.4: "a device that uses use case discovery **should
   always subscribe** to use case discovery". An *arrival* shows up in any re-read; a
@@ -147,12 +150,15 @@ third device C are exchanged between A and B", so a peer does not learn which ot
 this device talks to. Where nothing concerns the recipient the element is *absent* rather
 than empty, as Table 18 distinguishes.
 
-**A request or a release is honoured only in the sender's own name.** The call names its
-client address in the payload, and the engine accepts it only when that address belongs to
-the device SHIP authenticated as the sender — a peer that leaves the device part out has it
-filled in from the header, which is how `spine-go` phrases it; a peer that names another
-device is answered `errorNumber` 7. Nothing in §7.3 gives a binding's client authority over
-anybody else's.
+**A request is honoured only in the sender's own name.** The call names its client address
+in the payload, and the engine accepts it only when that address belongs to the device SHIP
+authenticated as the sender. A device part left out is completed: the sender's for the
+client, this device's for the server.
+
+**Either partner may release, and only its own relations** (§7.3.1 rule 6). A release may
+name a feature, an entity or a whole device on each side (§7.3.4); it covers every relation
+within that scope, raises one event for each, and succeeds where there was nothing left to
+release. A release of a relation between two other devices is answered `errorNumber` 7.
 
 **A peer's relations are bounded.** Each device may hold at most `MAX_RELATIONS_PER_PEER`
 bindings and as many subscriptions; a request past that is answered `errorNumber` 3. A peer
@@ -178,9 +184,9 @@ that would exceed the bound reaches the peer as `errorNumber` 3, not an acknowle
 limitation actors handle this, so a §14a record says what the peer was told and the state
 machine ends where a refused write leaves it.
 
-A write is refused with `errorNumber` 7 when an entry arrives without its primary and sub
-identifiers, which use-case IG §3.1 requires in every message: such an entry names nothing
-stored, so it can neither update nor delete.
+A partial write says which entries it means either by their primary and sub identifiers or
+by a selector that picks stored ones. One that does neither is refused with `errorNumber` 7,
+and so is a selector that picks nothing. A write is applied whole or not at all (§5.3.4.2).
 
 **A partial write cannot grow a list without end.** An entry whose identifier matches
 nothing stored is appended, so one function holds at most 128 entries and a write that
@@ -218,10 +224,13 @@ owes_ack(CmdClassifier::Write, true,  ErrorNumber::None);                 // tru
 owes_ack(CmdClassifier::Write, false, ErrorNumber::None);                 // false
 ```
 
-Message counters are per-source and tracked over a window rather than as a high-water
-mark: §5.2.4 makes `msgCounter` a sender-unique name, and a peer may send counters out of
-order. A high-water mark would drop the overtaken message as a duplicate. A datagram
-addressed to another device is answered `DestinationUnreachable`.
+`msgCounter` names a message for its answer to refer to, and a receiver judges nothing by
+it: §5.2.3.1 has a counter lower than or equal to the last processed as usual, since that is
+what a restarted peer sends. SHIP delivers in order and once, so there is nothing to detect.
+
+A datagram addressed to another device is answered `DestinationUnreachable`. A destination
+that names no device is this one. A *source* that names none is discarded: only the
+transport knows who is at the other end, and `Hub` fills it in from the connection.
 
 **A payload carries exactly one command** (§5.3.2); one with none or two is answered
 `errorNumber` 1 and refused whole, since a single `result` cannot report two outcomes.
@@ -250,8 +259,9 @@ the non-conformant addresses in the device corpus, so a new one fails the suite.
 
 ## How long a peer is given to answer
 
-Ten seconds (§5.2.5.3), unless the feature announced longer in its detailed discovery. A
-client that ignored the announcement would retry against a conformant peer.
+Ten seconds (§5.2.5.3), unless the feature announced a `maxResponseDelay` in its detailed
+discovery. A client that ignored the announcement would retry against a conformant peer. A
+delay of zero counts as none, and `LONGEST_RESPONSE_DELAY` — an hour — caps the rest.
 
 `LocalFeature::with_max_response_delay` declares this node's own figure. Discovery publishes
 it, and it is how long the engine holds a *deferred write* on that feature open.
@@ -263,8 +273,9 @@ For no answer at all, §2.6.2 gives the escalation path: retry after 30 seconds,
 minutes, then 15, then give up. `RETRY_SCHEDULE` holds those numbers, and the engine walks
 them.
 
-Each retry goes out under a new `msgCounter`, since a repeated one is a duplicate a
-receiver drops — but the acknowledgement still arrives under the counter you were handed.
+Each retry goes out under a new `msgCounter`, and the acknowledgement still arrives under
+the counter you were handed. `Engine::request_for` maps the counter of any transmission to
+it, and `Engine::cancel_request` gives a request up early.
 `SpineEvent::RequestRetried` reports each retry; `SpineEvent::RequestTimedOut` fires only at
 the end, meaning an unresponsive peer, and an actor can then release what it held for that
 request.
@@ -280,8 +291,9 @@ an **elements** filter says which fields of them.
 
 ```rust
 data.restrict(selectors, elements)?;                     // what a partial read answers with
-rfe::apply_partial(&mut stored, update);                 // merge by identifier, element by element
+data.apply(update, true)?;                               // merge by identifier, element by element
 data.delete_restricted(&update, selectors, elements)?;   // what a delete filter addresses
+update.address(&stored, selectors)?;                     // name the entries selectors pick
 ```
 
 **The merge rule is the part to get right.** An omitted element means *unchanged*, all the
@@ -293,6 +305,13 @@ way down the tree. A `scaledNumber` arriving with a bare `number` must keep its 
 keeps the merged state of every function a peer has sent, and `SpineEvent::DataNotified` and
 `ReplyReceived` carry `data` for what arrived and `resolved` for the merged result, as a
 deferred write does. The `is_partial` field identifies a partial update or a delete.
+
+A notified update may address its entries by identifiers, by selectors, or — carrying
+neither — mean every entry held (Table 7). Where it cannot be applied, because it picks
+entries this device was never sent or by a selector it cannot match, the event is
+`SpineEvent::UpdateUnresolved` instead: there is no resolved state to act on, what was known
+before is kept, and a full `read` brings the function up to date.
+
 For commissioning, wait for a complete snapshot of each required function in the current
 session before relying on subsequent merged updates.
 
@@ -313,7 +332,7 @@ instead of a whole device tree. The peer answers with a subset marked partial, a
 keeps a narrow answer from discarding a wide one.
 
 The XML Schemas link a data type to its selectors and elements filters only by naming
-convention, so the generator resolves it into a table covering 141 functions, and merge,
+convention, so the generator resolves it into a table covering 125 functions, and merge,
 delete and partial read are written once against that table. Which elements *identify* an
 entry is
 [answered from the specification's own table](@/docs/codegen.md) rather than from a pattern.

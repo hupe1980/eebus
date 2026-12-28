@@ -29,7 +29,7 @@
 //! use eebus::usecases::monitoring::{Measurand, Quantity, Readings};
 //!
 //! // A car that is 40 % full, on a 77 kWh battery.
-//! let mut car = evsoc::monitored_unit(1).with(Measurand::unphased(Quantity::StateOfCharge));
+//! let mut car = evsoc::monitored_unit().with(Measurand::unphased(Quantity::StateOfCharge));
 //! car.set(&Measurand::unphased(Quantity::StateOfCharge), 40.0);
 //!
 //! let mut readings = Readings::new();
@@ -37,9 +37,8 @@
 //! readings.describe(&car.parameter_descriptions());
 //! readings.apply(&car.measurements());
 //!
-//! let mut battery = Battery::new();
-//! battery.apply(&car.measurements(), &readings);
-//! battery.apply(&evsoc::nominal_capacity(77_000.0), &readings);
+//! let capacity = evsoc::read_nominal_capacity(&evsoc::nominal_capacity(77_000.0));
+//! let battery = Battery::of(&readings, capacity);
 //!
 //! assert_eq!(battery.state_of_charge, Some(40.0));
 //! assert_eq!(battery.energy_to_full(), Some(46_200.0));
@@ -52,14 +51,14 @@ use alloc::vec;
 use crate::model::{
     CmdData, ElectricalConnectionCharacteristicContext, ElectricalConnectionCharacteristicData,
     ElectricalConnectionCharacteristicId, ElectricalConnectionCharacteristicListData,
-    ElectricalConnectionCharacteristicType, ElectricalConnectionId,
-    ElectricalConnectionParameterId, EntityType, FeatureType, Function, Role, ScaledNumber,
-    UnitOfMeasurement,
+    ElectricalConnectionCharacteristicType, ElectricalConnectionParameterId, EntityType,
+    FeatureType, Function, Role, ScaledNumber, UnitOfMeasurement,
 };
 use crate::spine::{LocalFeature, Operations};
 use crate::usecases::descriptor::{ActorRole, FunctionUse, Scenario, Support, UseCaseDescriptor};
 use crate::usecases::monitoring::{Measurand, MonitoredUnit, Naming, Quantity, Readings};
 
+use super::charging::{CAPACITY_ID, ELECTRICAL_CONNECTION};
 use super::{actors, names};
 
 /// The version this implementation speaks.
@@ -68,11 +67,13 @@ pub const VERSION: &str = "1.0.0";
 /// How a car names its measurement scopes for this use case.
 pub const NAMING: Naming = Naming::EvBattery;
 
-/// The `electricalConnectionId` scenario 2's capacity is published under.
-pub const ELECTRICAL_CONNECTION: ElectricalConnectionId = ElectricalConnectionId(1);
-
-/// The `parameterId` of that characteristic.
-pub const CAPACITY_PARAMETER: ElectricalConnectionParameterId = ElectricalConnectionParameterId(1);
+/// The `parameterId` of the capacity's characteristic, on the car's one electrical
+/// connection.
+///
+/// Apart from those of the car's other use cases, which share the feature
+/// (see [`charging`](super::charging)).
+pub const CAPACITY_PARAMETER: ElectricalConnectionParameterId =
+    ElectricalConnectionParameterId(CAPACITY_ID);
 
 /// The `characteristicId` of the nominal capacity.
 pub const CAPACITY_CHARACTERISTIC: ElectricalConnectionCharacteristicId =
@@ -82,8 +83,8 @@ pub const CAPACITY_CHARACTERISTIC: ElectricalConnectionCharacteristicId =
 ///
 /// Scenarios 1, 3 and 4 only; scenario 2 is a characteristic rather than a measurement,
 /// and [`nominal_capacity`] builds it.
-pub fn monitored_unit(connection: u32) -> MonitoredUnit {
-    MonitoredUnit::new(connection).naming(NAMING)
+pub fn monitored_unit() -> MonitoredUnit {
+    MonitoredUnit::new(ELECTRICAL_CONNECTION.get()).naming(NAMING)
 }
 
 /// Scenario 2's nominal capacity, in watt-hours (Table 10).
@@ -149,6 +150,9 @@ pub fn characteristic_feature(address: u32) -> LocalFeature {
 /// The four scenarios collected into the shape a planner wants, with every field optional
 /// because three of the four are `O` in Table 1 — a car that reports only its state of
 /// charge is conforming, and a manager that required more would refuse to work with it.
+///
+/// A snapshot: take a new one after every notification. A quantity the car has flagged
+/// `error` or `outOfRange` is [`None`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Battery {
     /// Scenario 1: how much of the usable capacity is charged, 0 to 100.
@@ -162,43 +166,15 @@ pub struct Battery {
 }
 
 impl Battery {
-    /// Nothing known yet.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Takes in whatever the car has published, whichever scenario it belongs to.
-    ///
-    /// `readings` is the manager's [`Readings`], which is what turns a `measurementId`
-    /// back into a measurand — the descriptions have to have arrived first, which is
-    /// exactly the pre-scenario communication the specification asks for. Returns whether
-    /// anything changed.
-    pub fn apply(&mut self, data: &CmdData, readings: &Readings) -> bool {
-        let before = *self;
-        match data {
-            CmdData::MeasurementListData(_) => {
-                let mut updated = *self;
-                let mut probe = readings.clone();
-                probe.apply(data);
-                updated.state_of_charge =
-                    probe.value(&Measurand::unphased(Quantity::StateOfCharge));
-                updated.state_of_health =
-                    probe.value(&Measurand::unphased(Quantity::StateOfHealth));
-                updated.travel_range = probe.value(&Measurand::unphased(Quantity::TravelRange));
-                // Only replace what actually arrived: a partial notification carrying the
-                // state of charge must not erase a state of health read a minute ago.
-                self.state_of_charge = updated.state_of_charge.or(self.state_of_charge);
-                self.state_of_health = updated.state_of_health.or(self.state_of_health);
-                self.travel_range = updated.travel_range.or(self.travel_range);
-            }
-            CmdData::ElectricalConnectionCharacteristicListData(_) => {
-                if let Some(capacity) = read_nominal_capacity(data) {
-                    self.nominal_capacity = Some(capacity);
-                }
-            }
-            _ => {}
+    /// What a car's readings say now, with the capacity [`read_nominal_capacity`] found.
+    pub fn of(readings: &Readings, nominal_capacity: Option<f64>) -> Self {
+        let read = |quantity| readings.value(&Measurand::unphased(quantity));
+        Self {
+            state_of_charge: read(Quantity::StateOfCharge),
+            nominal_capacity,
+            state_of_health: read(Quantity::StateOfHealth),
+            travel_range: read(Quantity::TravelRange),
         }
-        *self != before
     }
 
     /// The energy still needed to fill the battery, in watt-hours.
@@ -387,7 +363,7 @@ mod tests {
     use alloc::vec::Vec;
 
     fn a_car() -> (MonitoredUnit, Readings) {
-        let mut unit = monitored_unit(1)
+        let mut unit = monitored_unit()
             .with(Measurand::unphased(Quantity::StateOfCharge))
             .with(Measurand::unphased(Quantity::StateOfHealth))
             .with(Measurand::unphased(Quantity::TravelRange));
@@ -458,10 +434,9 @@ mod tests {
     /// of it has arrived.
     #[test]
     fn evsoc_001_and_002_together_give_the_number_a_planner_wants() {
-        let (unit, readings) = a_car();
-        let mut battery = Battery::new();
-
-        battery.apply(&unit.measurements(), &readings);
+        let (unit, mut readings) = a_car();
+        readings.apply(&unit.measurements());
+        let battery = Battery::of(&readings, None);
         assert_eq!(battery.state_of_charge, Some(40.0));
         assert_eq!(
             battery.energy_to_full(),
@@ -469,7 +444,8 @@ mod tests {
             "a percentage alone plans nothing"
         );
 
-        battery.apply(&nominal_capacity(77_000.0), &readings);
+        let capacity = read_nominal_capacity(&nominal_capacity(77_000.0));
+        let battery = Battery::of(&readings, capacity);
         assert_eq!(battery.energy_to_full(), Some(46_200.0));
         assert_eq!(battery.energy_stored(), Some(30_800.0));
         assert_eq!(
@@ -479,22 +455,22 @@ mod tests {
         );
     }
 
-    /// A partial notification carrying one measurand must not erase another read earlier.
+    /// [EVSOC-001]: a flagged value is ignored, and the last good one is not in its place.
     #[test]
-    fn a_partial_notification_does_not_erase_what_it_does_not_carry() {
-        let (unit, readings) = a_car();
-        let mut battery = Battery::new();
-        battery.apply(&unit.measurements(), &readings);
-        assert_eq!(battery.state_of_health, Some(92.0));
+    fn a_reading_the_car_flags_is_not_replaced_by_an_older_one() {
+        let (mut unit, mut readings) = a_car();
+        readings.apply(&unit.measurements());
+        assert_eq!(Battery::of(&readings, None).state_of_charge, Some(40.0));
 
-        // A notification carrying only the state of charge.
-        let mut only_charge = monitored_unit(1).with(Measurand::unphased(Quantity::StateOfCharge));
-        only_charge.set(&Measurand::unphased(Quantity::StateOfCharge), 55.0);
-        battery.apply(&only_charge.measurements(), &readings);
+        unit.set_state(
+            &Measurand::unphased(Quantity::StateOfCharge),
+            crate::model::MeasurementValueState::Error,
+        );
+        readings.apply(&unit.measurements());
 
-        assert_eq!(battery.state_of_charge, Some(55.0));
+        let battery = Battery::of(&readings, None);
+        assert_eq!(battery.state_of_charge, None);
         assert_eq!(battery.state_of_health, Some(92.0), "still known");
-        assert_eq!(battery.travel_range, Some(180_000.0), "still known");
     }
 
     #[test]

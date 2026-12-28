@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use crate::model::{BindingId, FeatureAddress, SubscriptionId};
 
 use super::ack::ErrorNumber;
-use super::address::{is_node_management, same_entity, same_feature};
+use super::address::{entity_path, is_node_management, same_entity, same_feature};
 
 /// How many clients may bind to one server feature.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -228,14 +228,21 @@ impl Relations {
         Ok(BindingId(id))
     }
 
-    /// Releases a binding. Either partner may (Protocol Specification §7.3, rule 6).
+    /// Releases every binding between `client` and `server`, and returns them.
     ///
-    /// Releasing one that does not exist succeeds: the caller's intent is already met,
-    /// and a peer that retries a delete after a reconnection should not see an error.
-    pub fn remove_binding(&mut self, client: &FeatureAddress, server: &FeatureAddress) {
-        self.bindings.retain(|b| {
-            b.held || !(same_feature(&b.client, client) && same_feature(&b.server, server))
-        });
+    /// Either address may be a scope rather than one feature (§7.3.4): without its feature
+    /// it covers an entity and everything beneath it, without its entity the whole device.
+    /// Either partner may release (§7.3.1 rule 6), so this covers the bindings granted to a
+    /// peer and the ones held on it alike.
+    ///
+    /// Releasing one that does not exist returns nothing and is no error: the caller's
+    /// intent is met, and a peer may repeat a delete after a reconnection.
+    pub fn release_bindings(
+        &mut self,
+        client: &FeatureAddress,
+        server: &FeatureAddress,
+    ) -> Vec<Relation> {
+        release(&mut self.bindings, client, server)
     }
 
     /// Whether a peer's client feature may write to one of this device's server features.
@@ -307,15 +314,6 @@ impl Relations {
         true
     }
 
-    /// Drops a relation this device holds, after releasing it or being released.
-    pub fn remove_held(&mut self, client: &FeatureAddress, server: &FeatureAddress) {
-        let gone = |r: &Relation| {
-            r.held && same_feature(&r.client, client) && same_feature(&r.server, server)
-        };
-        self.bindings.retain(|b| !gone(b));
-        self.subscriptions.retain(|s| !gone(s));
-    }
-
     /// The bindings that concern one peer, in either direction (§7.4.3).
     pub fn bindings_with<'a>(
         &'a self,
@@ -363,14 +361,16 @@ impl Relations {
         Ok(SubscriptionId(id))
     }
 
-    /// Releases a subscription.
+    /// Releases every subscription between `client` and `server`, and returns them.
     ///
-    /// `TC_SPINE_SUBS_002` requires this to be idempotent: deleting one that is not
-    /// there is not an error.
-    pub fn remove_subscription(&mut self, client: &FeatureAddress, server: &FeatureAddress) {
-        self.subscriptions.retain(|s| {
-            s.held || !(same_feature(&s.client, client) && same_feature(&s.server, server))
-        });
+    /// The scopes are those of [`release_bindings`](Self::release_bindings) (§7.4.4), and so
+    /// is the idempotence, which `TC_SPINE_SUBS_002` asks for.
+    pub fn release_subscriptions(
+        &mut self,
+        client: &FeatureAddress,
+        server: &FeatureAddress,
+    ) -> Vec<Relation> {
+        release(&mut self.subscriptions, client, server)
     }
 
     /// Whether a peer's client feature is subscribed to one of this device's features.
@@ -394,27 +394,15 @@ impl Relations {
             .map(|s| &s.client)
     }
 
-    /// Drops everything that named a feature of one of *this* device's entities.
+    /// Drops everything that names a feature `scope` covers, at either end.
     ///
-    /// The counterpart of [`remove_device`](Self::remove_device) for the local side:
-    /// SPINE §7.1.5 lets a device remove an entity at runtime, and a binding or
-    /// subscription to a feature that no longer exists is a promise this device cannot
-    /// keep — a notification would be addressed to nothing, and a write would be answered
-    /// `errorNumber` 7 forever.
-    ///
-    /// Sub-entities go with the parent, the same way
-    /// [`LocalDevice::remove_entity`](super::LocalDevice::remove_entity) removes them.
-    /// A relation whose address carries no device part is taken as local, which is what
-    /// the §2.7 exception leaves behind.
-    pub fn remove_local_entity(&mut self, device: &crate::model::AddressDevice, entity: &[u32]) {
-        let ours = |address: &FeatureAddress| {
-            address.device.as_ref().is_none_or(|held| held == device)
-                && crate::spine::address::entity_path(address).starts_with(entity)
-        };
-        self.bindings
-            .retain(|b| !ours(&b.client) && !ours(&b.server));
-        self.subscriptions
-            .retain(|s| !ours(&s.client) && !ours(&s.server));
+    /// The counterpart of [`remove_device`](Self::remove_device) for the local side: SPINE
+    /// §7.1.5 lets a device remove an entity or a feature at runtime, and a relation to a
+    /// feature that no longer exists is a promise this device cannot keep.
+    pub(crate) fn remove_within(&mut self, scope: &FeatureAddress) {
+        let kept = |r: &Relation| !within(&r.client, scope) && !within(&r.server, scope);
+        self.bindings.retain(kept);
+        self.subscriptions.retain(kept);
     }
 
     /// Drops everything belonging to a peer.
@@ -429,6 +417,29 @@ impl Relations {
         self.subscriptions
             .retain(|s| !belongs(&s.client) && !belongs(&s.server));
     }
+}
+
+/// Whether `address` lies in `scope`: the same feature, or — where the scope names no
+/// feature — anything at or beneath the entity it names, or anything of the device.
+pub(super) fn within(address: &FeatureAddress, scope: &FeatureAddress) -> bool {
+    match scope.feature {
+        Some(_) => same_feature(address, scope),
+        None => {
+            address.device == scope.device && entity_path(address).starts_with(&entity_path(scope))
+        }
+    }
+}
+
+fn release(
+    relations: &mut Vec<Relation>,
+    client: &FeatureAddress,
+    server: &FeatureAddress,
+) -> Vec<Relation> {
+    let (released, kept) = core::mem::take(relations)
+        .into_iter()
+        .partition(|r| within(&r.client, client) && within(&r.server, server));
+    *relations = kept;
+    released
 }
 
 /// How many relations this device has **granted** to the peer `client` belongs to.
@@ -498,9 +509,9 @@ mod tests {
         )
     }
 
-    /// `TC_SPINE_BIND_001`: NodeManagement refuses to be bound to.
+    /// NodeManagement refuses to be bound to.
     #[test]
-    fn tc_spine_bind_001_node_management_denies_bindings() {
+    fn node_management_denies_bindings() {
         let (client, _) = addresses();
         let heat_pump = device_address("i:67890", "HeatPump").unwrap();
         let mut relations = Relations::default();
@@ -510,10 +521,10 @@ mod tests {
         );
     }
 
-    /// `TC_SPINE_SUBS_001`: NodeManagement accepts subscriptions — that is how a peer
+    /// NodeManagement accepts subscriptions — that is how a peer
     /// learns of changes to the discovery data itself.
     #[test]
-    fn tc_spine_subs_001_node_management_accepts_subscriptions() {
+    fn node_management_accepts_subscriptions() {
         let (client, _) = addresses();
         let heat_pump = device_address("i:67890", "HeatPump").unwrap();
         let mut relations = Relations::default();
@@ -524,15 +535,15 @@ mod tests {
         );
     }
 
-    /// `TC_SPINE_SUBS_002`: deleting a subscription that is not there is not an error.
+    /// Deleting a subscription that is not there is not an error.
     #[test]
-    fn tc_spine_subs_002_subscription_deletion_is_idempotent() {
+    fn subscription_deletion_is_idempotent() {
         let (client, server) = addresses();
         let mut relations = Relations::default();
-        relations.remove_subscription(&client, &server);
+        assert!(relations.release_subscriptions(&client, &server).is_empty());
         relations.add_subscription(&client, &server).unwrap();
-        relations.remove_subscription(&client, &server);
-        relations.remove_subscription(&client, &server);
+        assert_eq!(relations.release_subscriptions(&client, &server).len(), 1);
+        assert!(relations.release_subscriptions(&client, &server).is_empty());
         assert!(!relations.is_subscribed(&client, &server));
     }
 
@@ -644,6 +655,42 @@ mod tests {
         let subscribers: Vec<_> = relations.subscribers_of(&server).collect();
         assert_eq!(subscribers.len(), 2);
         assert_eq!(relations.subscribers_of(&elsewhere).count(), 1);
+    }
+
+    /// §7.3.4: without a feature a release covers the entity and its sub-entities, without
+    /// an entity the whole device — and never anybody else's.
+    #[test]
+    fn a_release_covers_the_scope_it_names() {
+        let peer = device_address("i:12345", "ControlBox").unwrap();
+        let other = device_address("i:99999", "Other").unwrap();
+        let ours = device_address("i:67890", "HeatPump").unwrap();
+        let scope = |device: &crate::model::AddressDevice, entity: &[u32]| FeatureAddress {
+            entity: (!entity.is_empty())
+                .then(|| feature_address(device, entity, 0).entity.unwrap()),
+            feature: None,
+            ..feature_address(device, entity, 0)
+        };
+        let filled = || {
+            let mut relations = Relations::new(BindingPolicy::MultiplePerFeature);
+            for (client, server) in [(&[1][..], &[1][..]), (&[1, 2], &[1, 1]), (&[3], &[2])] {
+                for device in [&peer, &other] {
+                    let client = feature_address(device, client, 1);
+                    let server = feature_address(&ours, server, 1);
+                    relations.add_binding(&client, &server).unwrap();
+                }
+            }
+            relations
+        };
+
+        let mut relations = filled();
+        let released = relations.release_bindings(&scope(&peer, &[1]), &scope(&ours, &[1]));
+        assert_eq!(released.len(), 2, "the entity and its sub-entity");
+        assert_eq!(relations.bindings().len(), 4);
+
+        let mut relations = filled();
+        let released = relations.release_bindings(&scope(&peer, &[]), &scope(&ours, &[]));
+        assert_eq!(released.len(), 3, "everything between the two devices");
+        assert!(relations.bindings().iter().all(|b| b.concerns(&other)));
     }
 
     #[test]

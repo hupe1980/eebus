@@ -1,0 +1,9 @@
+# Mutants that no test catches, each group with its reason. scripts/mutants-check.sh compares.
+
+# `NoFilter` has no values, so these bodies cannot run.
+src/model/rfe.rs: replace <impl Selectors for NoFilter<T>>::matches -> bool with true
+src/model/rfe.rs: replace <impl Selectors for NoFilter<T>>::matches -> bool with false
+src/model/rfe.rs: replace <impl Selectors for NoFilter<T>>::uses_unsupported -> bool with true
+src/model/rfe.rs: replace <impl Selectors for NoFilter<T>>::uses_unsupported -> bool with false
+src/model/rfe.rs: replace <impl Elements for NoFilter<T>>::clear_from with ()
+src/model/rfe.rs: replace <impl Elements for NoFilter<T>>::retain_in with ()

@@ -1,14 +1,15 @@
 +++
 title = "Which functions can be exchanged in part"
-description = "The generated Restricted Function Exchange table: every SPINE function this crate can serve a filtered read, a partial write or a filtered delete on, and every function it cannot."
+description = "Every SPINE function by whether eebus serves a filtered read, a partial write and a filtered delete on it: the generated Restricted Function Exchange table."
 weight = 65
 [extra]
+seo_title = "SPINE restricted function exchange, function by function"
 group = "Protocol"
 +++
 
 This table lists the Restricted Function Exchange variations this crate implements. It is **generated from the same source the compiler reads**, by `cargo xtask rfe-table`, so it cannot drift from what the engine does.
 
-Of the **142** functions the SPINE payload defines, **141** can be exchanged in part: 98 are lists of identified entries and 43 are single values.
+Of the **142** functions the SPINE payload defines, **125** can be exchanged in part: 78 are lists of identified entries and 47 are single values.
 
 ## What the columns mean
 
@@ -43,7 +44,6 @@ A **delete** is a restricted exchange too: its `selectors` choose the entries an
 | `deviceDiagnosisHeartbeatData` | value | elements |
 | `deviceDiagnosisServiceData` | value | elements |
 | `deviceDiagnosisStateData` | value | elements |
-| `directControlActivityListData` | list | entries |
 | `directControlDescriptionData` | value | elements |
 | `electricalConnectionCharacteristicListData` | list | entries and elements |
 | `electricalConnectionDescriptionListData` | list | entries and elements |
@@ -61,42 +61,33 @@ A **delete** is a restricted exchange too: its `selectors` choose the entries an
 | `identificationListData` | list | entries and elements |
 | `incentiveDescriptionListData` | list | entries and elements |
 | `incentiveListData` | list | entries and elements |
-| `incentiveTableConstraintsData` | list | entries |
-| `incentiveTableData` | list | entries |
-| `incentiveTableDescriptionData` | list | entries |
-| `loadControlEventListData` | list | entries |
+| `incentiveTableConstraintsData` | value | elements |
+| `incentiveTableData` | value | elements |
+| `incentiveTableDescriptionData` | value | elements |
 | `loadControlLimitConstraintsListData` | list | entries and elements |
 | `loadControlLimitDescriptionListData` | list | entries and elements |
 | `loadControlLimitListData` | list | entries and elements |
 | `loadControlNodeData` | value | elements |
-| `loadControlStateListData` | list | entries |
 | `measurementConstraintsListData` | list | entries and elements |
 | `measurementDescriptionListData` | list | entries and elements |
 | `measurementListData` | list | entries and elements |
 | `measurementSeriesListData` | list | entries and elements |
 | `measurementThresholdRelationListData` | list | entries and elements |
-| `messagingListData` | list | entries |
 | `networkManagementAbortCall` | value | elements |
 | `networkManagementAddNodeCall` | value | elements |
-| `networkManagementDeviceDescriptionListData` | list | entries |
 | `networkManagementDiscoverCall` | value | elements |
-| `networkManagementEntityDescriptionListData` | list | entries |
-| `networkManagementFeatureDescriptionListData` | list | entries |
 | `networkManagementJoiningModeData` | value | elements |
 | `networkManagementModifyNodeCall` | value | elements |
 | `networkManagementProcessStateData` | value | elements |
 | `networkManagementRemoveNodeCall` | value | elements |
 | `networkManagementReportCandidateData` | value | elements |
 | `networkManagementScanNetworkCall` | value | elements |
-| `nodeManagementBindingData` | list | entries |
 | `nodeManagementBindingDeleteCall` | value | elements |
 | `nodeManagementBindingRequestCall` | value | elements |
-| `nodeManagementDestinationListData` | list | entries |
-| `nodeManagementDetailedDiscoveryData` | value | elements |
-| `nodeManagementSubscriptionData` | list | entries |
+| `nodeManagementDetailedDiscoveryData` | value | entries and elements |
 | `nodeManagementSubscriptionDeleteCall` | value | elements |
 | `nodeManagementSubscriptionRequestCall` | value | elements |
-| `nodeManagementUseCaseData` | list | entries |
+| `nodeManagementUseCaseData` | value | entries and elements |
 | `operatingConstraintsDurationListData` | list | entries and elements |
 | `operatingConstraintsInterruptListData` | list | entries and elements |
 | `operatingConstraintsPowerDescriptionListData` | list | entries and elements |
@@ -117,17 +108,14 @@ A **delete** is a restricted exchange too: its `selectors` choose the entries an
 | `powerTimeSlotScheduleListData` | list | entries and elements |
 | `powerTimeSlotValueListData` | list | entries and elements |
 | `sensingDescriptionData` | value | elements |
-| `sensingListData` | list | entries |
 | `sessionIdentificationListData` | list | entries and elements |
 | `sessionMeasurementRelationListData` | list | entries and elements |
 | `setpointConstraintsListData` | list | entries and elements |
 | `setpointDescriptionListData` | list | entries and elements |
 | `setpointListData` | list | entries and elements |
 | `smartEnergyManagementPsConfigurationRequestCall` | value | elements |
-| `smartEnergyManagementPsData` | value | elements |
+| `smartEnergyManagementPsData` | value | entries and elements |
 | `smartEnergyManagementPsPriceCalculationRequestCall` | value | elements |
-| `smartEnergyManagementPsPriceData` | list | entries |
-| `specificationVersionListData` | list | entries |
 | `stateInformationListData` | list | entries and elements |
 | `subscriptionManagementDeleteCall` | value | elements |
 | `subscriptionManagementEntryListData` | list | entries and elements |
@@ -159,13 +147,26 @@ A **delete** is a restricted exchange too: its `selectors` choose the entries an
 | `timeSeriesConstraintsListData` | list | entries and elements |
 | `timeSeriesDescriptionListData` | list | entries and elements |
 | `timeSeriesListData` | list | entries and elements |
-| `timeTableConstraintsListData` | list | entries |
-| `timeTableDescriptionListData` | list | entries |
 | `timeTableListData` | list | entries and elements |
-| `useCaseInformationListData` | list | entries |
 
 ## Whole function only
 
-The schemas give one function no selectors and no elements filter, so there is nothing to narrow it by. A feature serving one announces `read` without `partial`, and a peer that sends a filter for it is answered `errorNumber` 8, so no client acts on a reply it thinks was filtered.
+These **17** functions cannot be narrowed: the schemas give no filter for them, or none that can be matched against identified entries. A feature serving one announces `read` without `partial`, and a peer that sends a filter for it is answered `errorNumber` 8, so no client acts on a reply it thinks was filtered.
 
+- `directControlActivityListData`
+- `loadControlEventListData`
+- `loadControlStateListData`
+- `messagingListData`
+- `networkManagementDeviceDescriptionListData`
+- `networkManagementEntityDescriptionListData`
+- `networkManagementFeatureDescriptionListData`
+- `nodeManagementBindingData`
+- `nodeManagementDestinationListData`
+- `nodeManagementSubscriptionData`
 - `resultData`
+- `sensingListData`
+- `smartEnergyManagementPsPriceData`
+- `specificationVersionListData`
+- `timeTableConstraintsListData`
+- `timeTableDescriptionListData`
+- `useCaseInformationListData`

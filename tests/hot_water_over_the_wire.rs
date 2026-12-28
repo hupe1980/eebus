@@ -314,7 +314,8 @@ impl Pair {
                     self.answers.push((*request, *error));
                 }
                 if let Some(actor) = self.actor.as_mut() {
-                    self.seen.extend(actor.handle_event(event));
+                    self.seen
+                        .extend(actor.handle_event(&mut self.manager, event, self.now));
                 }
                 if let SpineEvent::ReplyReceived { resolved, .. }
                 | SpineEvent::DataNotified { resolved, .. } = event
@@ -926,7 +927,7 @@ fn the_tank_is_located_by_its_own_use_case_and_read_by_the_monitoring_actor() {
             }
             while let Some(event) = pair.manager.poll_event() {
                 moved = true;
-                seen.extend(appliance.handle_event(&event));
+                seen.extend(appliance.handle_event(&mut pair.manager, &event, pair.now));
             }
             while pair.circuit.poll_event().is_some() {
                 moved = true;

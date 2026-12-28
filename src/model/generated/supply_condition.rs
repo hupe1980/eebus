@@ -82,7 +82,10 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_identity!(SupplyConditionData { condition_id });
+crate::eebus_identity!(SupplyConditionData {
+    condition_id,
+    timestamp
+});
 
 crate::eebus_struct! {
     /// `SupplyConditionDescriptionDataElementsType`.
@@ -175,7 +178,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(SupplyConditionData => SupplyConditionListDataSelectors { condition_id, event_type, originator } unsupported { timestamp_interval: "timestampInterval" });
+crate::eebus_selectors!(SupplyConditionData => SupplyConditionListDataSelectors { condition_id, event_type, originator } unsupported { timestamp_interval });
 
 crate::eebus_struct! {
     /// `SupplyConditionListDataType`.
@@ -240,7 +243,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(SupplyConditionThresholdRelationData => SupplyConditionThresholdRelationListDataSelectors { condition_id } unsupported { threshold_id: "thresholdId" });
+crate::eebus_selectors!(SupplyConditionThresholdRelationData => SupplyConditionThresholdRelationListDataSelectors { condition_id } unsupported { threshold_id });
 
 crate::eebus_struct! {
     /// `SupplyConditionThresholdRelationListDataType`.

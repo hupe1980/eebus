@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{AddressDevice, MsgCounter};
 
 use super::Direction;
-use super::state::{LimitWrite, WriteOutcome};
+use super::state::{LimitWrite, NackReason, WriteOutcome};
 
 /// How many records are kept before the oldest is dropped.
 ///
@@ -46,6 +46,37 @@ use super::state::{LimitWrite, WriteOutcome};
 /// this is several days of history on a device with no disk. An application that has to
 /// keep more should drain the log into storage of its own.
 pub const DEFAULT_CAPACITY: usize = 512;
+
+/// What became of a limit write.
+///
+/// Three outcomes rather than two: a write that was never answered was neither accepted nor
+/// refused, and a record that said "refused" would be evidence of an answer nobody gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitAnswer {
+    /// Acknowledged ([LPC/LPP-002]).
+    Accepted,
+    /// Refused ([LPC/LPP-003]).
+    Refused(NackReason),
+    /// No answer came: the peer stayed silent, the connection ended first, or a newer limit
+    /// replaced the write. The peer may have applied it. Only an Energy Guard records this.
+    Unanswered,
+}
+
+impl LimitAnswer {
+    /// True for an acknowledgement.
+    pub fn is_accepted(self) -> bool {
+        self == Self::Accepted
+    }
+}
+
+impl From<WriteOutcome> for LimitAnswer {
+    fn from(outcome: WriteOutcome) -> Self {
+        match outcome {
+            WriteOutcome::Accepted => Self::Accepted,
+            WriteOutcome::Rejected(reason) => Self::Refused(reason),
+        }
+    }
+}
 
 /// One limit write and what was answered.
 ///
@@ -65,8 +96,9 @@ pub struct LimitRecord {
     /// Which limit: consumption (LPC) or production (LPP).
     ///
     /// A device that plays both has two limits, and a record that did not say which would
-    /// be evidence for neither.
-    pub direction: Direction,
+    /// be evidence for neither. [`None`] is a write that named no limit the device serves.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub direction: Option<Direction>,
     /// The peer the exchange was with.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub peer: Option<AddressDevice>,
@@ -82,7 +114,7 @@ pub struct LimitRecord {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub write: Option<LimitWrite>,
     /// What was answered.
-    pub outcome: WriteOutcome,
+    pub outcome: LimitAnswer,
     /// What the decision was based on, where it was not a device's own answer.
     ///
     /// The guide's distinction: an energy manager that passed its devices' answers
@@ -99,16 +131,16 @@ impl LimitRecord {
         direction: Direction,
         request: MsgCounter,
         write: LimitWrite,
-        outcome: WriteOutcome,
+        outcome: impl Into<LimitAnswer>,
     ) -> Self {
         Self {
             at,
-            direction,
+            direction: Some(direction),
             timestamp: None,
             peer: None,
             request,
             write: Some(write),
-            outcome,
+            outcome: outcome.into(),
             basis: None,
         }
     }
@@ -116,18 +148,18 @@ impl LimitRecord {
     /// A record of a write on the limit that could not be read as one.
     pub fn unreadable(
         at: core::time::Duration,
-        direction: Direction,
+        direction: impl Into<Option<Direction>>,
         request: MsgCounter,
-        outcome: WriteOutcome,
+        outcome: impl Into<LimitAnswer>,
     ) -> Self {
         Self {
             at,
-            direction,
+            direction: direction.into(),
             timestamp: None,
             peer: None,
             request,
             write: None,
-            outcome,
+            outcome: outcome.into(),
             basis: None,
         }
     }

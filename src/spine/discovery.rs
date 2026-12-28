@@ -15,8 +15,9 @@ use alloc::vec::Vec;
 
 use crate::model::{
     AddressDevice, AddressEntity, AddressFeature, DeviceType, EntityType, FeatureAddress,
-    FeatureType, Function, FunctionProperty, NetworkManagementStateChange,
-    NodeManagementDetailedDiscoveryData, NodeManagementDetailedDiscoveryDeviceInformation,
+    FeatureType, Function, FunctionProperty, NetworkManagementFeatureSet,
+    NetworkManagementStateChange, NodeManagementDetailedDiscoveryData,
+    NodeManagementDetailedDiscoveryDeviceInformation,
     NodeManagementDetailedDiscoveryDeviceInformationDescription,
     NodeManagementDetailedDiscoveryDeviceInformationDescriptionDeviceAddress,
     NodeManagementDetailedDiscoveryEntityInformation,
@@ -36,6 +37,14 @@ use super::device::{LocalDevice, LocalEntity, entity_addresses};
 
 /// The SPINE version this implementation speaks.
 pub const SPINE_VERSION: &str = "1.3.0";
+
+/// The longest a peer's feature may ask to be waited for.
+///
+/// `maxResponseDelay` is the peer's to announce and it decides how long a request occupies
+/// one of this device's [`MAX_PENDING_REQUESTS`](super::MAX_PENDING_REQUESTS) slots before
+/// anybody hears that the peer is not answering. An hour is far beyond any answer a use
+/// case waits for.
+pub const LONGEST_RESPONSE_DELAY: core::time::Duration = core::time::Duration::from_secs(3600);
 
 /// Builds this device's `nodeManagementDetailedDiscoveryData`.
 ///
@@ -63,7 +72,7 @@ pub fn detailed_discovery(device: &LocalDevice) -> NodeManagementDetailedDiscove
         });
 
         for feature in entity.features() {
-            feature_information.push(feature_description(device, entity, feature));
+            feature_information.push(feature_description(entity, feature));
         }
     }
 
@@ -80,7 +89,7 @@ pub fn detailed_discovery(device: &LocalDevice) -> NodeManagementDetailedDiscove
                         },
                     ),
                     device_type: Some(device.device_type().clone()),
-                    network_feature_set: Some(*device.feature_set()),
+                    network_feature_set: Some(NetworkManagementFeatureSet::Smart),
                     ..Default::default()
                 },
             ),
@@ -92,7 +101,6 @@ pub fn detailed_discovery(device: &LocalDevice) -> NodeManagementDetailedDiscove
 
 /// One feature's `featureInformation` entry, as every announcement spells it.
 fn feature_description(
-    device: &LocalDevice,
     entity: &LocalEntity,
     feature: &super::device::LocalFeature,
 ) -> NodeManagementDetailedDiscoveryFeatureInformation {
@@ -107,7 +115,7 @@ fn feature_description(
                 ),
                 feature_type: Some(feature.feature_type().clone()),
                 role: Some(feature.role()),
-                supported_function: Some(device.function_properties(feature)),
+                supported_function: Some(feature.function_properties()),
                 // §5.2.5.3: a feature that may take longer than the ten-second default says
                 // so here, rather than leaving a client to call it unresponsive.
                 max_response_delay: feature
@@ -129,11 +137,8 @@ fn feature_description(
 ///
 /// Unchanged entities are left out, which rule 3 asks for — this is the whole message, not
 /// the whole tree.
-pub fn entities_added(
-    device: &LocalDevice,
-    entities: &[LocalEntity],
-) -> NodeManagementDetailedDiscoveryData {
-    changed(device, entities, NetworkManagementStateChange::Added, true)
+pub(super) fn entities_added(entities: &[LocalEntity]) -> NodeManagementDetailedDiscoveryData {
+    changed(entities, NetworkManagementStateChange::Added, true)
 }
 
 /// Announces entities that have just gone (§7.1.5 rule 4).
@@ -145,38 +150,71 @@ pub fn entities_added(
 ///
 /// This is what [`Engine::remove_entity`](super::Engine::remove_entity) sends, and what
 /// [`merge_detailed_discovery`] applies at the other end.
-pub fn entities_removed(
-    device: &LocalDevice,
-    entities: &[LocalEntity],
-) -> NodeManagementDetailedDiscoveryData {
-    changed(
-        device,
-        entities,
-        NetworkManagementStateChange::Removed,
-        false,
-    )
+pub(super) fn entities_removed(entities: &[LocalEntity]) -> NodeManagementDetailedDiscoveryData {
+    changed(entities, NetworkManagementStateChange::Removed, false)
 }
 
-/// Announces entities whose features changed (§7.1.5 rule 6).
+/// The descriptions of an entity's features, to compare against after a change.
+pub(super) fn feature_descriptions(
+    entity: &LocalEntity,
+) -> Vec<NodeManagementDetailedDiscoveryFeatureInformation> {
+    entity
+        .features()
+        .iter()
+        .map(|feature| feature_description(entity, feature))
+        .collect()
+}
+
+/// Announces the features of an entity that are not what they were (§7.1.5 rule 6), and
+/// returns the numbers of those that are gone. [`None`] where nothing changed.
 ///
-/// `lastStateChange: modified`, with every feature of the entity listed. Rule 6b asks for
-/// the *changed* features only and for each to carry its own `lastStateChange`; sending
-/// all of them says the same thing without the device having to remember which ones a
-/// given peer last heard about, and is what a re-send is allowed to be.
-pub fn entities_modified(
-    device: &LocalDevice,
-    entities: &[LocalEntity],
-) -> NodeManagementDetailedDiscoveryData {
-    changed(
-        device,
-        entities,
+/// Rule 6b: only the changed features, each with its own `lastStateChange`.
+pub(super) fn entity_modified(
+    entity: &LocalEntity,
+    before: Vec<NodeManagementDetailedDiscoveryFeatureInformation>,
+) -> Option<(NodeManagementDetailedDiscoveryData, Vec<u32>)> {
+    type Feature = NodeManagementDetailedDiscoveryFeatureInformation;
+    let number = |f: &Feature| f.description.as_ref()?.feature_address.as_ref()?.feature;
+    let marked = |mut f: Feature, change| {
+        if let Some(description) = &mut f.description {
+            description.last_state_change = Some(change);
+        }
+        f
+    };
+
+    let after = feature_descriptions(entity);
+    let mut features = Vec::new();
+    for feature in &after {
+        let change = match before.iter().find(|old| number(old) == number(feature)) {
+            None => NetworkManagementStateChange::Added,
+            Some(old) if old != feature => NetworkManagementStateChange::Modified,
+            Some(_) => continue,
+        };
+        features.push(marked(feature.clone(), change));
+    }
+    let gone: Vec<Feature> = before
+        .into_iter()
+        .filter(|old| !after.iter().any(|f| number(f) == number(old)))
+        .collect();
+    let removed = gone.iter().filter_map(number).map(|n| n.get()).collect();
+    features.extend(
+        gone.into_iter()
+            .map(|f| marked(f, NetworkManagementStateChange::Removed)),
+    );
+    if features.is_empty() {
+        return None;
+    }
+
+    let mut data = changed(
+        core::slice::from_ref(entity),
         NetworkManagementStateChange::Modified,
-        true,
-    )
+        false,
+    );
+    data.feature_information = Some(features);
+    Some((data, removed))
 }
 
 fn changed(
-    device: &LocalDevice,
     entities: &[LocalEntity],
     change: NetworkManagementStateChange,
     with_features: bool,
@@ -203,7 +241,7 @@ fn changed(
             continue;
         }
         for feature in entity.features() {
-            feature_information.push(feature_description(device, entity, feature));
+            feature_information.push(feature_description(entity, feature));
         }
     }
 
@@ -340,94 +378,6 @@ fn feature_path_of(
     ))
 }
 
-/// Narrows detailed discovery data to what a partial read asked for (§7.1.3).
-///
-/// Detailed discovery is the one function whose selectors do not follow the generic
-/// list pattern: it holds three parallel lists, and the selectors address them
-/// separately by type or by address. A client that only wants to know where the peer's
-/// `LoadControl` feature lives sends `featureInformation.featureType`, and gets back an
-/// answer that is a few hundred bytes rather than the whole device tree.
-///
-/// Entity and feature selectors are applied independently, which is what the
-/// specification's table describes. The device information is dropped only when a
-/// device selector is given and does not match — a client asking about entities still
-/// needs to know whose entities they are.
-pub fn restrict_detailed_discovery(
-    data: &NodeManagementDetailedDiscoveryData,
-    selectors: &crate::model::NodeManagementDetailedDiscoveryDataSelectors,
-) -> NodeManagementDetailedDiscoveryData {
-    let mut out = data.clone();
-
-    if let Some(wanted) = &selectors.device_information {
-        let described = data
-            .device_information
-            .as_ref()
-            .and_then(|d| d.description.as_ref());
-        // An element the selector leaves unset constrains nothing — the same rule the
-        // entity and feature blocks below follow.
-        let wanted_device = wanted
-            .device_address
-            .as_ref()
-            .and_then(|a| a.device.as_ref());
-        let stored_device = described
-            .and_then(|d| d.device_address.as_ref())
-            .and_then(|a| a.device.as_ref());
-        let address_matches = wanted_device.is_none() || stored_device == wanted_device;
-        let type_matches = wanted.device_type.is_none()
-            || described.and_then(|d| d.device_type.as_ref()) == wanted.device_type.as_ref();
-        if !(address_matches && type_matches) {
-            out.device_information = None;
-        }
-    }
-
-    if let Some(wanted) = &selectors.entity_information {
-        let wanted_entity = wanted
-            .entity_address
-            .as_ref()
-            .and_then(|a| a.entity.clone());
-        out.entity_information = out.entity_information.map(|entities| {
-            entities
-                .into_iter()
-                .filter(|e| {
-                    let description = e.description.as_ref();
-                    let address = description
-                        .and_then(|d| d.entity_address.as_ref())
-                        .and_then(|a| a.entity.clone());
-                    (wanted_entity.is_none() || address == wanted_entity)
-                        && (wanted.entity_type.is_none()
-                            || description.and_then(|d| d.entity_type.as_ref())
-                                == wanted.entity_type.as_ref())
-                })
-                .collect()
-        });
-    }
-
-    if let Some(wanted) = &selectors.feature_information {
-        let wanted_address = wanted.feature_address.as_ref();
-        out.feature_information = out.feature_information.map(|features| {
-            features
-                .into_iter()
-                .filter(|f| {
-                    let description = f.description.as_ref();
-                    let address = description.and_then(|d| d.feature_address.as_ref());
-                    let address_matches = wanted_address.is_none_or(|w| {
-                        address.is_some_and(|a| {
-                            (w.entity.is_none() || a.entity == w.entity)
-                                && (w.feature.is_none() || a.feature == w.feature)
-                        })
-                    });
-                    address_matches
-                        && (wanted.feature_type.is_none()
-                            || description.and_then(|d| d.feature_type.as_ref())
-                                == wanted.feature_type.as_ref())
-                })
-                .collect()
-        });
-    }
-
-    out
-}
-
 /// Builds this device's `nodeManagementUseCaseData` from the use cases each entity plays.
 ///
 /// `useCaseAvailable` is set only for client actors. The SPINE implementation guide §2.2
@@ -491,7 +441,8 @@ pub struct RemoteFeature {
     pub role: Role,
     /// The functions it declares, and what may be done with each.
     pub functions: Vec<FunctionProperty>,
-    /// How long this feature says it may take to answer, if it said.
+    /// How long this feature says it may take to answer, if it said something usable: not
+    /// zero, and taken as at most [`LONGEST_RESPONSE_DELAY`].
     ///
     /// §5.2.5.3 lets a server that needs longer than the ten-second default announce it
     /// here. [`Engine`](super::Engine) waits this long for anything it sends to this
@@ -585,6 +536,48 @@ impl RemoteUseCase {
     pub fn supports_scenario(&self, scenario: u32) -> bool {
         self.scenarios.contains(&scenario)
     }
+}
+
+/// The parts of a peer that were in `before` and are not in `after`, as scopes: an address
+/// without a feature stands for the whole entity.
+///
+/// An address that now holds another type of entity or feature counts as removed. Entity 0
+/// never does: it carries NodeManagement, which a device cannot remove.
+pub(super) fn removed_from(
+    device: &AddressDevice,
+    before: &[RemoteEntity],
+    after: &[RemoteEntity],
+) -> Vec<FeatureAddress> {
+    let mut gone = Vec::new();
+    for entity in before.iter().filter(|e| e.address != [0]) {
+        match after
+            .iter()
+            .find(|e| e.address == entity.address && e.entity_type == entity.entity_type)
+        {
+            None => gone.push(FeatureAddress {
+                device: Some(device.clone()),
+                entity: Some(super::device::entity_addresses(&entity.address)),
+                feature: None,
+            }),
+            Some(kept) => gone.extend(
+                entity
+                    .features
+                    .iter()
+                    .filter(|f| {
+                        !kept.features.iter().any(|k| {
+                            k.address.feature == f.address.feature
+                                && k.feature_type == f.feature_type
+                                && k.role == f.role
+                        })
+                    })
+                    .map(|f| FeatureAddress {
+                        device: Some(device.clone()),
+                        ..f.address.clone()
+                    }),
+            ),
+        }
+    }
+    gone
 }
 
 /// What this node has learned about a peer.
@@ -690,7 +683,9 @@ impl RemoteDevice {
                 max_response_delay: description
                     .max_response_delay
                     .as_ref()
-                    .and_then(|d| crate::model::parse_iso8601_duration(d.as_str())),
+                    .and_then(|d| crate::model::parse_iso8601_duration(d.as_str()))
+                    .filter(|delay| !delay.is_zero())
+                    .map(|delay| delay.min(LONGEST_RESPONSE_DELAY)),
             };
 
             match entities.iter_mut().find(|e| e.address == path) {

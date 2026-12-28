@@ -16,7 +16,7 @@ use common::*;
 use eebus::model::ScaledNumber;
 use eebus::usecases::limitation::{
     self, ControllableSystem, CsConfig, CsEvent, EffectiveLimit, Failsafe, FailsafeValue,
-    GuardEvent, Hold, InvalidFailsafe, LimitWrite, LimitationState, LocalDecision,
+    GuardEvent, Hold, InvalidFailsafe, LimitAnswer, LimitWrite, LimitationState, LocalDecision,
     MIN_WRITE_INTERVAL, NackReason, NextFailsafeWrite, NextWrite, NominalMax, RETRY_BACKOFF_STEP,
     RejectReason, RequireError, WriteOutcome,
 };
@@ -45,10 +45,13 @@ fn the_two_actors_run_the_use_case_between_them() {
     // state at all. Nothing has been *required* of it, so what goes out is a deactivation
     // — which §2.13 permits precisely because the grid is asking for nothing.
     assert_eq!(
-        pair.pump.system().state(),
+        pair.pump.system(pair.direction).unwrap().state(),
         LimitationState::UnlimitedControlled
     );
-    assert_eq!(pair.pump.system().effective_limit(), EffectiveLimit::None);
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().effective_limit(),
+        EffectiveLimit::None
+    );
     assert_eq!(pair.accepted().len(), 1, "the opening deactivation");
     pair.forget_history();
 
@@ -60,9 +63,12 @@ fn the_two_actors_run_the_use_case_between_them() {
 
     assert_eq!(pair.accepted().len(), 1);
     assert_eq!(pair.accepted()[0].watts(), 3_000.0);
-    assert_eq!(pair.pump.system().state(), LimitationState::Limited);
     assert_eq!(
-        pair.pump.system().effective_limit(),
+        pair.pump.system(pair.direction).unwrap().state(),
+        LimitationState::Limited
+    );
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().effective_limit(),
         EffectiveLimit::active(3_000.0)
     );
     assert_eq!(
@@ -93,7 +99,10 @@ fn the_guard_sends_a_heartbeat_before_its_first_limit() {
         pair.refused().is_empty(),
         "nothing was refused for want of a heartbeat"
     );
-    assert_eq!(pair.pump.system().state(), LimitationState::Limited);
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().state(),
+        LimitationState::Limited
+    );
 }
 
 /// §2.10: a limit that has not changed is not rewritten every minute.
@@ -150,7 +159,10 @@ fn a_refused_limit_is_retried_and_the_peer_is_kept() {
     // heartbeat is refused outright (§2.14).
     pair.now += Duration::from_secs(200);
     pair.pump.handle_timeout(&mut pair.pump_engine, pair.now);
-    assert_eq!(pair.pump.system().state(), LimitationState::FailsafeState);
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().state(),
+        LimitationState::FailsafeState
+    );
 
     assert!(
         pair.guard.peers().any(|p| p.device == device),
@@ -187,7 +199,7 @@ fn an_activated_limit_never_carries_a_zero_duration() {
         "the duration was dropped, not sent as zero"
     );
     assert_eq!(
-        pair.pump.system().state(),
+        pair.pump.system(pair.direction).unwrap().state(),
         LimitationState::Limited,
         "so the limit is in force rather than immediately deactivated"
     );
@@ -273,9 +285,20 @@ fn stated_failsafe_values_follow_the_first_acknowledged_limit() {
             ),
         ]
     );
-    assert_eq!(pair.pump.system().config().failsafe_watts(), 2_000.0);
     assert_eq!(
-        pair.pump.system().config().failsafe_duration,
+        pair.pump
+            .system(pair.direction)
+            .unwrap()
+            .config()
+            .failsafe_watts(),
+        2_000.0
+    );
+    assert_eq!(
+        pair.pump
+            .system(pair.direction)
+            .unwrap()
+            .config()
+            .failsafe_duration,
         Duration::from_secs(4 * 3_600)
     );
     assert_eq!(
@@ -343,7 +366,12 @@ fn a_refused_failsafe_value_is_reported_and_not_repeated() {
             ..
         } if *d == Duration::from_secs(4 * 3_600)
     )));
-    assert_eq!(pair.guard.applied_failsafe(&device, pair.direction), None);
+    // [LPC-022/5]: the device refuses, and holds its maximum.
+    let held = Failsafe::new(2_000, Duration::from_secs(3 * 3_600));
+    assert_eq!(
+        pair.guard.applied_failsafe(&device, pair.direction),
+        Some(held)
+    );
 
     pair.forget_history();
     run(&mut pair, MIN_WRITE_INTERVAL * 3);
@@ -353,7 +381,7 @@ fn a_refused_failsafe_value_is_reported_and_not_repeated() {
         "the refused value is not repeated"
     );
 
-    let shorter = Failsafe::new(2_000, Duration::from_secs(3 * 3_600));
+    let shorter = Failsafe::new(2_000, Duration::from_secs(2 * 3_600));
     pair.guard
         .require_failsafe(&device, values(pair.direction, shorter))
         .expect("valid failsafe values");
@@ -361,7 +389,7 @@ fn a_refused_failsafe_value_is_reported_and_not_repeated() {
     assert_eq!(
         failsafe_outcomes(&pair),
         [(
-            FailsafeValue::DurationMinimum(Duration::from_secs(3 * 3_600)),
+            FailsafeValue::DurationMinimum(Duration::from_secs(2 * 3_600)),
             true
         )],
         "only the changed value goes out; the limit is already in force"
@@ -426,7 +454,8 @@ fn a_failsafe_value_changed_at_the_appliance_is_put_back_at_the_rate_limit() {
         pair.advance(Duration::from_secs(1));
         let outcome = pair
             .pump
-            .system_mut()
+            .system_mut(pair.direction)
+            .unwrap()
             .on_failsafe_limit_write(ScaledNumber::whole(watts), pair.now);
         assert_eq!(outcome, WriteOutcome::Accepted);
         pair.pump.publish(&mut pair.pump_engine, pair.now);
@@ -449,7 +478,14 @@ fn a_failsafe_value_changed_at_the_appliance_is_put_back_at_the_rate_limit() {
         failsafe_outcomes(&pair),
         [(FailsafeValue::Limit(ScaledNumber::whole(2_000)), true)]
     );
-    assert_eq!(pair.pump.system().config().failsafe_watts(), 2_000.0);
+    assert_eq!(
+        pair.pump
+            .system(pair.direction)
+            .unwrap()
+            .config()
+            .failsafe_watts(),
+        2_000.0
+    );
 }
 
 /// A curtailment does not wait for the next minute's heartbeat.
@@ -485,7 +521,10 @@ fn a_new_requirement_is_due_at_once() {
     pair.reports.extend(reports);
     pair.settle();
     assert_eq!(pair.accepted().len(), 1);
-    assert_eq!(pair.pump.system().state(), LimitationState::Limited);
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().state(),
+        LimitationState::Limited
+    );
 }
 
 /// §2.10: a second decision inside five minutes waits, and then goes out on its own.
@@ -515,7 +554,7 @@ fn a_write_held_back_by_the_five_minute_ceiling_goes_out_when_it_lifts() {
     assert_eq!(pair.accepted().len(), 2);
     assert_eq!(pair.accepted()[1].watts(), 2_000.0);
     assert_eq!(
-        pair.pump.system().effective_limit(),
+        pair.pump.system(pair.direction).unwrap().effective_limit(),
         EffectiveLimit::active(2_000.0)
     );
 }
@@ -543,7 +582,10 @@ fn a_limit_the_system_dropped_is_written_again() {
         .expect("a valid limit");
     pair.advance(Duration::from_secs(1));
     assert_eq!(pair.accepted().len(), 1);
-    assert_eq!(pair.pump.system().state(), LimitationState::Limited);
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().state(),
+        LimitationState::Limited
+    );
 
     // The grid still needs the limit, so the guard should notice and say so again.
     pair.guard
@@ -553,13 +595,13 @@ fn a_limit_the_system_dropped_is_written_again() {
     // Five minutes on: the duration expired long ago and the write ceiling has lifted.
     pair.advance(MIN_WRITE_INTERVAL);
     assert_eq!(
-        pair.pump.system().state(),
+        pair.pump.system(pair.direction).unwrap().state(),
         LimitationState::Limited,
         "the guard put the limit back"
     );
     assert!(pair.accepted().len() >= 2);
     assert_eq!(
-        pair.pump.system().effective_limit(),
+        pair.pump.system(pair.direction).unwrap().effective_limit(),
         EffectiveLimit::active(3_000.0)
     );
 }
@@ -617,7 +659,10 @@ fn a_refusal_is_recorded_without_inventing_a_reason() {
 
     pair.now += Duration::from_secs(400);
     pair.pump.handle_timeout(&mut pair.pump_engine, pair.now);
-    assert_eq!(pair.pump.system().state(), LimitationState::FailsafeState);
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().state(),
+        LimitationState::FailsafeState
+    );
 
     // A write with no heartbeat in front of it: the guard's heartbeat producer is not
     // ticked, so the ordering gate refuses.
@@ -628,7 +673,7 @@ fn a_refusal_is_recorded_without_inventing_a_reason() {
         &client,
         eebus::model::CmdData::LoadControlLimitListData(eebus::model::LoadControlLimitListData {
             load_control_limit_data: Some(vec![eebus::model::LoadControlLimitData {
-                limit_id: Some(limitation::LIMIT_ID),
+                limit_id: Some(limitation::limit_id(pair.direction)),
                 is_limit_active: Some(true),
                 value: eebus::model::ScaledNumber::from_f64(2_000.0, 0),
                 ..Default::default()
@@ -649,7 +694,7 @@ fn a_refusal_is_recorded_without_inventing_a_reason() {
     assert!(!refused.is_empty(), "the system recorded the refusal");
     assert_eq!(
         refused[0].outcome,
-        eebus::usecases::limitation::WriteOutcome::Rejected(NackReason::NoRecentHeartbeat),
+        LimitAnswer::Refused(NackReason::NoRecentHeartbeat),
         "and it knows why, because it is the one that decided"
     );
 
@@ -664,7 +709,7 @@ fn a_refusal_is_recorded_without_inventing_a_reason() {
     for record in &guard_refusals {
         assert_eq!(
             record.outcome,
-            eebus::usecases::limitation::WriteOutcome::Rejected(NackReason::Unstated),
+            LimitAnswer::Refused(NackReason::Unstated),
             "a guard that named a reason would be naming one it invented"
         );
         assert!(
@@ -717,7 +762,8 @@ fn lpc_042_an_energy_manager_publishes_its_contract_and_not_a_nameplate() {
             .with_contractual_max(30_000.0)
             .on_cem(),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     assert_eq!(
         limitation::nominal_max(&device),
         Some(NominalMax::contractual(30_000.0)),
@@ -729,7 +775,8 @@ fn lpc_042_an_energy_manager_publishes_its_contract_and_not_a_nameplate() {
             .with_nominal_max(11_000.0)
             .with_contractual_max(30_000.0),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     assert_eq!(
         limitation::nominal_max(&appliance),
         Some(NominalMax::device(11_000.0)),
@@ -737,12 +784,16 @@ fn lpc_042_an_energy_manager_publishes_its_contract_and_not_a_nameplate() {
     );
 
     // And each publishes under the name its own use case reserves.
-    let published = limitation::constraints(&device, lpc::DIRECTION);
+    let published =
+        limitation::constraints(&limitation::Systems::one(lpc::DIRECTION, device.clone()));
     assert_eq!(
         limitation::read_constraints(&published, lpc::DIRECTION),
         Some(NominalMax::contractual(30_000.0))
     );
-    let produced = limitation::constraints(&appliance, eebus::usecases::lpp::DIRECTION);
+    let produced = limitation::constraints(&limitation::Systems::one(
+        eebus::usecases::lpp::DIRECTION,
+        appliance.clone(),
+    ));
     assert_eq!(
         limitation::read_constraints(&produced, eebus::usecases::lpp::DIRECTION),
         Some(NominalMax::device(11_000.0)),
@@ -762,11 +813,12 @@ fn a_device_without_a_nameplate_publishes_nothing_rather_than_zero() {
     let bare = ControllableSystem::new(
         CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600)),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     assert_eq!(limitation::nominal_max(&bare), None);
     assert_eq!(
         limitation::read_constraints(
-            &limitation::constraints(&bare, lpc::DIRECTION),
+            &limitation::constraints(&limitation::Systems::one(lpc::DIRECTION, bare.clone())),
             lpc::DIRECTION
         ),
         None
@@ -844,7 +896,10 @@ fn ig_2_11_the_heartbeat_that_counts_is_one_the_peer_could_receive() {
         pair.refused()
     );
     assert_eq!(pair.accepted().len(), 1);
-    assert_eq!(pair.pump.system().state(), LimitationState::Limited);
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().state(),
+        LimitationState::Limited
+    );
 }
 
 /// The plausibility floor the limitation docs recommend for an appliance the control box
@@ -872,8 +927,8 @@ fn a_limit_below_the_floor_is_refused_by_policy_and_recorded() {
     pair.forget_history();
     let device = pair.device();
     let guard_device = pair.guard_engine.device().address().clone();
-    let state = pair.pump.system().state();
-    let limit = pair.pump.system().effective_limit();
+    let state = pair.pump.system(pair.direction).unwrap().state();
+    let limit = pair.pump.system(pair.direction).unwrap().effective_limit();
 
     pair.guard
         .require(&device, pair.direction, Some(LimitWrite::active(3_000.0)))
@@ -883,11 +938,14 @@ fn a_limit_below_the_floor_is_refused_by_policy_and_recorded() {
     assert_eq!(pair.refused().len(), 1, "the guard was told no");
     assert!(pair.accepted().is_empty());
     assert_eq!(
-        pair.pump.system().state(),
+        pair.pump.system(pair.direction).unwrap().state(),
         state,
         "[LPC-907]: a refusal keeps the state"
     );
-    assert_eq!(pair.pump.system().effective_limit(), limit);
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().effective_limit(),
+        limit
+    );
     assert!(pair.decisions.iter().any(|d| matches!(
         d,
         CsEvent::LimitDecided {
@@ -903,7 +961,7 @@ fn a_limit_below_the_floor_is_refused_by_policy_and_recorded() {
         .expect("the refusal is on the record");
     assert_eq!(
         record.outcome,
-        WriteOutcome::Rejected(NackReason::CannotApply(RejectReason::Regulatory))
+        LimitAnswer::Refused(NackReason::CannotApply(RejectReason::Regulatory))
     );
     assert_eq!(record.write.expect("a readable limit").watts(), 3_000.0);
     assert_eq!(
@@ -913,7 +971,7 @@ fn a_limit_below_the_floor_is_refused_by_policy_and_recorded() {
     );
 
     let seen = pair.guard.audit().last().expect("the guard kept a record");
-    assert_eq!(seen.outcome, WriteOutcome::Rejected(NackReason::Unstated));
+    assert_eq!(seen.outcome, LimitAnswer::Refused(NackReason::Unstated));
     assert_eq!(seen.request, record.request, "of the same message");
 }
 
@@ -938,9 +996,12 @@ fn the_floor_policy_accepts_a_deactivation_and_a_limit_at_the_floor() {
 
     assert_eq!(pair.accepted().len(), 1);
     assert!(pair.refused().is_empty());
-    assert_eq!(pair.pump.system().state(), LimitationState::Limited);
     assert_eq!(
-        pair.pump.system().effective_limit(),
+        pair.pump.system(pair.direction).unwrap().state(),
+        LimitationState::Limited
+    );
+    assert_eq!(
+        pair.pump.system(pair.direction).unwrap().effective_limit(),
         EffectiveLimit::active(4_200.0)
     );
 }
@@ -1001,7 +1062,11 @@ fn a_limit_that_is_not_a_quantity_is_refused_before_it_is_sent() {
         "and nothing was left for the device to refuse"
     );
     assert_eq!(
-        pair.pump.system().effective_limit().watts(),
+        pair.pump
+            .system(pair.direction)
+            .unwrap()
+            .effective_limit()
+            .watts(),
         Some(4_200.0),
         "the limit already in force stands"
     );
@@ -1032,7 +1097,14 @@ fn a_fractional_limit_arrives_exactly_as_it_was_written() {
             .any(|line| line.contains(r#"[{"number":42005},{"scale":-1}]"#)),
         "the wire carries 4200.5, not 4201"
     );
-    assert_eq!(pair.pump.system().effective_limit().scaled(), Some(exact));
+    assert_eq!(
+        pair.pump
+            .system(pair.direction)
+            .unwrap()
+            .effective_limit()
+            .scaled(),
+        Some(exact)
+    );
     assert_eq!(pair.accepted()[0].scaled(), exact);
 
     // The f64 spelling reaches the same value.
@@ -1042,7 +1114,11 @@ fn a_fractional_limit_arrives_exactly_as_it_was_written() {
         .expect("a valid limit");
     pair.advance(eebus::usecases::limitation::MIN_WRITE_INTERVAL + Duration::from_secs(1));
     assert_eq!(
-        pair.pump.system().effective_limit().scaled(),
+        pair.pump
+            .system(pair.direction)
+            .unwrap()
+            .effective_limit()
+            .scaled(),
         Some(ScaledNumber::new(420_025, -2))
     );
 }
@@ -1167,7 +1243,7 @@ fn reconnect_recommissions_before_reapplying_the_grid_requirement() {
     assert!(pair.guard.is_ready(&device, pair.direction));
     assert_eq!(pair.accepted(), [grid_limit]);
     assert_eq!(
-        pair.pump.system().effective_limit(),
+        pair.pump.system(pair.direction).unwrap().effective_limit(),
         EffectiveLimit::active(4_000.0)
     );
 }
@@ -1230,7 +1306,7 @@ fn a_stale_refusal_backoff_does_not_pin_the_deadline_in_the_past() {
     // or it gave in) — the write the backoff was holding is no longer wanted.
     let list = CmdData::LoadControlLimitListData(LoadControlLimitListData {
         load_control_limit_data: Some(vec![LoadControlLimitData {
-            limit_id: Some(limitation::LIMIT_ID),
+            limit_id: Some(limitation::limit_id(pair.direction)),
             is_limit_active: Some(true),
             value: Some(ScaledNumber::whole(3_000)),
             ..Default::default()

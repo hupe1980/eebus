@@ -402,13 +402,14 @@ pub fn to_json_vec(datagram: &Datagram) -> Result<Vec<u8>, serde_json::Error> {
 ///
 /// Whitespace is insignificant, as required by the SHIP implementation guide §2.2:
 /// peers may send pretty-printed JSON and a stack that assumes minified input is
-/// non-compliant.
+/// non-compliant. An integer may arrive in floating-point notation, `4.2e3`, if that is
+/// exactly what it is.
 pub fn from_json_slice(bytes: &[u8]) -> Result<Datagram, serde_json::Error> {
     #[derive(Deserialize)]
     struct Root {
         datagram: Datagram,
     }
-    let root: Root = serde_json::from_slice(bytes)?;
+    let root: Root = crate::codec::from_slice(bytes)?;
     Ok(root.datagram)
 }
 

@@ -1,8 +1,9 @@
 +++
 title = "SHIP: the transport"
-description = "SHIP explained: mDNS-SD discovery, TLS 1.2 with mutual authentication, the five-phase handshake, trust by Subject Key Identifier, and double-connection resolution."
+description = "SHIP, the EEBUS transport: mDNS discovery, mutual TLS 1.2, the five-phase handshake, trust by Subject Key Identifier, and double connections."
 weight = 50
 [extra]
+seo_title = "SHIP protocol explained: discovery, TLS and handshake"
 group = "Protocol"
 +++
 
@@ -43,8 +44,9 @@ the other's SKI.
 ## TLS 1.2, and only 1.2
 
 SHIP §9 says TLS 1.3 "is not considered in this version", so the crate offers 1.2 with
-mutual authentication and the cipher suites §9.1 mandates. A peer offering only CBC suites
-will not connect.
+mutual authentication. It prefers an AEAD suite (AES-GCM or ChaCha20-Poly1305) and falls
+back to `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`, the one suite §9.1 makes mandatory and
+some peers offer alone.
 
 The `cert` feature generates conforming node certificates. `rcgen` writes the Subject Key
 Identifier extension only for certificate authorities, so the crate writes it by hand for
@@ -54,10 +56,11 @@ the leaf a SHIP node uses; without it a peer cannot identify the node (§12.2).
 
 Once the WebSocket is up, five phases run before any SPINE datagram may cross (§13.4.3–13.4.8):
 
-1. **`init`** — a single byte in each direction.
+1. **`init`** — two bytes in each direction, the client first.
 2. **`hello`** — each side declares whether it is `ready`, `pending` or `aborted`, with a
    waiting time. An untrusted peer stays `pending`; the pending node sends prolongation
-   requests, and each grant restarts the granter's Wait-For-Ready timer (§13.4.4.1.3). The
+   requests, and each grant adds `T_hello_inc` to the granter's Wait-For-Ready timer
+   (§13.4.4.1.3), up to thirty minutes in all. The
    `Hub` reports it as `TrustRequested` — [Pairing](@/docs/networking.md#pairing).
 3. **`protocolHandshake`** — agree the SHIP version and the message format. JSON-UTF8 in
    practice; the specification allows others. §13.4.4.2.2 requires support for every version
@@ -65,7 +68,8 @@ Once the WebSocket is up, five phases run before any SPINE datagram may cross (�
    sets the ceiling — `ShipVersion::V1_0` pins a device to the certification minimum — and
    `ShipConnection::ship_version`, `Hub::ship_version` and `HubEvent::Connected` report the
    result. 1.0 has no `accessMethods.id`, so a 1.0 peer cannot be dialled back.
-4. **`pinVerification`** — optional, with penalties for wrong attempts.
+4. **`pinVerification`** — optional, with penalties for wrong attempts that a reconnection
+   does not shorten. See [PINs](@/docs/networking.md#when-the-peer-requires-its-pin).
 5. **`accessMethods`** — exchange identities. `accessMethods.id` is populated: SHIP 1.1.0
    makes it mandatory, and a peer needs it to dial back.
 
@@ -76,16 +80,16 @@ sequenceDiagram
   participant S as Server
   Note over C,S: TCP · TLS 1.2 mutual auth · WebSocket upgrade
 
-  C->>S: init (one byte)
-  S->>C: init (one byte)
+  C->>S: init (two bytes)
+  S->>C: init (two bytes)
 
   rect rgb(230, 245, 239)
     Note over C,S: hello — trust is settled here
     C->>S: connectionHello: pending
     S->>C: connectionHello: pending
-    loop while a person decides, capped at T_hello_init
+    loop while a person decides, thirty minutes at most
       C->>S: prolongationRequest
-      S->>C: granted — restarts the granter's own timer
+      S->>C: granted — extends the granter's own timer
     end
     C->>S: connectionHello: ready
     S->>C: connectionHello: ready
@@ -104,7 +108,9 @@ sequenceDiagram
 ```
 
 The close handshake (§13.4.8) is symmetric and equally required; dropping the socket is not
-a close.
+a close. It belongs to data exchange, and carries a reason: `removedConnection` says the peer
+has unpaired this node. Before data exchange a node ends a connection by the abort its current
+phase defines.
 
 ```rust
 handshake.handle_message(&msg, now);   // a frame arrived
@@ -140,12 +146,14 @@ unchanged, so a tool that re-renders a code keeps fields it does not understand.
 If both peers discover each other simultaneously, both dial, and two connections exist
 where one should. SHIP §12.2.3 resolves it deterministically: the node with the **larger
 SKI** keeps the **most recent** connection and drops the older; the node with the smaller
-SKI waits three seconds and then pings to confirm which survived.
+SKI waits three seconds, and then pings both and closes the older one itself. The most recent
+is the one whose socket was opened last. The older is closed once the peer has answered on the
+newer, or after two seconds, which gives the peer time to take the newer one up first.
 
 Each node judges "most recent" by its own clock, so both can close and leave none
-([enbility, 2025](https://enbility.net/blog/20250704-analysis-documents/)); `ship-go` keeps
-the *initiator's* connection instead. This crate follows §12.2.3 and bounds the hazard: one
-ping round, a decision, then a redial — which also interoperates with `ship-go`.
+([enbility, 2025](https://enbility.net/blog/20250704-analysis-documents/)). The hazard is the
+specification's, and `ship-go` applies the same rule. It is bounded here by one ping round, a
+decision, then a redial.
 
 ## Framing
 

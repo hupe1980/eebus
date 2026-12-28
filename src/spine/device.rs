@@ -15,14 +15,14 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::model::rfe::FunctionMismatch;
 use crate::model::{
     AddressDevice, AddressEntity, AddressFeature, CmdData, DeviceType, EntityType, FeatureAddress,
-    FeatureType, Function, FunctionProperty, NetworkManagementFeatureSet, PossibleOperations,
-    PossibleOperationsRead, PossibleOperationsWrite, Role,
+    FeatureType, Function, FunctionProperty, PossibleOperations, PossibleOperationsRead,
+    PossibleOperationsWrite, Role,
 };
 
 use super::address::{self, NODE_MANAGEMENT_ENTITY, NODE_MANAGEMENT_FEATURE};
+use super::exchange::Exchange;
 
 /// The most list entries one function will hold.
 ///
@@ -328,31 +328,55 @@ impl LocalFeature {
         self.functions.iter().find(|f| &f.function == function)
     }
 
-    /// Checks that a write would be permitted, without performing it.
+    /// What this feature would hold if a peer's write were accepted, without accepting it.
     ///
-    /// Used before deferring a decision to the application: a write that the feature
-    /// would refuse anyway is refused at once rather than put to a use case.
-    ///
-    /// `restricted` covers both halves of §5.3.4 — a partial update *and* a delete — since
-    /// `possibleOperations` has one flag for the pair. A feature that announces `write`
-    /// without `write.partial` is saying it exchanges whole functions only, and serving a
-    /// delete on it would be doing something it never announced.
-    pub fn check_write(&self, update: &CmdData, restricted: bool) -> Result<(), FeatureError> {
-        let function = Function::from(update.key());
+    /// Returns the payload with every entry naming the stored entry it applies to, and the
+    /// resulting state. A write the feature would refuse anyway is refused here, before it
+    /// is put to the application.
+    pub(super) fn preview_write(
+        &self,
+        exchange: &Exchange,
+        mut update: CmdData,
+    ) -> Result<(CmdData, CmdData), FeatureError> {
         let entry = self
-            .function(&function)
+            .function(&Function::from(update.key()))
             .ok_or(FeatureError::UnknownFunction)?;
         if !entry.operations.write {
             return Err(FeatureError::NotWriteable);
         }
-        if restricted && !entry.operations.write_partial {
+        // `possibleOperations` has one flag for both halves of §5.3.4, a partial update and
+        // a delete.
+        if exchange.is_restricted() && !entry.operations.write_partial {
             return Err(FeatureError::PartialNotSupported);
         }
+        if update.entry_count() > MAX_LIST_ENTRIES {
+            return Err(FeatureError::TooManyEntries);
+        }
         // Use-case IG §3.1: every message carries an entry's primary and sub identifiers.
-        if !update.entries_identified() {
+        // A write that names no entry would by §5.3.4.2 change all of them, which for a
+        // limit list is a limit the peer never named.
+        if exchange.addresses_by_identifier() && !update.entries_identified() {
             return Err(FeatureError::MissingIdentifier);
         }
-        Ok(())
+        exchange.address(entry.data.as_ref(), &mut update)?;
+        let resolved = self.resolve_write(exchange, &update)?;
+        Ok((update, resolved))
+    }
+
+    /// The state an addressed write turns the stored data into.
+    pub(super) fn resolve_write(
+        &self,
+        exchange: &Exchange,
+        update: &CmdData,
+    ) -> Result<CmdData, FeatureError> {
+        let stored = self.data(&Function::from(update.key()));
+        let resolved = exchange.resolve(stored, update)?;
+        // A partial write appends every entry whose identifier matches nothing stored, which
+        // is correct and also a way to grow a list one message at a time.
+        if resolved.entry_count() > MAX_LIST_ENTRIES {
+            return Err(FeatureError::TooManyEntries);
+        }
+        Ok(resolved)
     }
 
     fn function_mut(&mut self, function: &Function) -> Option<&mut FunctionEntry> {
@@ -365,9 +389,6 @@ impl LocalFeature {
     }
 
     /// Replaces a function's data outright, and says whether that changed anything.
-    ///
-    /// Used by the application to publish a value; a peer's write goes through
-    /// [`apply`](Self::apply) instead, which honours the partial rules.
     ///
     /// The answer matters: the SPINE implementation guide §2.4 asks a server not to
     /// notify data that has not changed, and an energy manager holding a dozen
@@ -385,104 +406,7 @@ impl LocalFeature {
         Ok(true)
     }
 
-    /// Applies a peer's write.
-    ///
-    /// `partial` comes from the command's `cmdControl`. A partial write merges into the
-    /// stored value; a full one replaces it. Writing a function that was not declared
-    /// writeable is refused, which SPINE reports as `errorNumber` 7.
-    pub fn apply(&mut self, update: CmdData, partial: bool) -> Result<(), FeatureError> {
-        let function = Function::from(update.key());
-        let entry = self
-            .function_mut(&function)
-            .ok_or(FeatureError::UnknownFunction)?;
-        if !entry.operations.write {
-            return Err(FeatureError::NotWriteable);
-        }
-        if partial && !entry.operations.write_partial {
-            return Err(FeatureError::PartialNotSupported);
-        }
-        if !update.entries_identified() {
-            return Err(FeatureError::MissingIdentifier);
-        }
-        // A partial write appends every entry whose identifier matches nothing stored,
-        // which is correct and also a way to grow a list one message at a time. The bound
-        // is deliberately the worst case — nothing in the update matches — because
-        // counting the matches means the merge, and a refusal has to happen before it.
-        let stored_entries = entry.data.as_ref().map_or(0, CmdData::entry_count);
-        let would_hold = if partial {
-            stored_entries + update.entry_count()
-        } else {
-            update.entry_count()
-        };
-        if would_hold > MAX_LIST_ENTRIES {
-            return Err(FeatureError::TooManyEntries);
-        }
-        match &mut entry.data {
-            Some(stored) => stored.apply(update, partial)?,
-            None => entry.data = Some(update),
-        }
-        Ok(())
-    }
-
-    /// Deletes what `update` identifies, for a command whose `cmdControl` says `delete`.
-    pub fn delete(&mut self, update: &CmdData) -> Result<(), FeatureError> {
-        let entry = self.writeable_function(update)?;
-        if let Some(stored) = &mut entry.data {
-            stored.delete(update)?;
-        }
-        Ok(())
-    }
-
-    /// Applies one `cmdControl: delete` filter, honouring what it addresses.
-    ///
-    /// A delete carries the same two filters a read does (SPINE §5.3.4.3): the selectors
-    /// say which entries, the elements say which parts of them. Reading only the payload
-    /// and ignoring both — which is what [`delete`](Self::delete) does — turns LPC UC TS
-    /// §3.4.1.4's "withdraw this limit's `endTime`" into "remove this limit", and a
-    /// curtailment that should have become open-ended is lifted instead.
-    ///
-    /// A filter naming a selector this implementation cannot match by comparison is
-    /// refused with `errorNumber` 8 rather than served approximately, exactly as a
-    /// partial read is.
-    pub fn delete_filtered(
-        &mut self,
-        update: &CmdData,
-        filter: &crate::model::Filter,
-    ) -> Result<(), FeatureError> {
-        let entry = self.writeable_function(update)?;
-        let Some(stored) = &mut entry.data else {
-            return Ok(());
-        };
-        let elements = filter.elements.as_ref();
-        match filter.selectors.as_deref().unwrap_or_default() {
-            [] => stored.delete_restricted(update, None, elements)?,
-            // Two selectors address two sets of entries, and a delete of their union is
-            // a delete of each in turn.
-            many => {
-                for selector in many {
-                    stored.delete_restricted(update, Some(selector), elements)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The function `update` addresses, once it is known to be writeable and addressable.
-    fn writeable_function(&mut self, update: &CmdData) -> Result<&mut FunctionEntry, FeatureError> {
-        let function = Function::from(update.key());
-        let entry = self
-            .function_mut(&function)
-            .ok_or(FeatureError::UnknownFunction)?;
-        if !entry.operations.write {
-            return Err(FeatureError::NotWriteable);
-        }
-        if !update.entries_identified() {
-            return Err(FeatureError::MissingIdentifier);
-        }
-        Ok(entry)
-    }
-
-    fn to_function_properties(&self) -> Vec<FunctionProperty> {
+    pub(super) fn function_properties(&self) -> Vec<FunctionProperty> {
         self.functions
             .iter()
             .map(|f| FunctionProperty {
@@ -512,9 +436,6 @@ pub enum FeatureError {
     /// A list entry arrived without the identifiers that say which entry it is.
     #[error("a list entry is missing its identifiers")]
     MissingIdentifier,
-    /// The payload belonged to a different function than the stored data.
-    #[error(transparent)]
-    Mismatch(#[from] FunctionMismatch),
     /// A filter addressed the data in a way this implementation cannot serve.
     #[error(transparent)]
     Restricted(#[from] crate::model::rfe::RestrictError),
@@ -525,9 +446,7 @@ impl FeatureError {
     pub fn error_number(self) -> super::ErrorNumber {
         match self {
             Self::UnknownFunction => super::ErrorNumber::CommandNotSupported,
-            Self::NotWriteable | Self::MissingIdentifier | Self::Mismatch(_) => {
-                super::ErrorNumber::CommandRejected
-            }
+            Self::NotWriteable | Self::MissingIdentifier => super::ErrorNumber::CommandRejected,
             Self::PartialNotSupported => super::ErrorNumber::RestrictedExchangeNotSupported,
             Self::Restricted(error) => error.error_number(),
             Self::TooManyEntries => super::ErrorNumber::Overload,
@@ -556,7 +475,8 @@ impl LocalEntity {
     /// Adds a feature.
     ///
     /// Returns [`DeviceError::DuplicateFeatureType`] if the entity already has a feature
-    /// of that type **in that role**.
+    /// of that type **in that role**, and [`DeviceError::DuplicateFeatureAddress`] if one
+    /// already sits at that address.
     ///
     /// The implementation guide §3.4 forbids two because discovery could not tell them
     /// apart, and a server and a client of one type are told apart by exactly what
@@ -572,16 +492,30 @@ impl LocalEntity {
         {
             return Err(DeviceError::DuplicateFeatureType);
         }
+        if self.feature(feature.address).is_some() {
+            return Err(DeviceError::DuplicateFeatureAddress);
+        }
         self.features.push(feature);
         Ok(())
     }
 
-    /// Adds a feature, panicking on a duplicate type.
+    /// Removes the feature at `address`, and returns it.
+    ///
+    /// The primary NodeManagement instance stays: it is how a peer reaches this device.
+    pub fn remove_feature(&mut self, address: AddressFeature) -> Option<LocalFeature> {
+        let index = self
+            .features
+            .iter()
+            .position(|f| f.address == address && f.feature_type != FeatureType::NodeManagement)?;
+        Some(self.features.remove(index))
+    }
+
+    /// Adds a feature, panicking on a duplicate type or address.
     ///
     /// For building a device from a literal, where a duplicate is a programming error.
     #[must_use]
     pub fn with_feature(mut self, feature: LocalFeature) -> Self {
-        self.add_feature(feature).expect("duplicate feature type");
+        self.add_feature(feature).expect("a feature of its own");
         self
     }
 
@@ -637,6 +571,9 @@ pub enum DeviceError {
     /// The entity already has a feature of that type (SPINE IG §3.4).
     #[error("an entity may have at most one feature of each type")]
     DuplicateFeatureType,
+    /// Two features of an entity claim the same address.
+    #[error("a feature with that address already exists on this entity")]
+    DuplicateFeatureAddress,
     /// Two entities claim the same address.
     #[error("an entity with that address already exists")]
     DuplicateEntityAddress,
@@ -680,7 +617,6 @@ pub enum DeviceError {
 pub struct LocalDevice {
     address: AddressDevice,
     device_type: DeviceType,
-    feature_set: NetworkManagementFeatureSet,
     entities: Vec<LocalEntity>,
 }
 
@@ -745,7 +681,6 @@ impl LocalDevice {
         Self {
             address,
             device_type,
-            feature_set: NetworkManagementFeatureSet::Smart,
             entities: vec![node_management],
         }
     }
@@ -758,18 +693,6 @@ impl LocalDevice {
     /// The device's type.
     pub fn device_type(&self) -> &DeviceType {
         &self.device_type
-    }
-
-    /// The network-management feature set this device declares.
-    pub fn feature_set(&self) -> &NetworkManagementFeatureSet {
-        &self.feature_set
-    }
-
-    /// Sets the network-management feature set.
-    #[must_use]
-    pub fn with_feature_set(mut self, feature_set: NetworkManagementFeatureSet) -> Self {
-        self.feature_set = feature_set;
-        self
     }
 
     /// Adds an entity.
@@ -890,10 +813,6 @@ impl LocalDevice {
             .iter()
             .flat_map(|e| e.features.iter().map(move |f| (e.address.as_slice(), f)))
     }
-
-    pub(crate) fn function_properties(&self, feature: &LocalFeature) -> Vec<FunctionProperty> {
-        feature.to_function_properties()
-    }
 }
 
 /// Converts an entity path to the model's representation.
@@ -904,7 +823,6 @@ pub(crate) fn entity_addresses(path: &[u32]) -> Vec<AddressEntity> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{LoadControlLimitData, LoadControlLimitId, LoadControlLimitListData};
 
     /// §7.1.2's `supportedFunction` list names each function once, and the later
     /// declaration wins.
@@ -1006,73 +924,41 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_write_merges_and_a_full_write_replaces() {
-        let mut device = heat_pump();
-        let address = device.address_of(&[1], 1);
-        let feature = device.resolve_mut(&address).unwrap();
-
-        let initial = CmdData::LoadControlLimitListData(LoadControlLimitListData {
-            load_control_limit_data: Some(vec![LoadControlLimitData {
-                limit_id: Some(LoadControlLimitId(1)),
-                is_limit_changeable: Some(true),
-                value: Some(crate::model::ScaledNumber::new(4_200, 0)),
-                ..Default::default()
-            }]),
-        });
-        feature.set_data(initial).unwrap();
-
-        let update = CmdData::LoadControlLimitListData(LoadControlLimitListData {
-            load_control_limit_data: Some(vec![LoadControlLimitData {
-                limit_id: Some(LoadControlLimitId(1)),
-                is_limit_active: Some(true),
-                ..Default::default()
-            }]),
-        });
-        feature.apply(update, true).unwrap();
-
-        let Some(CmdData::LoadControlLimitListData(list)) =
-            feature.data(&Function::LoadControlLimitListData)
-        else {
-            panic!("expected the limit list");
+    fn a_write_the_feature_does_not_offer_is_refused() {
+        let device = heat_pump();
+        let refused = |feature: u32| {
+            let whole = Exchange::of(&crate::model::Cmd::default());
+            device
+                .resolve(&device.address_of(&[1], feature))
+                .unwrap()
+                .preview_write(
+                    &whole,
+                    CmdData::DeviceDiagnosisHeartbeatData(Default::default()),
+                )
+                .unwrap_err()
         };
-        let entry = &list.load_control_limit_data.as_ref().unwrap()[0];
-        assert_eq!(entry.is_limit_active, Some(true), "the update applied");
+        assert_eq!(refused(2), FeatureError::NotWriteable);
         assert_eq!(
-            entry.is_limit_changeable,
-            Some(true),
-            "the stored element survived the partial write"
-        );
-    }
-
-    #[test]
-    fn writing_a_read_only_function_is_refused() {
-        let mut device = heat_pump();
-        let address = device.address_of(&[1], 2);
-        let feature = device.resolve_mut(&address).unwrap();
-        let update = CmdData::DeviceDiagnosisHeartbeatData(Default::default());
-        assert_eq!(
-            feature.apply(update, false),
-            Err(FeatureError::NotWriteable)
-        );
-        assert_eq!(
-            FeatureError::NotWriteable.error_number(),
+            refused(2).error_number(),
             super::super::ErrorNumber::CommandRejected
         );
+        assert_eq!(refused(1), FeatureError::UnknownFunction);
+        assert_eq!(
+            refused(1).error_number(),
+            super::super::ErrorNumber::CommandNotSupported
+        );
     }
 
+    /// Two features at one address would leave the second unreachable.
     #[test]
-    fn writing_an_undeclared_function_is_not_supported() {
-        let mut device = heat_pump();
-        let address = device.address_of(&[1], 1);
-        let feature = device.resolve_mut(&address).unwrap();
-        let update = CmdData::DeviceDiagnosisHeartbeatData(Default::default());
+    fn a_second_feature_at_the_same_address_is_refused() {
+        let mut entity = LocalEntity::new([1], EntityType::HeatPumpAppliance);
+        entity
+            .add_feature(LocalFeature::new(1, FeatureType::LoadControl, Role::Server))
+            .unwrap();
         assert_eq!(
-            feature.apply(update, false),
-            Err(FeatureError::UnknownFunction)
-        );
-        assert_eq!(
-            FeatureError::UnknownFunction.error_number(),
-            super::super::ErrorNumber::CommandNotSupported
+            entity.add_feature(LocalFeature::new(1, FeatureType::HVAC, Role::Server)),
+            Err(DeviceError::DuplicateFeatureAddress)
         );
     }
 }

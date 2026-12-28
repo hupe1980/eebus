@@ -14,11 +14,12 @@ use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
 
 use crate::model::Datagram;
 use crate::ship::{
-    AbortReason, ConnectionCloseReason, Event, Handshake, HandshakeConfig, Role, SUBPROTOCOL,
-    ShipMessage, Ski, Trust,
+    AbortReason, ConnectionCloseReason, Event, Handshake, HandshakeConfig, PinState, Role,
+    SUBPROTOCOL, ShipMessage, Ski, Trust,
 };
 
-use super::node::Node;
+use super::node::{Node, PeerIdentity, Verdict};
+use super::{Awaiting, TrustStore};
 
 /// A stream that has been through TLS and the WebSocket upgrade.
 type Socket = WebSocketStream<tokio_rustls::TlsStream<TcpStream>>;
@@ -33,6 +34,25 @@ pub enum ConnectionError {
     /// The WebSocket layer failed.
     #[error("the WebSocket failed: {0}")]
     WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
+    /// The TLS handshake found no cipher suite both ends implement.
+    ///
+    /// This node was the server and chose from what the peer offered; as the client, the
+    /// same mismatch arrives as [`TlsRefused`](Self::TlsRefused).
+    #[error("the peer offers none of the TLS cipher suites SHIP 9.1 names")]
+    NoCommonCipherSuite,
+    /// The peer ended the TLS handshake with a fatal alert.
+    ///
+    /// The alert is all it says. `HandshakeFailure` is what a server without a common cipher
+    /// suite sends; an alert about a certificate is about **this** node's.
+    #[error(
+        "the peer refused the TLS handshake with the alert {0:?}; \
+         for HandshakeFailure the usual cause is an incompatible cipher suite"
+    )]
+    TlsRefused(rustls::AlertDescription),
+    /// This node refused the certificate the peer presented: a Subject Key Identifier that
+    /// is not the hash of the key, a key on another curve, or no readable certificate.
+    #[error("the peer's certificate was refused: {0}")]
+    CertificateRefused(rustls::CertificateError),
     /// The peer did not agree to speak SHIP.
     #[error("the peer did not accept the `{SUBPROTOCOL}` subprotocol")]
     WrongSubprotocol,
@@ -46,11 +66,16 @@ pub enum ConnectionError {
     #[error("the peer presented no usable certificate")]
     NoPeerIdentity,
     /// The handshake ended without reaching the data phase.
-    #[error("the SHIP handshake was aborted: {0:?}")]
+    #[error("the SHIP handshake was aborted: {0}")]
     Aborted(AbortReason),
-    /// The peer closed the connection.
+    /// The connection is gone, with no `connectionClose` to say why.
     #[error("the peer closed the connection")]
     Closed,
+    /// The peer ended the connection with a `connectionClose` (SHIP §13.4.8).
+    ///
+    /// [`ConnectionCloseReason::RemovedConnection`] says it no longer trusts this node.
+    #[error("the peer closed the connection ({0:?})")]
+    ClosedByPeer(ConnectionCloseReason),
     /// The peer sent a text frame, which SHIP §10.3 forbids.
     #[error("SHIP carries binary frames only")]
     NotBinary,
@@ -81,6 +106,17 @@ pub enum ConnectionError {
     /// meets its own announcement, which is the ordinary way to arrive here.
     #[error("the peer is this node itself")]
     SelfConnection,
+    /// A dial for one peer was answered by another, which TLS proved.
+    ///
+    /// The address has changed hands, or was given for the wrong device. The hub retries the
+    /// peer it was looking for on its backoff.
+    #[error("the peer that answered is {found}, not {expected}")]
+    UnexpectedPeer {
+        /// The peer the dial was looking for.
+        expected: Ski,
+        /// The peer that answered.
+        found: Ski,
+    },
     /// The peer has stopped taking what this node sends.
     ///
     /// [`MAX_OUTBOX`] messages are waiting for it, which is a table a peer grows by not
@@ -94,6 +130,27 @@ pub enum ConnectionError {
     /// A message could not be encoded or decoded as JSON.
     #[error("the message was malformed: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// Names what went wrong in a TLS handshake.
+///
+/// `tokio-rustls` reports everything as an I/O error, in which a peer with an incompatible
+/// cipher suite, a peer with the wrong key and a pulled cable all look alike.
+pub(crate) fn tls_failure(error: std::io::Error) -> ConnectionError {
+    use rustls::{Error, PeerIncompatible};
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Error>())
+    {
+        Some(Error::PeerIncompatible(PeerIncompatible::NoCipherSuitesInCommon)) => {
+            ConnectionError::NoCommonCipherSuite
+        }
+        Some(Error::AlertReceived(alert)) => ConnectionError::TlsRefused(*alert),
+        Some(Error::InvalidCertificate(reason)) => {
+            ConnectionError::CertificateRefused(reason.clone())
+        }
+        _ => ConnectionError::Io(error),
+    }
 }
 
 /// A SHIP connection that has reached the data phase.
@@ -113,6 +170,8 @@ pub struct ShipConnection {
     peer: Ski,
     peer_fingerprint: crate::ship::Fingerprint,
     peer_ship_id: Option<String>,
+    /// The node's trust store, which is where what a PIN earns or costs is kept.
+    store: TrustStore,
     awaiting_pong: bool,
     /// What happened about PINs, waiting to be reported (SHIP §12.5).
     pin_events: Vec<PinOutcome>,
@@ -120,6 +179,8 @@ pub struct ShipConnection {
     peer_key_material: Vec<crate::ship::KeyMaterialState>,
     /// The `updateCounter` the peer's `hello` carried (§12.1.3.4).
     peer_key_counter: Option<u16>,
+    /// Why the SHIP layer ended the connection, once it has.
+    ended: Option<AbortReason>,
     /// What is waiting to be handed to the socket, oldest first.
     ///
     /// A message leaves it only in the poll in which the socket accepted it, so a write
@@ -331,34 +392,36 @@ impl ShipConnection {
     /// has been taken off the socket nothing awaits before it is returned: the answers it
     /// provokes are queued and go out at the start of the next call (or with any
     /// [`send`](Self::send)).
+    ///
+    /// When the peer closes the connection, the confirmation it is owed goes out before
+    /// this returns [`ConnectionError::ClosedByPeer`].
     pub async fn recv(&mut self) -> Result<Datagram, ConnectionError> {
         loop {
+            if let Some(ended) = self.ended.clone() {
+                let _ = tokio::time::timeout(super::CLOSE_MAX_TIME, self.drain()).await;
+                return Err(match ended {
+                    AbortReason::PeerClosed(reason) => ConnectionError::ClosedByPeer(reason),
+                    other => ConnectionError::Aborted(other),
+                });
+            }
             self.drain().await?;
             let message = match self.next_message().await {
                 Ok(message) => message,
                 Err(ConnectionError::NotBinary) => {
                     // A frame SHIP §10.3 forbids carries nothing to lose; the close that
                     // answers it is bounded and may be cut short.
-                    let close = self.socket.close(Some(CloseFrame {
-                        code: 1003.into(),
-                        reason: "SHIP carries binary frames only".into(),
-                    }));
-                    let _ = tokio::time::timeout(super::CLOSE_MAX_TIME, close).await;
+                    close_socket(&mut self.socket, Some(not_binary())).await;
                     return Err(ConnectionError::NotBinary);
                 }
                 Err(error) => return Err(error),
             };
             self.handle_message(&message)?;
             self.queue_control()?;
-            match message {
-                ShipMessage::Data(data) => {
-                    if let Some(datagram) = crate::ship::spine_datagram(&data)? {
-                        return Ok(datagram);
-                    }
-                    // A payload for another protocol; not ours to interpret.
-                }
-                ShipMessage::End(_) => return Err(ConnectionError::Closed),
-                _ => {}
+            // A payload for another protocol is not ours to interpret.
+            if let ShipMessage::Data(data) = message
+                && let Some(datagram) = crate::ship::spine_datagram(&data)?
+            {
+                return Ok(datagram);
             }
         }
     }
@@ -421,11 +484,11 @@ impl ShipConnection {
     ///
     /// Cancelling it drops the socket without the close frame; the connection is gone either way.
     pub async fn reject(mut self, code: u16, reason: &str) {
-        let close = self.socket.close(Some(CloseFrame {
+        let frame = CloseFrame {
             code: code.into(),
             reason: reason.to_string().into(),
-        }));
-        let _ = tokio::time::timeout(super::CLOSE_MAX_TIME, close).await;
+        };
+        close_socket(&mut self.socket, Some(frame)).await;
     }
 
     /// Feeds a received message to the SHIP state machine.
@@ -434,7 +497,7 @@ impl ShipConnection {
     /// and goes out on the next [`flush`](Self::flush) or [`queue_control`](Self::queue_control) — so an application working in SPINE never sees
     /// them. Data messages are the caller's.
     pub fn handle_message(&mut self, message: &ShipMessage) -> Result<(), ConnectionError> {
-        if matches!(message, ShipMessage::Control(_) | ShipMessage::End(_)) {
+        if !matches!(message, ShipMessage::Data(_)) {
             self.handshake
                 .handle_message(message.clone(), self.clock.elapsed())?;
             self.absorb_events();
@@ -478,6 +541,37 @@ impl ShipConnection {
         self.handshake.is_ready_for_data()
     }
 
+    /// Why the SHIP layer ended the connection, once it has.
+    ///
+    /// [`AbortReason::PeerClosed`] carries the reason the peer gave, which is what tells a
+    /// device that has been unpaired from one that is restarting.
+    pub fn end_reason(&self) -> Option<&AbortReason> {
+        self.ended.as_ref()
+    }
+
+    /// Supplies the peer's PIN on a connection whose peer restricts data exchange without
+    /// it (SHIP §13.4.4.3). Returns whether it went now; one that has to wait for the peer
+    /// goes when the peer is ready. See [`queue`](Self::queue).
+    ///
+    /// A peer that *requires* its PIN never gets as far as a [`ShipConnection`]; its PIN is
+    /// [`Node::enter_pin`](super::Node::enter_pin)'s.
+    pub fn queue_pin(&mut self, pin: impl Into<String>) -> Result<bool, ConnectionError> {
+        let sent = self.handshake.send_pin(pin, self.clock.elapsed());
+        self.absorb_events();
+        self.queue_control()?;
+        Ok(sent)
+    }
+
+    /// Sends what is still queued, for no longer than [`CLOSE_MAX_TIME`](super::CLOSE_MAX_TIME),
+    /// and closes the socket: the end of a connection the SHIP layer has already ended.
+    pub(crate) async fn finish(mut self) {
+        let _ = tokio::time::timeout(super::CLOSE_MAX_TIME, async {
+            let _ = self.flush().await;
+            close_socket(&mut self.socket, None).await;
+        })
+        .await;
+    }
+
     /// Closes the connection, telling the peer why (SHIP §13.4.8).
     ///
     /// The close is a handshake of its own: `connectionClose{announce}` goes out, the
@@ -505,16 +599,19 @@ impl ShipConnection {
             tokio::select! {
                 _ = &mut deadline => break,
                 message = self.next_message() => match message {
-                    Ok(ShipMessage::End(_)) => break,
                     Ok(message) => {
                         let _ = self.handle_message(&message);
+                        if !self.is_open() {
+                            break;
+                        }
                     }
                     Err(_) => break,
                 },
             }
         }
 
-        let _ = tokio::time::timeout(max_time, self.socket.close(None)).await;
+        // Both ends may announce at once, and then each is owed the other's confirmation.
+        self.finish().await;
         Ok(())
     }
 
@@ -540,15 +637,16 @@ impl ShipConnection {
                 // node needs to dial it back in the other direction.
                 Event::PeerAccessMethods(methods) => self.peer_ship_id = methods.id,
                 Event::PeerKeyMaterial(state) => self.peer_key_material.push(state),
-                // Only reachable from a `send_pin` the caller made itself, after the
-                // handshake opened: everything during it is handled in `run_handshake`,
-                // which is where the trust store is.
                 Event::PinWithheld { level } => {
                     self.pin_events.push(PinOutcome::Withheld { level });
                 }
+                Event::PinRejected => self.pin_events.push(PinOutcome::Rejected),
                 Event::PeerPinVerified => {
-                    self.pin_events.push(PinOutcome::Verified { level: None })
+                    let level = self.store.award_pin_trust(&self.peer);
+                    self.pin_events.push(PinOutcome::Verified { level });
                 }
+                Event::PeerPinInvalid { .. } => self.store.count_invalid_pin(&self.peer),
+                Event::Aborted(reason) => self.ended = Some(reason),
                 Event::PeerKeyMaterialCounter { update_counter } => {
                     self.peer_key_counter = Some(update_counter);
                 }
@@ -588,11 +686,15 @@ impl ShipConnection {
         self.flush().await
     }
 
-    /// Announces this node's key material to the peer (SHIP §12.1.3.2).
+    /// Announces `keys` as this node's key material (SHIP §12.1.3.2). A node that dials or
+    /// accepts again needs them too: [`Node::set_key_material`](super::Node::set_key_material).
     ///
     /// Cancel-safe: the announcement is queued before anything awaits.
-    pub async fn send_key_material(&mut self) -> Result<(), ConnectionError> {
-        self.handshake.send_key_material(self.clock.elapsed());
+    pub async fn send_key_material(
+        &mut self,
+        keys: crate::ship::OwnKeys,
+    ) -> Result<(), ConnectionError> {
+        self.handshake.send_key_material(keys, self.clock.elapsed());
         self.flush().await
     }
 
@@ -605,8 +707,21 @@ impl ShipConnection {
 
     /// Queues this node's key material; see [`send_key_material`](Self::send_key_material)
     /// and [`queue`](Self::queue).
-    pub fn queue_key_material(&mut self) -> Result<(), ConnectionError> {
-        self.handshake.send_key_material(self.clock.elapsed());
+    ///
+    /// Does nothing when this connection has announced these already.
+    pub fn queue_key_material(
+        &mut self,
+        keys: &crate::ship::OwnKeys,
+    ) -> Result<(), ConnectionError> {
+        let announced = self
+            .handshake
+            .key_material()
+            .map(crate::ship::OwnKeys::update_counter);
+        if announced == Some(keys.update_counter()) {
+            return Ok(());
+        }
+        self.handshake
+            .send_key_material(keys.clone(), self.clock.elapsed());
         self.queue_control()
     }
 }
@@ -623,8 +738,7 @@ pub enum PinOutcome {
     Verified {
         /// What it is trusted at now, after
         /// [`TrustStore::award_pin_trust`](super::TrustStore::award_pin_trust) applied
-        /// §12.5's once-only rule. [`None`] where the peer is not in the trust store, or
-        /// where the caller sent the PIN itself after the handshake had opened.
+        /// §12.5's once-only rule. [`None`] where the peer is not in the trust store.
         level: Option<crate::ship::TrustLevel>,
     },
     /// This node's PIN was **not** sent: §12.5 forbids it below user trust 32.
@@ -632,13 +746,16 @@ pub enum PinOutcome {
         /// What the peer is trusted at, which was not enough.
         level: crate::ship::TrustLevel,
     },
+    /// The peer says the PIN it was sent is wrong.
+    Rejected,
 }
 
-/// Tells whoever is driving a node that a peer is waiting on a trust decision.
+/// Tells whoever is driving a node that a peer is waiting for a person.
 ///
-/// Called once per handshake, from the task running it, the moment the peer has been told
-/// `hello: pending`. What a [`Hub`](crate::runtime::Hub) hands in turns it into
-/// [`HubEvent::TrustRequested`](crate::runtime::HubEvent::TrustRequested); a consumer
+/// Called from the task running the handshake: when the peer has been told `hello: pending`,
+/// and when it requires a PIN this node does not have. [`PendingPeer::awaiting`](super::PendingPeer::awaiting) says which. What a [`Hub`](crate::runtime::Hub) hands in turns it into
+/// [`HubEvent::TrustRequested`](crate::runtime::HubEvent::TrustRequested) or
+/// [`HubEvent::PinRequested`](crate::runtime::HubEvent::PinRequested); a consumer
 /// driving [`Node::accept_reporting`](crate::runtime::Node::accept_reporting) directly
 /// gets the same call.
 ///
@@ -653,47 +770,64 @@ pub type TrustReporter = alloc::boxed::Box<dyn Fn(super::PendingPeer) + Send + S
 /// This is the whole of the sans-IO bargain in one function: the state machine says what
 /// to send and when to wake it, and nothing here decides anything about the protocol.
 ///
-/// Three things wake the loop: a frame, a SHIP timer, and a change to the node's trust
-/// store. The third is what makes pairing interactive — a peer held in the pending state
-/// is let through the moment a user approves its SKI, and turned away the moment a user
-/// refuses it — and it is the reason the loop takes the [`Node`] rather than a fixed
-/// [`Trust`].
+/// Three things wake the loop: a frame, a SHIP timer, and a change to what the node knows —
+/// its trust store, a refusal, a PIN. The third is what makes pairing interactive, and it is
+/// the reason the loop takes the [`Node`] rather than a fixed [`Trust`]: a peer is let
+/// through the moment a user approves its SKI, and turned away the moment a user refuses it
+/// or withdraws the trust.
 pub(crate) async fn run_handshake(
     mut socket: Socket,
     role: Role,
-    config: HandshakeConfig,
-    trust: Trust,
-    peer: super::node::PeerIdentity,
+    mut config: HandshakeConfig,
+    peer: PeerIdentity,
     node: &Node,
     report: Option<TrustReporter>,
 ) -> Result<ShipConnection, ConnectionError> {
     let clock = Instant::now();
-    // Dropped however this function ends — the peer stopped waiting, the socket failed,
-    // the caller's future was cancelled — so a pending entry cannot outlive the handshake
-    // that put it there. `None` until the peer turns out to need a decision.
-    let mut waiting: Option<super::node::PendingGuard<'_>> = None;
+    let store = node.trust_store();
+    // Subscribed before anything is read, so a decision made in between is not lost:
+    // `changed` reports every version this receiver has not yet seen.
+    let mut decisions = store.watch();
+    // Dropped however this function ends, a cancelled future included, so nothing decided
+    // about this handshake outlives it.
+    let registration = node.register(peer);
+
+    let trust = node.trust_for(&peer);
+    config.invalid_pins = store.get(&peer.ski).map_or(0, |known| known.invalid_pins);
     let mut handshake = Handshake::new(role, config, trust, Duration::ZERO);
-    let peer_ship_id = None;
+    if let Some(pin) = registration.pin() {
+        handshake.send_pin(pin.0, Duration::ZERO);
+    }
     // §12.1.3.4 puts the peer's key-material counter in the `hello`, which happens before
-    // there is a `ShipConnection` to hold it. Kept here and handed over below, or the
-    // one signal that says "your stored certificate is stale" is thrown away.
+    // there is a `ShipConnection` to hold it.
     let mut peer_key_counter = None;
     let mut pin_events: Vec<PinOutcome> = Vec::new();
-    // Subscribed before the first check, so a decision made between the two is not lost:
-    // `changed` reports every version this receiver has not yet seen.
-    let mut decisions = node.trust_store().watch();
 
     loop {
-        // Everything the state machine wants to send.
-        while let Some(message) = handshake.poll_transmit() {
-            let bytes = message.encode()?;
-            socket.send(Message::Binary(bytes.into())).await?;
+        // The trust may have been withdrawn since it was last looked at, and data exchange
+        // is what it guards.
+        let revoked =
+            handshake.is_ready_for_data() && !matches!(node.trust_for(&peer), Trust::Trusted(_));
+        if revoked {
+            handshake.close(
+                ConnectionCloseReason::RemovedConnection,
+                Duration::ZERO,
+                clock.elapsed(),
+            );
         }
 
+        // Everything the state machine wants to send.
+        transmit(&mut socket, &mut handshake).await?;
+        if revoked {
+            close_socket(&mut socket, None).await;
+            return Err(ConnectionError::Aborted(AbortReason::TrustRejected));
+        }
+
+        let mut awaiting = None;
         for event in core::iter::from_fn(|| handshake.poll_event()) {
             match event {
                 Event::Aborted(reason) => {
-                    let _ = socket.close(None).await;
+                    close_socket(&mut socket, None).await;
                     return Err(ConnectionError::Aborted(reason));
                 }
                 Event::PeerKeyMaterialCounter { update_counter } => {
@@ -702,31 +836,43 @@ pub(crate) async fn run_handshake(
                 // §12.5: a verified PIN earns the peer a second factor; the store applies
                 // the once-only rule because only it survives the connection.
                 Event::PeerPinVerified => {
-                    let level = node.trust_store().award_pin_trust(&peer.ski);
+                    let level = store.award_pin_trust(&peer.ski);
                     pin_events.push(PinOutcome::Verified { level });
                 }
+                Event::PeerPinInvalid { .. } => store.count_invalid_pin(&peer.ski),
                 Event::PinWithheld { level } => {
                     pin_events.push(PinOutcome::Withheld { level });
                 }
-                Event::TrustRequired => {
-                    // Registered before the callback: a consumer woken by `report` and
-                    // asking the node what is waiting must not race the bookkeeping.
-                    let pending = super::PendingPeer {
-                        ski: peer.ski,
-                        fingerprint: peer.fingerprint,
-                    };
-                    waiting = Some(node.note_pending(pending));
-                    if let Some(report) = &report {
-                        report(pending);
-                    }
+                Event::PinRejected => {
+                    pin_events.push(PinOutcome::Rejected);
+                    awaiting = Some(Some(Awaiting::Pin));
                 }
+                Event::PinSent => {
+                    node.discard_pin(&peer.ski);
+                    awaiting = Some(None);
+                }
+                Event::PeerPinState(PinState::Required) if registration.pin().is_none() => {
+                    awaiting = Some(Some(Awaiting::Pin));
+                }
+                Event::TrustRequired => awaiting = Some(Some(Awaiting::Trust)),
                 _ => {}
             }
         }
+        // Listed before the callback: a consumer woken by `report` and asking the node what
+        // is waiting must not race the bookkeeping.
+        if let Some(awaiting) = awaiting
+            && let Some(pending) = registration.set_awaiting(awaiting)
+            && let Some(report) = &report
+        {
+            report(pending);
+        }
 
         if handshake.is_ready_for_data() {
-            // Approved: it is no longer waiting on anybody.
-            drop(waiting.take());
+            drop(registration);
+            store.presented(&peer.ski, peer.fingerprint);
+            if handshake.peer_pin_state() != Some(PinState::Optional) {
+                node.discard_pin(&peer.ski);
+            }
             // §13.4.6: ask where else the peer can be reached. The answer arrives
             // whenever it arrives; the implementation guide §2.1 forbids waiting for it.
             handshake.request_access_methods();
@@ -736,11 +882,13 @@ pub(crate) async fn run_handshake(
                 clock,
                 peer: peer.ski,
                 peer_fingerprint: peer.fingerprint,
-                peer_ship_id,
+                peer_ship_id: None,
+                store: store.clone(),
                 awaiting_pong: false,
-                pin_events: core::mem::take(&mut pin_events),
+                pin_events,
                 peer_key_material: Vec::new(),
                 peer_key_counter,
+                ended: None,
                 outbox: VecDeque::new(),
                 unflushed: false,
                 stalled_since: None,
@@ -750,8 +898,8 @@ pub(crate) async fn run_handshake(
         }
 
         // Wait for the peer, for the next timer the state machine asked for, or for a
-        // trust decision. Reading the socket is cancel-safe, so losing the race costs
-        // nothing; the timer and the watch are re-armed on the next turn.
+        // decision. Reading the socket is cancel-safe, so losing the race costs nothing;
+        // the timer and the watch are re-armed on the next turn.
         let deadline = handshake.poll_timeout();
         let wait = deadline.map(|at| at.saturating_sub(clock.elapsed()));
         let frame = tokio::select! {
@@ -760,19 +908,21 @@ pub(crate) async fn run_handshake(
                 handshake.handle_timeout(clock.elapsed())?;
                 continue;
             }
-            changed = decisions.changed() => {
-                if changed.is_err() {
-                    // The store is gone, which cannot happen while the node exists;
-                    // nothing more will ever be decided, so wait on the wire alone.
-                    continue;
-                }
-                if node.take_refusal(&peer.ski) {
-                    handshake.set_trust(Trust::Rejected, clock.elapsed())?;
-                } else if let Trust::Trusted(level) = node.trust_for(&peer) {
-                    // Either way in: a user approved the SKI, or a pairing request named
-                    // the certificate. §10.2 makes the two equivalent at this point, and
-                    // the level says which — §12.5 reads it before sending a PIN.
-                    handshake.set_trust(Trust::Trusted(level), clock.elapsed())?;
+            Ok(()) = decisions.changed() => {
+                let now = clock.elapsed();
+                match registration.verdict() {
+                    Some(Verdict::Refused) => handshake.set_trust(Trust::Rejected, now)?,
+                    Some(Verdict::Superseded) => return Err(ConnectionError::TooManyConnections),
+                    None => {
+                        let trust = node.trust_for(&peer);
+                        if matches!(trust, Trust::Trusted(_)) {
+                            registration.trust_granted();
+                        }
+                        handshake.set_trust(trust, now)?;
+                        if let Some(pin) = registration.pin() {
+                            handshake.send_pin(pin.0, now);
+                        }
+                    }
                 }
                 continue;
             }
@@ -783,21 +933,57 @@ pub(crate) async fn run_handshake(
         };
         match frame? {
             Message::Binary(bytes) => {
-                let message = ShipMessage::decode(&bytes)?;
+                let message = match ShipMessage::decode(&bytes) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        handshake.handle_malformed()?;
+                        transmit(&mut socket, &mut handshake).await?;
+                        close_socket(&mut socket, None).await;
+                        return Err(error.into());
+                    }
+                };
                 handshake.handle_message(message, clock.elapsed())?;
             }
             Message::Text(_) => {
-                let _ = socket
-                    .close(Some(CloseFrame {
-                        code: 1003.into(),
-                        reason: "SHIP carries binary frames only".into(),
-                    }))
-                    .await;
+                close_socket(&mut socket, Some(not_binary())).await;
                 return Err(ConnectionError::NotBinary);
             }
             Message::Close(_) => return Err(ConnectionError::Closed),
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
+    }
+}
+
+/// Sends everything a handshake has queued, to a peer that keeps reading.
+async fn transmit(socket: &mut Socket, handshake: &mut Handshake) -> Result<(), ConnectionError> {
+    while let Some(message) = handshake.poll_transmit() {
+        let sent = socket.send(Message::Binary(message.encode()?.into()));
+        tokio::time::timeout(super::WRITE_STALL_TIMEOUT, sent)
+            .await
+            .map_err(|_| ConnectionError::Timeout)??;
+    }
+    Ok(())
+}
+
+/// Closes a socket, for no longer than [`CLOSE_MAX_TIME`](super::CLOSE_MAX_TIME).
+///
+/// It reads until the peer has closed too. Dropping a TCP socket with unread input resets
+/// it, and a reset discards what the peer has not read yet: the message that says why the
+/// connection ends.
+async fn close_socket(socket: &mut Socket, frame: Option<CloseFrame>) {
+    let _ = tokio::time::timeout(super::CLOSE_MAX_TIME, async {
+        if socket.close(frame).await.is_ok() {
+            while let Some(Ok(_)) = socket.next().await {}
+        }
+    })
+    .await;
+}
+
+/// The answer to a frame that is not binary, which SHIP §10.3 forbids.
+fn not_binary() -> CloseFrame {
+    CloseFrame {
+        code: 1003.into(),
+        reason: "SHIP carries binary frames only".into(),
     }
 }
 
@@ -808,5 +994,325 @@ pub(crate) fn check_subprotocol(
     match negotiated.and_then(|value| value.to_str().ok()) {
         Some(SUBPROTOCOL) => Ok(()),
         _ => Err(ConnectionError::WrongSubprotocol),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    use super::super::Endpoint;
+    use super::*;
+    use crate::cert::{self, CertParams, Identity};
+    use crate::tls::ShipTls;
+
+    fn identity(name: &str) -> Identity {
+        cert::self_signed(CertParams::new(name)).expect("an identity")
+    }
+
+    fn node(identity: Identity, trusted: impl IntoIterator<Item = Ski>) -> Node {
+        Node::new(
+            "i:46925_u:N",
+            ShipTls::new(identity),
+            TrustStore::with(trusted),
+        )
+    }
+
+    /// The cipher suites a SHIP node does not offer, which is a peer with nothing in common.
+    fn foreign_suites() -> Arc<CryptoProvider> {
+        #[cfg(feature = "aws-lc-rs")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        #[cfg(not(feature = "aws-lc-rs"))]
+        let provider = rustls::crypto::ring::default_provider();
+        let cipher_suites = provider
+            .cipher_suites
+            .iter()
+            .copied()
+            .filter(|suite| {
+                suite.version() == &rustls::version::TLS12
+                    && alloc::format!("{:?}", suite.suite()).contains("ECDHE_RSA")
+            })
+            .collect();
+        Arc::new(CryptoProvider {
+            cipher_suites,
+            ..provider
+        })
+    }
+
+    async fn listener() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    /// As the server, this node saw everything the peer offers and can say what is wrong.
+    #[tokio::test]
+    async fn a_dialling_peer_with_no_common_cipher_suite_is_named_as_such() {
+        let (listener, address) = listener().await;
+        let client = tokio::spawn(async move {
+            let config = rustls::ClientConfig::builder_with_provider(foreign_suites())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            let stream = TcpStream::connect(address).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("ship.local").unwrap();
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(name, stream)
+                .await
+                .is_err()
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        let error = node(identity("i:46925_u:S"), [])
+            .accept(stream)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ConnectionError::NoCommonCipherSuite),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("SHIP 9.1"), "{error}");
+        assert!(client.await.unwrap());
+    }
+
+    /// As the client, all this node gets is the alert; it says so, and what usually causes it.
+    #[tokio::test]
+    async fn a_listening_peer_with_no_common_cipher_suite_answers_with_an_alert() {
+        let (listener, address) = listener().await;
+        let server = tokio::spawn(async move {
+            let own = identity("i:46925_u:S");
+            let config = rustls::ServerConfig::builder_with_provider(foreign_suites())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    alloc::vec![
+                        CertificateDer::from_pem_slice(own.certificate_pem().as_bytes()).unwrap()
+                    ],
+                    PrivateKeyDer::from_pem_slice(own.key_pem().as_bytes()).unwrap(),
+                )
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_rustls::TlsAcceptor::from(Arc::new(config))
+                .accept(stream)
+                .await
+                .is_err()
+        });
+        let error = node(identity("i:46925_u:C"), [])
+            .connect(address)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConnectionError::TlsRefused(rustls::AlertDescription::HandshakeFailure)
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("usual cause"), "{error}");
+        assert!(server.await.unwrap());
+    }
+
+    /// A certificate whose SKI is not its key's is refused by whichever end meets it, and
+    /// the other end hears that its certificate was the trouble.
+    #[tokio::test]
+    async fn a_refused_certificate_is_not_mistaken_for_a_cipher_gap() {
+        for forger_dials in [true, false] {
+            let victim = identity("i:46925_u:V").ski;
+            let forger = node(cert::claiming(victim, "i:46925_u:F"), []);
+            let honest = node(identity("i:46925_u:H"), [victim]);
+            let (client, server) = if forger_dials {
+                (forger, honest)
+            } else {
+                (honest, forger)
+            };
+            let (listener, address) = listener().await;
+            let accepted = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                server.accept(stream).await.unwrap_err()
+            });
+            let dialled = client.connect(address).await.unwrap_err();
+            let accepted = accepted.await.unwrap();
+            let (honest, forger) = if forger_dials {
+                (accepted, dialled)
+            } else {
+                (dialled, accepted)
+            };
+            assert!(
+                matches!(honest, ConnectionError::CertificateRefused(_)),
+                "{honest:?}"
+            );
+            assert!(
+                matches!(forger, ConnectionError::TlsRefused(alert)
+                    if alert != rustls::AlertDescription::HandshakeFailure),
+                "{forger:?}"
+            );
+        }
+    }
+
+    /// SHIP §9.4 and §10.2: the host, port and path of the request are the discovered ones.
+    #[tokio::test]
+    async fn a_dial_presents_the_host_and_path_it_was_given() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let (listener, address) = listener().await;
+        let server = tokio::spawn(async move {
+            let tls = ShipTls::new(identity("i:46925_u:S"));
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = tokio_rustls::TlsAcceptor::from(tls.server_config().unwrap())
+                .accept(stream)
+                .await
+                .unwrap();
+            let name = stream.get_ref().1.server_name().map(String::from);
+            let mut asked = None;
+            #[allow(clippy::result_large_err)]
+            let _ = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &Request, response: Response| {
+                    let host = request.headers()["Host"].to_str().unwrap().to_string();
+                    asked = Some((host, request.uri().path().to_string()));
+                    Ok(response)
+                },
+            )
+            .await;
+            (name, asked)
+        });
+        let endpoint = Endpoint {
+            host: Some("HeatPump-1.local".into()),
+            path: "/eebus/ship/".into(),
+            ..Endpoint::from(address)
+        };
+        let (stream, _) = endpoint.open().await.unwrap();
+        // The bare server agrees to no subprotocol, which ends it there.
+        let error = node(identity("i:46925_u:C"), [])
+            .connect_over_reporting(stream, &endpoint, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ConnectionError::WrongSubprotocol | ConnectionError::WebSocket(_)
+        ));
+        let (name, asked) = server.await.unwrap();
+        assert!(name.unwrap().eq_ignore_ascii_case("heatpump-1.local"));
+        let (host, path) = asked.expect("a request");
+        assert!(
+            host.eq_ignore_ascii_case(&alloc::format!("heatpump-1.local:{}", address.port())),
+            "{host}"
+        );
+        assert_eq!(path, "/eebus/ship/");
+    }
+
+    /// Every binary frame a peer sends until it closes, which it has to do well inside the
+    /// ten seconds that are the least a `CmiTimeout` may be.
+    async fn frames_until_closed(socket: &mut Socket) -> Vec<Vec<u8>> {
+        let read = async {
+            let mut frames = Vec::new();
+            while let Some(Ok(frame)) = socket.next().await {
+                if let Message::Binary(bytes) = frame {
+                    frames.push(bytes.to_vec());
+                }
+            }
+            frames
+        };
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("the peer closes the connection")
+    }
+
+    /// `PAR_cmiInvalidMessageType` and `PAR_cmiInvalidCmiHead` of the test specification.
+    const INVALID_CMI: [[u8; 2]; 2] = [[0x01, 0x00], [0x00, 0x01]];
+
+    /// TC_SHIP_CMI_001: a server waits for the client's CMI message, answers an invalid one
+    /// with its own, and closes.
+    #[tokio::test]
+    async fn tc_ship_cmi_001_a_server_answers_an_invalid_cmi_and_closes() {
+        for invalid in INVALID_CMI {
+            let tool = ShipTls::new(identity("i:46925_u:T"));
+            let dut = node(identity("i:46925_u:S"), [tool.ski()]);
+            let (listener, address) = listener().await;
+            let accepted = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                dut.accept(stream).await.map(drop)
+            });
+            let stream = TcpStream::connect(address).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("ship.local").unwrap();
+            let stream = tokio_rustls::TlsConnector::from(tool.client_config().unwrap())
+                .connect(name, stream)
+                .await
+                .unwrap();
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            let mut request = "wss://ship.local/ship/".into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", SUBPROTOCOL.parse().unwrap());
+            let (mut socket, _) =
+                tokio_tungstenite::client_async(request, tokio_rustls::TlsStream::Client(stream))
+                    .await
+                    .unwrap();
+
+            let early = tokio::time::timeout(Duration::from_millis(200), socket.next()).await;
+            assert!(early.is_err(), "the server waits: {early:?}");
+            socket
+                .send(Message::Binary(invalid.to_vec().into()))
+                .await
+                .unwrap();
+            assert_eq!(frames_until_closed(&mut socket).await, [[0x00, 0x00]]);
+            assert!(accepted.await.unwrap().is_err());
+        }
+    }
+
+    /// TC_SHIP_CMI_002: a client sends its CMI message, and on an invalid answer closes
+    /// without another word.
+    #[tokio::test]
+    async fn tc_ship_cmi_002_a_client_closes_on_an_invalid_cmi() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        for invalid in INVALID_CMI {
+            let tool = ShipTls::new(identity("i:46925_u:T"));
+            let dut = node(identity("i:46925_u:C"), [tool.ski()]);
+            let (listener, address) = listener().await;
+            let dialled = tokio::spawn(async move { dut.connect(address).await.map(drop) });
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = tokio_rustls::TlsAcceptor::from(tool.server_config().unwrap())
+                .accept(stream)
+                .await
+                .unwrap();
+            #[allow(clippy::result_large_err)]
+            let agree = |_: &Request, mut response: Response| {
+                response
+                    .headers_mut()
+                    .insert("Sec-WebSocket-Protocol", SUBPROTOCOL.parse().unwrap());
+                Ok(response)
+            };
+            let mut socket =
+                tokio_tungstenite::accept_hdr_async(tokio_rustls::TlsStream::Server(stream), agree)
+                    .await
+                    .unwrap();
+            let first = socket.next().await.unwrap().unwrap();
+            assert_eq!(first, Message::Binary([0x00, 0x00].to_vec().into()));
+            socket
+                .send(Message::Binary(invalid.to_vec().into()))
+                .await
+                .unwrap();
+            assert!(frames_until_closed(&mut socket).await.is_empty());
+            assert!(dialled.await.unwrap().is_err());
+        }
+    }
+
+    /// Addresses are tried in turn, and one that refuses does not end the attempt.
+    #[tokio::test]
+    async fn an_endpoint_falls_back_to_its_next_address() {
+        let (gone, dead) = listener().await;
+        drop(gone);
+        let (_listener, alive) = listener().await;
+        let endpoint = Endpoint {
+            addresses: alloc::vec![dead, alive],
+            ..Endpoint::from(dead)
+        };
+        assert_eq!(endpoint.open().await.unwrap().1, alive);
     }
 }

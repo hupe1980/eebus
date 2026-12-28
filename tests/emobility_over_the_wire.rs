@@ -205,12 +205,9 @@ fn the_two_curtailment_use_cases_are_told_apart_on_one_connection() {
     let device = link.car.device().address().clone();
     let remote = link.manager.peer(&device).expect("the car");
 
-    let protection = charging::locate(remote, opev::PURPOSE).expect("OPEV is announced");
-    let surplus = charging::locate(remote, oscev::PURPOSE).expect("OSCEV is announced");
-    assert_eq!(
-        protection.load_control, surplus.load_control,
-        "one LoadControl feature carries both, which is why the payload has to say which"
-    );
+    let cars = charging::locate_all(remote);
+    assert_eq!(cars.len(), 1, "one car, however many use cases it plays");
+    assert_eq!(cars[0].purposes, [opev::PURPOSE, oscev::PURPOSE]);
 
     let obligation = charging::limit_descriptions(opev::PURPOSE, &charging::PHASES);
     let recommendation = charging::limit_descriptions(oscev::PURPOSE, &charging::PHASES);
@@ -247,7 +244,7 @@ fn the_two_curtailment_use_cases_are_told_apart_on_one_connection() {
 /// 6 A on phase B, rather than believing its own write.
 #[test]
 fn evcem_makes_a_curtailment_checkable_rather_than_asserted() {
-    let mut car = evcem::monitored_unit(1)
+    let mut car = evcem::monitored_unit()
         .with(Measurand::on(Quantity::Current, Phase::A))
         .with(Measurand::on(Quantity::Current, Phase::B))
         .with(Measurand::unphased(Quantity::EnergyCharged));
@@ -295,15 +292,15 @@ fn a_car_without_a_data_link_is_not_asked_about_its_battery() {
     assert!(iso.supports_data_exchange());
 
     // And what it would be asked, once it can be.
-    let mut battery = evsoc::Battery::new();
-    let mut car = evsoc::monitored_unit(1).with(Measurand::unphased(Quantity::StateOfCharge));
+    let mut car = evsoc::monitored_unit().with(Measurand::unphased(Quantity::StateOfCharge));
     car.set(&Measurand::unphased(Quantity::StateOfCharge), 40.0);
     let mut readings = Readings::new();
     readings.describe(&car.measurement_descriptions());
     readings.describe(&car.parameter_descriptions());
 
-    battery.apply(&car.measurements(), &readings);
-    battery.apply(&evsoc::nominal_capacity(77_000.0), &readings);
+    readings.apply(&car.measurements());
+    let capacity = evsoc::read_nominal_capacity(&evsoc::nominal_capacity(77_000.0));
+    let battery = evsoc::Battery::of(&readings, capacity);
     assert_eq!(battery.energy_to_full(), Some(46_200.0));
 }
 
@@ -317,7 +314,7 @@ fn a_car_without_a_data_link_is_not_asked_about_its_battery() {
 #[test]
 fn the_energy_broker_writes_a_charging_summary_into_the_wallbox() {
     use eebus::model::Currency;
-    use eebus::usecases::emobility::evcs::{self, ChargingSummary, Share};
+    use eebus::usecases::emobility::evcs::{self, ChargingSummary, Period, Share};
 
     let now = Duration::ZERO;
 
@@ -428,10 +425,15 @@ fn the_energy_broker_writes_a_charging_summary_into_the_wallbox() {
     );
 
     // 18 kWh at €4.20, three quarters of it off the roof.
-    let summary = ChargingSummary::new(18_000.0, 4.20, Currency::EUR)
-        .from_grid(Share::new(25.0, 90.0))
-        .self_produced(Share::new(75.0, 10.0))
-        .for_bill(described.0);
+    let summary = ChargingSummary::new(
+        Period::since(Duration::from_secs(3 * 3_600)),
+        18_000.0,
+        4.20,
+        Currency::EUR,
+        Share::new(25.0, 90.0),
+        Share::new(75.0, 10.0),
+    )
+    .for_bill(described.0);
     let request = manager.write(&peer.bill.clone(), &client, summary.write(), false, now);
     settle(&mut manager, &mut evse);
 
@@ -456,6 +458,7 @@ fn the_energy_broker_writes_a_charging_summary_into_the_wallbox() {
     assert_eq!(read.grid_energy_wh(), Some(4_500.0));
     assert!((read.self_produced_cost().unwrap() - 0.42).abs() < 1e-9);
     assert!(read.shares_add_up());
+    assert_eq!(read, summary);
 
     // Table 6: having been written, the wallbox stops asking.
     evse.device_mut()
@@ -470,4 +473,170 @@ fn the_energy_broker_writes_a_charging_summary_into_the_wallbox() {
         .cloned()
         .expect("a description");
     assert_eq!(evcs::find_summary(&described), Some((evcs::BILL_ID, false)));
+}
+
+/// A wallbox with two sockets has a car on each, and a peer that names no entity in its
+/// use case announcement (SPINE 1.1.1) means every car that has the features.
+#[test]
+fn a_wallbox_with_two_sockets_has_two_cars() {
+    use eebus::spine::{RemoteDevice, detailed_discovery, use_case_data};
+
+    let mut wallbox =
+        LocalDevice::new("i:46925", "Wallbox-3", DeviceType::ChargingStation).unwrap();
+    for socket in [1, 2] {
+        wallbox
+            .add_entity(LocalEntity::new([socket], EntityType::EVSE))
+            .unwrap();
+        wallbox
+            .add_entity(
+                LocalEntity::new([socket, 1], EntityType::EV)
+                    .with_feature(charging::load_control_feature(1))
+                    .with_feature(charging::electrical_connection_feature(2)),
+            )
+            .unwrap();
+    }
+    let mut announced = use_case_data(
+        &wallbox,
+        &[
+            (vec![1, 1], 1, &opev::EV, vec![1, 2, 3]),
+            (vec![2, 1], 1, &opev::EV, vec![1, 2, 3]),
+        ],
+    );
+    for named in [true, false] {
+        if !named {
+            for entry in announced.use_case_information.iter_mut().flatten() {
+                entry.address = None;
+            }
+        }
+        let mut remote = RemoteDevice::default();
+        remote.apply_detailed_discovery(&detailed_discovery(&wallbox));
+        remote.apply_use_case_data(&announced);
+
+        let cars: Vec<Vec<u32>> = charging::locate_all(&remote)
+            .into_iter()
+            .map(|car| car.unit.entity)
+            .collect();
+        assert_eq!(cars, [[1, 1], [2, 1]], "named: {named}");
+    }
+}
+
+/// A car plays five use cases on one `Measurement`, one `ElectricalConnection` and one
+/// `LoadControl` feature (§3.2.1.2 allows one of each). Whatever the order they publish in,
+/// each keeps its entries.
+#[test]
+fn every_use_case_of_a_car_shares_its_features() {
+    use eebus::spine::Operations;
+    use eebus::usecases::publish_entries;
+
+    let current = Measurand::on(Quantity::Current, Phase::A);
+    let energy = Measurand::unphased(Quantity::EnergyCharged);
+    let charge = Measurand::unphased(Quantity::StateOfCharge);
+    let mut drawing = evcem::monitored_unit()
+        .with(current.clone())
+        .with(energy.clone());
+    drawing.set(&current, 15.8);
+    drawing.set(&energy, 8_400.0);
+    let mut battery = evsoc::monitored_unit().with(charge.clone());
+    battery.set(&charge, 40.0);
+    let profile = evcc::EvProfile::new().charging_power(1_400.0, 11_000.0);
+
+    for reversed in [false, true] {
+        let mut device =
+            LocalDevice::new("i:46925", "Wallbox-4", DeviceType::ChargingStation).unwrap();
+        device
+            .add_entity(
+                LocalEntity::new([1], EntityType::EV)
+                    .with_feature(charging::load_control_feature(1))
+                    .with_feature(evsoc::characteristic_feature(2).with_function(
+                        Function::ElectricalConnectionPermittedValueSetListData,
+                        Operations::read(),
+                    ))
+                    .with_feature(drawing.measurement_feature(3)),
+            )
+            .unwrap();
+        let [load_control, electrical, measurement] =
+            [1, 2, 3].map(|feature| device.address_of(&[1], feature));
+        let mut car = Engine::new(device);
+
+        let actor = charging::EvActor::new(
+            load_control.clone(),
+            electrical.clone(),
+            charging::PHASES,
+            (6.0, 16.0),
+        )
+        .with_overload_protection(charging::ChargingCurrents::same(6.0), Duration::ZERO)
+        .with_self_consumption(Duration::ZERO);
+        type Publisher<'a> = Box<dyn Fn(&mut Engine) + 'a>;
+        let mut publishers: Vec<Publisher> = vec![
+            Box::new(|car| actor.publish(car, Duration::ZERO)),
+            Box::new(|car| drawing.publish(car, &electrical, &measurement)),
+            Box::new(|car| battery.publish(car, &electrical, &measurement)),
+            Box::new(|car| {
+                publish_entries(car, &electrical, evsoc::nominal_capacity(77_000.0));
+            }),
+            Box::new(|car| {
+                publish_entries(car, &electrical, profile.power_parameter_description());
+                publish_entries(car, &electrical, profile.power_limits());
+            }),
+        ];
+        if reversed {
+            publishers.reverse();
+        }
+        for publish in &publishers {
+            publish(&mut car);
+        }
+
+        // Read back as a manager does, each use case by its own reader.
+        let served = |feature, function: Function| {
+            car.device()
+                .resolve(feature)
+                .and_then(|feature| feature.data(&function))
+                .cloned()
+                .expect("published")
+        };
+        let parameters = served(
+            &electrical,
+            Function::ElectricalConnectionParameterDescriptionListData,
+        );
+        let permitted = served(
+            &electrical,
+            Function::ElectricalConnectionPermittedValueSetListData,
+        );
+        let limits = served(&load_control, Function::LoadControlLimitDescriptionListData);
+
+        for purpose in [opev::PURPOSE, oscev::PURPOSE] {
+            let mut known = charging::PhaseLimits::new();
+            known.learn(&limits, purpose);
+            known.learn(&parameters, purpose);
+            assert_eq!(known.phases().len(), 3);
+            assert_eq!(
+                charging::read_permitted_range(&permitted, &known),
+                charging::ChargingBand::uniform(6.0, 16.0)
+            );
+        }
+        let mut reader = evcc::EvReader::new();
+        reader.apply(&parameters);
+        reader.apply(&permitted);
+        assert_eq!(
+            reader.profile().charging_power,
+            Some((1_400.0, Some(11_000.0)))
+        );
+        let mut readings = Readings::new();
+        readings.describe(&served(
+            &measurement,
+            Function::MeasurementDescriptionListData,
+        ));
+        readings.describe(&parameters);
+        readings.apply(&served(&measurement, Function::MeasurementListData));
+        assert_eq!(readings.value(&current), Some(15.8));
+        assert_eq!(readings.value(&energy), Some(8_400.0));
+        assert_eq!(readings.value(&charge), Some(40.0));
+        assert_eq!(
+            evsoc::read_nominal_capacity(&served(
+                &electrical,
+                Function::ElectricalConnectionCharacteristicListData
+            )),
+            Some(77_000.0)
+        );
+    }
 }

@@ -1,8 +1,9 @@
 +++
 title = "Sign conventions"
-description = "What a positive number means in every power-carrying use case, with the requirement that says so — and where this crate takes a magnitude instead."
+description = "What a positive number means in every EEBUS use case that carries power, with the requirement behind it, and where the API takes a magnitude."
 weight = 75
 [extra]
+seo_title = "EEBUS sign conventions for power values"
 group = "Use cases"
 +++
 

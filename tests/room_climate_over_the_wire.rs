@@ -74,6 +74,11 @@ enum Applied {
 
 impl Room {
     fn new() -> Self {
+        Self::taking(eebus::spine::Operations::read_write())
+    }
+
+    /// The same, for a room whose setpoints take the writes `operations` declares.
+    fn taking(operations: eebus::spine::Operations) -> Self {
         let now = Duration::ZERO;
 
         let mut device =
@@ -81,7 +86,10 @@ impl Room {
         device
             .add_entity(
                 LocalEntity::new([1], EntityType::HVACRoom)
-                    .with_feature(crht::setpoint_feature(1))
+                    .with_feature(
+                        crht::setpoint_feature(1)
+                            .with_function(Function::SetpointListData, operations),
+                    )
                     // One `HVAC` feature for all four system-function use cases *and* both
                     // temperature ones (§3.2.2.2.1). The writeable one, because CRHSF and
                     // CRCSF are served from it — the two monitoring use cases are the same
@@ -297,6 +305,28 @@ impl Room {
         self.settle();
     }
 
+    /// Discovery, then an actor following all four use cases of the room.
+    fn follow(&mut self) -> eebus::usecases::UnitId {
+        self.discover();
+        let remote = self.peer();
+        let peers = [
+            crhsf::locate(remote).expect("room heating"),
+            crcsf::locate(remote).expect("room cooling"),
+            crht::locate(remote).expect("the heating setpoint"),
+            crct::locate(remote).expect("the cooling setpoint"),
+        ];
+        let device = self.room.device().address().clone();
+        self.manager.subscribe_to_discovery(&device, self.now);
+        let unit = peers[0].id();
+        let mut actor = HvacApplianceActor::new(self.client.clone());
+        for peer in peers {
+            actor.attach(&mut self.manager, peer, self.now);
+        }
+        self.actor = Some(actor);
+        self.settle();
+        unit
+    }
+
     fn write(&mut self, feature: &eebus::model::FeatureAddress, data: eebus::model::CmdData) {
         self.manager
             .write(feature, &self.client.clone(), data, true, self.now);
@@ -381,7 +411,8 @@ impl Room {
             for event in &events {
                 moved = true;
                 if let Some(actor) = self.actor.as_mut() {
-                    self.seen.extend(actor.handle_event(event));
+                    self.seen
+                        .extend(actor.handle_event(&mut self.manager, event, self.now));
                 }
                 if let SpineEvent::ResultReceived { request, error } = event {
                     self.answers.push((*request, *error));
@@ -966,4 +997,69 @@ fn the_actor_keeps_a_rooms_heating_and_cooling_apart() {
             .unwrap_err(),
         ModeRefused::NoOverrun
     );
+}
+
+/// A room that takes only full writes is sent its whole list back, so that setting the
+/// heating does not delete the cooling's setpoint.
+#[test]
+fn a_room_that_takes_only_full_writes_keeps_its_other_setpoint() {
+    let mut room = Room::taking(eebus::spine::Operations::read_write_full());
+    let unit = room.follow();
+
+    let actor = room.actor.take().expect("the actor");
+    actor
+        .set_temperature(&mut room.manager, &unit, &hvac::HEATING, 21.5, room.now)
+        .expect("the room is in a mode that reads it");
+    room.actor = Some(actor);
+    room.settle();
+
+    let actor = room.actor.as_ref().expect("the actor");
+    assert_eq!(
+        actor.temperature(&unit, &hvac::HEATING),
+        Some((THEIR_HEATING, 21.5))
+    );
+    assert_eq!(
+        actor.temperature(&unit, &hvac::COOLING),
+        Some((THEIR_COOLING, 26.0))
+    );
+}
+
+/// A gateway that drops a room and adds it again at the same address has dropped the
+/// subscriptions with it. The actor starts over, whether it sees the two one by one or
+/// both at once.
+#[test]
+fn a_room_that_comes_back_is_followed_again() {
+    for at_once in [false, true] {
+        let mut room = Room::new();
+        let unit = room.follow();
+        room.seen.clear();
+
+        let mut removed = room.room.remove_entity(&[1], room.now).expect("there");
+        if !at_once {
+            room.settle();
+            assert_eq!(room.seen, [HvacEvent::UnitLost { unit: unit.clone() }]);
+            let actor = room.actor.as_ref().expect("the actor");
+            assert_eq!(actor.mode(&unit, &hvac::HEATING), None);
+            assert_eq!(actor.units().count(), 1, "still wanted");
+        }
+        room.room
+            .add_entity(removed.remove(0), room.now)
+            .expect("free");
+        room.settle();
+
+        // What changes from here on is heard.
+        let values = hvac::setpoint::values(&[(THEIR_HEATING, 23.0), (THEIR_COOLING, 26.0)]);
+        let feature = room.setpoint_feature.clone();
+        set(&mut room.room, &feature, values);
+        room.room
+            .notify(&feature, &Function::SetpointListData, room.now);
+        room.settle();
+
+        let actor = room.actor.as_ref().expect("the actor");
+        assert_eq!(
+            actor.temperature(&unit, &hvac::HEATING),
+            Some((THEIR_HEATING, 23.0)),
+            "at once: {at_once}"
+        );
+    }
 }

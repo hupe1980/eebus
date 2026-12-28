@@ -1,8 +1,9 @@
 +++
 title = "Architecture"
-description = "One layered crate, a sans-IO protocol core, feature flags instead of a family of crates, and a model generated from the specifications' own XML Schemas."
+description = "One layered crate: a sans-IO protocol core, a runtime beside it, feature flags for each target, and a model generated from the EEBUS schemas."
 weight = 30
 [extra]
+seo_title = "Architecture of a sans-IO EEBUS stack"
 group = "Foundations"
 +++
 
@@ -81,7 +82,8 @@ MPC reports against.
 ## no_std
 
 Everything below `runtime` builds for `no_std + alloc`, and CI runs it on
-`thumbv7em-none-eabihf` (Cortex-M4F) under QEMU, holding flash, RAM, heap and stack to budgets. See [Embedded targets](@/docs/embedded.md).
+`thumbv7em-none-eabihf` (Cortex-M4F) under QEMU, holding flash, RAM, heap and stack to
+budgets. See [Embedded targets](@/docs/embedded.md).
 
 ## Feature flags
 
@@ -91,7 +93,7 @@ Everything below `runtime` builds for `no_std + alloc`, and CI runs it on
 | `pairing` | ✅ | SHIP Pairing Service (`hmac`, `sha2`). |
 | `conformance` | ✅ | The 203 abstract test cases as data. Tens of kilobytes of static strings a device in the field never reads, so a firmware build leaves it out. |
 | `cert` | — | Generating and reading node certificates (`rcgen`, `x509-parser`). |
-| `tls` | — | TLS 1.2 as SHIP §9 requires it (`rustls`). |
+| `tls` | — | TLS 1.2 as SHIP §9 requires it, the mandatory CBC suite included (`rustls`, `aes`, `cbc`). |
 | `runtime` | — | Sockets on Tokio: TCP, TLS, WebSocket, the handshake, the connection table, pairing. |
 | `mdns` | — | `_ship._tcp` announcement and discovery, and `_shippairing._tcp` with `pairing` (`mdns-sd`). |
 | `ring` | — | `rustls` and `rcgen` backed by `ring`. |

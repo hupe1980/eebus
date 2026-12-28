@@ -136,7 +136,8 @@ impl serde::Serialize for Ski {
 
 impl<'de> serde::Deserialize<'de> for Ski {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = <&str as serde::Deserialize>::deserialize(deserializer)?;
+        // Owned, because a borrowed `&str` is something only some formats can lend.
+        let s = <alloc::string::String as serde::Deserialize>::deserialize(deserializer)?;
         s.parse().map_err(serde::de::Error::custom)
     }
 }
@@ -177,5 +178,13 @@ mod tests {
         let json = serde_json::to_string(&ski).unwrap();
         assert_eq!(json, "\"a80556a243f57ca17b0d577a59b711b79eb4856c\"");
         assert_eq!(serde_json::from_str::<Ski>(&json).unwrap(), ski);
+    }
+
+    /// A deserializer that cannot lend a string, which a reader or a `serde_json::Value` is.
+    #[test]
+    fn reads_from_a_deserializer_that_owns_its_strings() {
+        let ski: Ski = EXAMPLE.parse().unwrap();
+        let value = serde_json::to_value(ski).unwrap();
+        assert_eq!(serde_json::from_value::<Ski>(value).unwrap(), ski);
     }
 }

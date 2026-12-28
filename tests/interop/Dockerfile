@@ -10,9 +10,9 @@
 # encode our own assumptions and prove nothing. Each change to an example below says why. The revision is pinned — an interop
 # test whose peer silently changes version reports "we broke" when the truth is "they
 # changed", and telling those apart is the whole value.
-ARG EEBUS_GO_REV=0aa83d264add807f8bd5f54aabd7ba82fd9e8c04
+ARG EEBUS_GO_REV=afed325cb0351b7d078703165fa6ea2775151c5f
 
-FROM golang:1.24-alpine AS build
+FROM golang:1.25-alpine AS build
 ARG EEBUS_GO_REV
 RUN apk add --no-cache git
 WORKDIR /src

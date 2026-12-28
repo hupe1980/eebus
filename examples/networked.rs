@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = pump_hub.listen("127.0.0.1:0").await?;
     println!("heat pump listening on {address}\n");
     let now = pump_hub.now();
-    let mut actor = actor.install(pump_hub.engine_mut(), now);
+    let mut actor = actor.install(pump_hub.engine_mut(), now)?;
 
     let appliance = tokio::spawn(async move {
         let mut hub = pump_hub;
@@ -81,9 +81,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("[pump] {ski} completed the handshake");
                 }
                 HubEvent::Spine(event) => {
-                    if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
-                        actor.handle_event(hub.engine_mut(), &event, now)
-                    {
+                    for event in actor.handle_event(hub.engine_mut(), &event, now) {
+                        let CsEvent::LimitDecided { write, outcome, .. } = event else {
+                            continue;
+                        };
                         println!(
                             "[pump] a {:.0} W limit was {}; now {:?} at {:?}",
                             write.watts(),
@@ -92,8 +93,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 "refused"
                             },
-                            actor.system().state(),
-                            actor.system().effective_limit(),
+                            actor.system(lpc::DIRECTION).unwrap().state(),
+                            actor.system(lpc::DIRECTION).unwrap().effective_limit(),
                         );
                     }
                 }
@@ -117,12 +118,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, Duration::ZERO)?;
     let mut hub = Hub::new(control_box, engine);
 
+    // The grid needs 3 kW, and said so before anything was connected. Everything from here —
+    // the binding, the heartbeat that has to precede the limit — belongs to the actor.
+    guard.require_all(lpc::DIRECTION, Some(LimitWrite::active(REQUIRED_WATTS)))?;
+
     // The dial runs in the background; `Connected` arrives as an event.
     hub.dial(address);
-
-    // The grid needs 3 kW. Everything from here — the heartbeat that has to precede the
-    // limit, the binding it needs first — belongs to the actor.
-    let mut required = Some(LimitWrite::active(REQUIRED_WATTS));
 
     for _ in 0..64 {
         let now = hub.now();
@@ -148,14 +149,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "[box]  discovered {} playing the Controllable System",
                     device.as_str()
                 );
-                // The guard has already attached itself: §2.11's opening write goes out
-                // as soon as the bindings settle, and waiting to be told would leave a
-                // conformant appliance in `init`.
-                if let Some(limit) = required.take() {
-                    guard
-                        .require(&device, lpc::DIRECTION, Some(limit))
-                        .expect("a valid limit");
-                }
             }
             HubEvent::Spine(event) => {
                 reports.extend(guard.handle_event(hub.engine_mut(), &event, now));
@@ -261,19 +254,20 @@ fn build_heat_pump() -> (Engine, ControllableSystemBuilder) {
     let mut engine = Engine::new(device);
     engine.add_use_case([1], 1, &lpc::CONTROLLABLE_SYSTEM);
 
-    let actor = ControllableSystemActor::builder(
+    let actor = ControllableSystemActor::builder(CsFeatures {
+        load_control,
+        device_configuration: configuration,
+        device_diagnosis: diagnosis,
+        device_diagnosis_client: diagnosis_client,
+    })
+    .serving(
+        lpc::DIRECTION,
         ControllableSystem::new(
             CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
                 .with_nominal_max(11_000.0),
             Duration::ZERO,
-        ),
-        lpc::DIRECTION,
-        CsFeatures {
-            load_control,
-            device_configuration: configuration,
-            device_diagnosis: diagnosis,
-            device_diagnosis_client: diagnosis_client,
-        },
+        )
+        .unwrap(),
     )
     .with_electrical_connection(electrical);
     (engine, actor)

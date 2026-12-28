@@ -143,24 +143,26 @@ impl Pair {
         let electrical = pump_device.address_of(&[1], 4);
         let mut pump_engine = Engine::new(pump_device);
         pump_engine.add_use_case([1], 1, cs_role);
-        let pump = ControllableSystemActor::builder(
+        let pump = ControllableSystemActor::builder(CsFeatures {
+            load_control,
+            device_configuration: configuration,
+            device_diagnosis: diagnosis,
+            device_diagnosis_client: diagnosis_client,
+        })
+        .serving(
+            direction,
             ControllableSystem::new(
                 adjust(
                     CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
                         .with_nominal_max(NOMINAL_MAX_WATTS),
                 ),
                 now,
-            ),
-            direction,
-            CsFeatures {
-                load_control,
-                device_configuration: configuration,
-                device_diagnosis: diagnosis,
-                device_diagnosis_client: diagnosis_client,
-            },
+            )
+            .unwrap(),
         )
         .with_electrical_connection(electrical)
-        .install(&mut pump_engine, now);
+        .install(&mut pump_engine, now)
+        .unwrap();
 
         Self {
             direction,
@@ -225,11 +227,12 @@ impl Pair {
             let events: Vec<SpineEvent> =
                 core::iter::from_fn(|| self.pump_engine.poll_event()).collect();
             for event in &events {
-                if let Some(decision) = self.pump.handle_event_with(
+                let policy = self.pump_policy;
+                for decision in self.pump.handle_event_with(
                     &mut self.pump_engine,
                     event,
                     self.now,
-                    self.pump_policy,
+                    |_, write| policy(write),
                 ) {
                     self.decisions.push(decision);
                     moved = true;
@@ -256,9 +259,8 @@ impl Pair {
         self.now += by;
         let reports = self.guard.handle_timeout(&mut self.guard_engine, self.now);
         self.reports.extend(reports);
-        if let Some(decision) = self.pump.handle_timeout(&mut self.pump_engine, self.now) {
-            self.decisions.push(decision);
-        }
+        let decisions = self.pump.handle_timeout(&mut self.pump_engine, self.now);
+        self.decisions.extend(decisions);
         self.guard_engine.handle_timeout(self.now);
         self.pump_engine.handle_timeout(self.now);
         self.settle();

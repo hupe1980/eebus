@@ -24,7 +24,7 @@
 //! };
 //!
 //! let mut cs = ControllableSystem::new(CsConfig::new(4_200.0, Duration::from_secs(7_200)),
-//!                                      Duration::ZERO);
+//!                                      Duration::ZERO).unwrap();
 //!
 //! // A restart starts limited by the failsafe value, not unlimited. [LPC/LPP-901]
 //! assert_eq!(cs.state(), LimitationState::Init);
@@ -417,6 +417,14 @@ pub enum NackReason {
     /// while the wire said otherwise would be evidence of something that did not happen.
     #[error("the accepted write could not be stored")]
     NotStored,
+    /// The write names a data point this system does not serve, or none at all.
+    #[error("the write names no data point this system serves")]
+    UnknownDataPoint,
+    /// This limit was acceptable, but it arrived in one write with a limit that was refused.
+    ///
+    /// One write has one answer, so nothing of a refused write is applied.
+    #[error("another limit in the same write was refused")]
+    OtherLimitRefused,
     /// The peer refused and did not say why.
     ///
     /// This is what an Energy Guard sees, and it is not a gap in the protocol: [LPC-003]
@@ -497,6 +505,57 @@ impl CsConfig {
     }
 }
 
+/// A [`CsConfig`] a device must not run on.
+///
+/// The failsafe values are what protects the grid when nobody is in control, so one that
+/// is no power at all is refused at construction rather than read as "unlimited" later.
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InvalidCsConfig {
+    /// The failsafe limit is not a finite number of watts at or above zero
+    /// ([LPC/LPP-021]).
+    #[error("the failsafe limit must be a finite number of watts at or above zero, not {0}")]
+    FailsafeLimit(ScaledNumber),
+    /// The Failsafe Duration Minimum is outside two to twenty-four hours, or above this
+    /// device's own maximum ([LPC/LPP-022/1]).
+    #[error(
+        "the failsafe duration minimum must be 2 to 24 hours and within the device's maximum, not {0:?}"
+    )]
+    FailsafeDuration(Duration),
+    /// The largest Failsafe Duration Minimum the device accepts is above twenty-four hours.
+    #[error("the largest accepted failsafe duration minimum is at most 24 hours, not {0:?}")]
+    FailsafeDurationMax(Duration),
+    /// A nominal or contractual maximum is not a finite number of watts at or above zero
+    /// ([LPC/LPP-041], [LPC/LPP-042]).
+    #[error("a nominal maximum must be a finite number of watts at or above zero, not {0}")]
+    Maximum(ScaledNumber),
+}
+
+impl CsConfig {
+    /// Whether a device may run on this configuration.
+    /// [`ControllableSystem::new`] asks.
+    pub fn check(&self) -> Result<(), InvalidCsConfig> {
+        check_value(self.failsafe).map_err(|e| InvalidCsConfig::FailsafeLimit(e.value))?;
+        if self.failsafe_duration_max > *FAILSAFE_DURATION_RANGE.end() {
+            return Err(InvalidCsConfig::FailsafeDurationMax(
+                self.failsafe_duration_max,
+            ));
+        }
+        if !FAILSAFE_DURATION_RANGE.contains(&self.failsafe_duration)
+            || self.failsafe_duration > self.failsafe_duration_max
+        {
+            return Err(InvalidCsConfig::FailsafeDuration(self.failsafe_duration));
+        }
+        for max in [self.nominal_max, self.contractual_max]
+            .into_iter()
+            .flatten()
+        {
+            check_value(max).map_err(|e| InvalidCsConfig::Maximum(e.value))?;
+        }
+        Ok(())
+    }
+}
+
 /// The Controllable System actor of Limitation of Power Consumption or Production.
 #[derive(Clone, Debug)]
 pub struct ControllableSystem {
@@ -522,8 +581,22 @@ pub struct ControllableSystem {
 
 impl ControllableSystem {
     /// Starts in `init`, limited by the failsafe value ([LPC/LPP-901]).
-    pub fn new(config: CsConfig, now: Duration) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidCsConfig`] if the configuration could not protect the grid:
+    ///
+    /// ```
+    /// use core::time::Duration;
+    /// use eebus::usecases::limitation::{ControllableSystem, CsConfig};
+    ///
+    /// let two_hours = Duration::from_secs(7_200);
+    /// assert!(ControllableSystem::new(CsConfig::new(4_200, two_hours), Duration::ZERO).is_ok());
+    /// assert!(ControllableSystem::new(CsConfig::new(f64::NAN, two_hours), Duration::ZERO).is_err());
+    /// ```
+    pub fn new(config: CsConfig, now: Duration) -> Result<Self, InvalidCsConfig> {
+        config.check()?;
+        Ok(Self {
             config,
             state: LimitationState::Init,
             limit: None,
@@ -532,7 +605,7 @@ impl ControllableSystem {
             entered_state_at: now,
             awaiting_write_since: None,
             sequence_complete: false,
-        }
+        })
     }
 
     /// The current state.
@@ -559,7 +632,7 @@ impl ControllableSystem {
     /// let cs = ControllableSystem::new(
     ///     CsConfig::new(4_200.0, Duration::from_secs(7_200)).with_contractual_max(11_000.0),
     ///     Duration::ZERO,
-    /// );
+    /// ).unwrap();
     /// // In `init` the failsafe applies, and it is below the contract.
     /// assert_eq!(cs.power_ceiling(), Some(4_200.0));
     /// ```
@@ -586,8 +659,8 @@ impl ControllableSystem {
                 EffectiveLimit::Failsafe(self.config.failsafe)
             }
             LimitationState::Limited => match &self.limit {
-                Some(limit) if limit.is_active => EffectiveLimit::Active(limit.value),
-                _ => EffectiveLimit::None,
+                Some(limit) => EffectiveLimit::Active(limit.value),
+                None => EffectiveLimit::None,
             },
             LimitationState::UnlimitedControlled | LimitationState::UnlimitedAutonomous => {
                 EffectiveLimit::None
@@ -631,13 +704,17 @@ impl ControllableSystem {
     /// let mut cs = ControllableSystem::new(
     ///     CsConfig::new(4_200.0, Duration::from_secs(7_200)),
     ///     Duration::ZERO,
-    /// );
+    /// ).unwrap();
     /// for second in 1..=30 {
     ///     cs.on_heartbeat(Duration::from_secs(second));
     /// }
     /// assert_eq!(cs.state(), LimitationState::Init, "heartbeats alone establish nothing");
     /// ```
     pub fn on_heartbeat(&mut self, now: Duration) {
+        // A beat that arrives after 120 silent seconds does not undo them: the failsafe
+        // state is entered first ([LPC/LPP-911], [LPC/LPP-912]), however late the caller
+        // ticks.
+        self.handle_timeout(now);
         self.last_heartbeat = Some(now);
         if self.state == LimitationState::FailsafeState && self.awaiting_write_since.is_none() {
             self.awaiting_write_since = Some(now);
@@ -735,6 +812,13 @@ impl ControllableSystem {
         self.refuse(NackReason::NotStored, now)
     }
 
+    /// This limit was acceptable, but the write that carried it was refused for another
+    /// one, so it is not applied. A refusal like any other.
+    pub(super) fn on_withheld_limit_write(&mut self, now: Duration) -> WriteOutcome {
+        self.handle_timeout(now);
+        self.refuse(NackReason::OtherLimitRefused, now)
+    }
+
     /// The state change every refused limit write makes, whatever the reason.
     ///
     /// [LPC/LPP-907]: a refusal leaves the controlled states untouched — a limited system
@@ -761,7 +845,7 @@ impl ControllableSystem {
     /// Stored exactly as it arrived, so what the device publishes is what it applies.
     pub fn on_failsafe_limit_write(&mut self, value: ScaledNumber, now: Duration) -> WriteOutcome {
         self.handle_timeout(now);
-        if let Some(rejection) = self.check_secondary_write(now) {
+        if let Some(rejection) = self.check_secondary_write() {
             return rejection;
         }
         if value.to_f64().is_none() {
@@ -777,25 +861,36 @@ impl ControllableSystem {
 
     /// Applies a write on the Failsafe Duration Minimum ([LPC/LPP-022]).
     ///
-    /// The value must lie between two and twenty-four hours and at or below this
-    /// device's own maximum; [LPC/LPP-022/5] then requires the device to report the value it
-    /// actually holds, which is what the accepted duration reflects.
+    /// The value must lie between two and twenty-four hours. One above this device's own
+    /// maximum is refused ([LPC/LPP-022/4]) **and changes the value to that maximum**
+    /// ([LPC/LPP-022/5]): the Energy Guard asked for longer protection than the device
+    /// offers, and gets the longest there is.
+    ///
+    /// A device that plays both use cases has one such value for both; its actor asks both
+    /// machines (implementation guide §2.9).
     pub fn on_failsafe_duration_write(
         &mut self,
         duration: Duration,
         now: Duration,
     ) -> WriteOutcome {
         self.handle_timeout(now);
-        if let Some(rejection) = self.check_secondary_write(now) {
+        if let Some(rejection) = self.check_secondary_write() {
             return rejection;
         }
-        if !FAILSAFE_DURATION_RANGE.contains(&duration)
-            || duration > self.config.failsafe_duration_max
-        {
-            return WriteOutcome::Rejected(NackReason::DurationOutOfRange);
+        self.set_failsafe_duration(duration)
+    }
+
+    /// [`on_failsafe_duration_write`](Self::on_failsafe_duration_write) once the write is
+    /// permitted.
+    pub(super) fn set_failsafe_duration(&mut self, duration: Duration) -> WriteOutcome {
+        let max = self.config.failsafe_duration_max;
+        if duration > max {
+            self.config.failsafe_duration = max;
+        } else if duration >= *FAILSAFE_DURATION_RANGE.start() {
+            self.config.failsafe_duration = duration;
+            return WriteOutcome::Accepted;
         }
-        self.config.failsafe_duration = duration;
-        WriteOutcome::Accepted
+        WriteOutcome::Rejected(NackReason::DurationOutOfRange)
     }
 
     /// Interrupts an active limitation for a reason the specification permits
@@ -907,7 +1002,7 @@ impl ControllableSystem {
     /// let mut cs = ControllableSystem::new(
     ///     CsConfig::new(4_200.0, Duration::from_secs(7_200)),
     ///     Duration::ZERO,
-    /// );
+    /// ).unwrap();
     /// // Waiting on the deadline is enough to drive the machine to its resting state.
     /// while let Some(deadline) = cs.poll_timeout() {
     ///     cs.handle_timeout(deadline);
@@ -968,14 +1063,11 @@ impl ControllableSystem {
     /// [`on_limit_write`](Self::on_limit_write): a write that is not evaluated is a
     /// different answer from one that is evaluated and refused, and the ordering gates
     /// come before the value.
-    fn check_secondary_write(&self, now: Duration) -> Option<WriteOutcome> {
+    pub(super) fn check_secondary_write(&self) -> Option<WriteOutcome> {
         // Implementation guide §2.11: until a heartbeat has been followed by a limit
         // write, no other data point may be changed.
         if !self.sequence_complete {
             return Some(WriteOutcome::Rejected(NackReason::SequenceIncomplete));
-        }
-        if self.needs_recent_heartbeat() && !self.heartbeat_is_recent(now) {
-            return Some(WriteOutcome::Rejected(NackReason::NoRecentHeartbeat));
         }
         None
     }
@@ -1026,7 +1118,7 @@ impl crate::usecases::signals::Signals<super::Direction> for ControllableSystem 
     /// let cs = ControllableSystem::new(
     ///     CsConfig::new(4_200.0, Duration::from_secs(7_200)),
     ///     Duration::ZERO,
-    /// );
+    /// ).unwrap();
     /// // A fresh system is in `init`, limited by the failsafe value and nothing else.
     /// let signals = cs.signals(lpc::DIRECTION);
     /// assert_eq!(signals.get("lpc:state").and_then(|v| v.as_str()), Some("init"));

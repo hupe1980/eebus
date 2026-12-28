@@ -53,7 +53,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(MessagingData => MessagingListDataSelectors { messaging_number } unsupported { timestamp_interval: "timestampInterval" });
+crate::eebus_selectors!(MessagingData => MessagingListDataSelectors { messaging_number } unsupported { timestamp_interval });
 
 crate::eebus_struct! {
     /// `MessagingListDataType`.

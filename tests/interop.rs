@@ -90,12 +90,37 @@ fn docker(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Builds the pinned image and starts one side of `eebus-go`, trusting `ours`.
+/// Builds the peer and returns its tag: the revision the Dockerfile pins, or the one
+/// `EEBUS_GO_REV` names. CI's scheduled job names upstream's `dev` head, so the pin's age
+/// shows as a divergence report rather than not at all.
+fn build_image() -> Result<String, String> {
+    let Some(rev) = std::env::var("EEBUS_GO_REV")
+        .ok()
+        .filter(|rev| !rev.is_empty())
+    else {
+        docker(&["build", "-q", "-t", IMAGE, "tests/interop"])?;
+        return Ok(IMAGE.to_owned());
+    };
+    let arg = format!("EEBUS_GO_REV={rev}");
+    let tag = format!("eebus-interop-controlbox:{rev}");
+    docker(&[
+        "build",
+        "-q",
+        "--build-arg",
+        &arg,
+        "-t",
+        &tag,
+        "tests/interop",
+    ])?;
+    Ok(tag)
+}
+
+/// Builds the image and starts one side of `eebus-go`, trusting `ours`.
 ///
 /// `role` is the binary the image carries: `controlbox` for their Energy Guard, `evse`
 /// for their Controllable System.
 fn start_peer(role: &str, ours: &Ski) -> Result<Peer, String> {
-    docker(&["build", "-q", "-t", IMAGE, "tests/interop"])?;
+    let image = build_image()?;
 
     let ski = ours.to_string();
     let id = docker(&[
@@ -106,7 +131,7 @@ fn start_peer(role: &str, ours: &Ski) -> Result<Peer, String> {
         "-d",
         "-p",
         "127.0.0.1:0:4712",
-        IMAGE,
+        &image,
         role,
         "-port",
         "4712",
@@ -186,7 +211,7 @@ fn listening(id: &str) -> bool {
 /// resolves to the VM's gateway, and no amount of it carries multicast. Where that is not
 /// available the test skips rather than failing, and says which of the two it was.
 fn start_peer_on_host_network(role: &str, ours: &Ski) -> Result<Peer, String> {
-    docker(&["build", "-q", "-t", IMAGE, "tests/interop"])?;
+    let image = build_image()?;
 
     let ski = ours.to_string();
     let id = docker(&[
@@ -196,7 +221,7 @@ fn start_peer_on_host_network(role: &str, ours: &Ski) -> Result<Peer, String> {
         // announcement reaches it and the port it dials is the host's.
         "--network",
         "host",
-        IMAGE,
+        &image,
         role,
         "-port",
         "4713",
@@ -327,16 +352,17 @@ fn household(name: &str) -> (Engine, Vec<ControllableSystemBuilder>) {
             device_diagnosis_client: at(5),
         };
         builders.push(
-            ControllableSystemActor::builder(
-                ControllableSystem::new(
-                    CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
-                        .with_nominal_max(nominal_max),
-                    Duration::ZERO,
-                ),
-                direction,
-                features,
-            )
-            .with_electrical_connection(at(4)),
+            ControllableSystemActor::builder(features)
+                .serving(
+                    direction,
+                    ControllableSystem::new(
+                        CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
+                            .with_nominal_max(nominal_max),
+                        Duration::ZERO,
+                    )
+                    .unwrap(),
+                )
+                .with_electrical_connection(at(4)),
         );
         announce.push((entity, direction));
     }
@@ -381,7 +407,7 @@ async fn eebus_go_limits_our_heat_pump_and_our_inverter() {
     let mut hub = Hub::new(node, engine);
     let mut actors: Vec<ControllableSystemActor> = builders
         .into_iter()
-        .map(|builder| builder.install(hub.engine_mut(), Duration::ZERO))
+        .map(|builder| builder.install(hub.engine_mut(), Duration::ZERO).unwrap())
         .collect();
     hub.dial(std::net::SocketAddr::from(([127, 0, 0, 1], peer.port)));
 
@@ -400,11 +426,12 @@ async fn eebus_go_limits_our_heat_pump_and_our_inverter() {
         match event {
             HubEvent::Spine(event) => {
                 for (index, actor) in actors.iter_mut().enumerate() {
-                    if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
-                        actor.handle_event(hub.engine_mut(), &event, now)
-                        && outcome.is_accepted()
-                    {
-                        limited[index] = Some(write);
+                    for event in actor.handle_event(hub.engine_mut(), &event, now) {
+                        if let CsEvent::LimitDecided { write, outcome, .. } = event
+                            && outcome.is_accepted()
+                        {
+                            limited[index] = Some(write);
+                        }
                     }
                 }
             }
@@ -428,14 +455,14 @@ async fn eebus_go_limits_our_heat_pump_and_our_inverter() {
     }
 
     for (actor, limit) in actors.iter().zip(limited) {
-        let direction = actor.direction();
+        let direction = served(actor);
         let limit = limit.unwrap_or_else(|| {
             let logs = docker(&["logs", &peer.id]).unwrap_or_default();
             panic!("no {direction} limit arrived from eebus-go within {budget:?}.\n--- peer log ---\n{logs}");
         });
         println!("eebus-go wrote {limit:?}; the {direction} side accepted it");
         assert_eq!(
-            actor.system().state(),
+            actor.system(direction).unwrap().state(),
             LimitationState::Limited,
             "{direction}: a limit was accepted but the state machine did not move"
         );
@@ -652,7 +679,7 @@ async fn our_box_limits_both_directions_of_an_eebus_go_device() {
             guard
                 .audit()
                 .records()
-                .any(|r| r.direction == direction && r.outcome.is_accepted()),
+                .any(|r| r.direction == Some(direction) && r.outcome.is_accepted()),
             "{direction}: nothing was recorded for the operator"
         );
     }
@@ -711,7 +738,7 @@ async fn eebus_go_dials_this_crate_listening() {
     let address = hub.listen("0.0.0.0:4712").await.expect("a listener");
     let mut actors: Vec<ControllableSystemActor> = builders
         .into_iter()
-        .map(|builder| builder.install(hub.engine_mut(), Duration::ZERO))
+        .map(|builder| builder.install(hub.engine_mut(), Duration::ZERO).unwrap())
         .collect();
 
     // The announcement, without which `-remoteski` has nothing to resolve.
@@ -755,11 +782,12 @@ async fn eebus_go_dials_this_crate_listening() {
         match event {
             HubEvent::Spine(event) => {
                 for (index, actor) in actors.iter_mut().enumerate() {
-                    if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
-                        actor.handle_event(hub.engine_mut(), &event, now)
-                        && outcome.is_accepted()
-                    {
-                        limited = Some((index, write));
+                    for event in actor.handle_event(hub.engine_mut(), &event, now) {
+                        if let CsEvent::LimitDecided { write, outcome, .. } = event
+                            && outcome.is_accepted()
+                        {
+                            limited = Some((index, write));
+                        }
                     }
                 }
             }
@@ -796,14 +824,20 @@ async fn eebus_go_dials_this_crate_listening() {
 
     let (index, limit) = limit;
     let actor = &actors[index];
-    println!(
-        "eebus-go dialled in and wrote {limit:?} to the {} side",
-        actor.direction()
-    );
+    let direction = served(actor);
+    println!("eebus-go dialled in and wrote {limit:?} to the {direction} side");
     assert_eq!(
-        actor.system().state(),
+        actor.system(direction).unwrap().state(),
         LimitationState::Limited,
         "a limit was accepted but the state machine did not move"
     );
     assert!(limit.watts() > 0.0);
+}
+
+/// The direction one of these single-direction machines is limited in.
+fn served(actor: &ControllableSystemActor) -> Direction {
+    actor
+        .directions()
+        .next()
+        .expect("a machine serves a direction")
 }

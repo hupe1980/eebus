@@ -24,6 +24,11 @@ use eebus::usecases::ohpcf::{
     self, CompressorOffer, Durations, Flexibility, Interrupt, Refused, Request,
 };
 
+/// The compressor may run at any time in the eight hours after the test's clock starts.
+fn window() -> core::ops::Range<Duration> {
+    Duration::ZERO..Duration::from_secs(8 * 3_600)
+}
+
 /// A heat pump with a compressor inside it, and the energy manager driving it.
 struct Link {
     pump: Engine,
@@ -61,14 +66,14 @@ impl Link {
         let mut pump = Engine::new(device);
         pump.add_use_case([1, 1], 1, &ohpcf::COMPRESSOR);
 
-        let compressor = Flexibility::offered(2_400.0)
+        let compressor = Flexibility::offered(2_400.0, window())
             .interruptible(Interrupt::Either)
             .lasting(
                 Durations::new()
                     .at_least(Duration::from_secs(20 * 60))
                     .resting(Duration::from_secs(10 * 60)),
             );
-        compressor.publish(&mut pump, &flexibility);
+        compressor.publish(&mut pump, &flexibility, now);
 
         let mut manager_device =
             LocalDevice::new("i:46925", "CEM-1", DeviceType::EnergyManagementSystem).unwrap();
@@ -158,7 +163,7 @@ impl Link {
                     continue;
                 };
                 // `resolved`, not `data`: every write here is partial.
-                let decision = self.compressor.apply(&write.resolved);
+                let decision = self.compressor.apply(&write.resolved, self.now);
                 match &decision {
                     Ok(_) => {
                         // `accept_write_with`, not `accept_write`: the document the write
@@ -166,7 +171,11 @@ impl Link {
                         // fragment instead would notify every subscriber of a compressor
                         // that had just withdrawn its power value.
                         self.pump
-                            .accept_write_with(write.token, self.compressor.data(), self.now)
+                            .accept_write_with(
+                                write.token,
+                                self.compressor.data(self.now),
+                                self.now,
+                            )
                             .expect("the feature can store it");
                     }
                     Err(refused) => {
@@ -253,6 +262,18 @@ fn the_manager_takes_up_the_offer_and_drives_it_to_the_end() {
     assert_eq!(published.power_watts, Some(2_400.0));
     assert_eq!(published.interrupt(), Some(Interrupt::Either));
 
+    // An hour later there is an hour left, and the compressor says so.
+    link.now += Duration::from_secs(3_600);
+    let feature = link.flexibility.clone();
+    let now = link.now;
+    link.compressor.notify(&mut link.pump, &feature, now);
+    link.settle();
+    assert_eq!(link.offer().start_time, Some(Duration::from_secs(3_600)));
+    assert_eq!(
+        link.offer().latest_end,
+        Some(Duration::from_secs(7 * 3_600))
+    );
+
     // [OHPCF-012/4]: the compressor starts by itself, and the subscription carries it.
     link.compressor.start();
     let feature = link.flexibility.clone();
@@ -316,10 +337,10 @@ fn a_subscriber_never_sees_the_fragment_it_wrote() {
         for event in events {
             moved = true;
             if let SpineEvent::WriteRequested(w) = event {
-                let decision = link.compressor.apply(&w.resolved);
+                let decision = link.compressor.apply(&w.resolved, link.now);
                 if decision.is_ok() {
                     link.pump
-                        .accept_write_with(w.token, link.compressor.data(), link.now)
+                        .accept_write_with(w.token, link.compressor.data(link.now), link.now)
                         .unwrap();
                 }
                 link.decided.push(decision);
@@ -381,9 +402,9 @@ fn a_pause_on_a_process_that_is_not_running_is_rejected_on_the_wire() {
 fn an_interrupt_that_was_never_offered_is_refused_over_the_wire() {
     let mut link = Link::new();
     // This compressor may only be paused, which [OHPCF-011/7] permits.
-    link.compressor = Flexibility::offered(2_400.0).interruptible(Interrupt::Pausable);
+    link.compressor = Flexibility::offered(2_400.0, window()).interruptible(Interrupt::Pausable);
     let feature = link.flexibility.clone();
-    link.compressor.publish(&mut link.pump, &feature);
+    link.compressor.publish(&mut link.pump, &feature, link.now);
     link.commission();
 
     let offer = link.offer();

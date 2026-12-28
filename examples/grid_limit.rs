@@ -58,13 +58,16 @@ fn main() {
     let (mut box_engine, mut guard) = build_control_box(now);
     let (mut pump_engine, mut pump) = build_heat_pump(now);
 
-    println!("2. The heat pump starts in {:?}", pump.system().state());
+    println!(
+        "2. The heat pump starts in {:?}",
+        pump.system(lpc::DIRECTION).unwrap().state()
+    );
     println!(
         "   limited to {}\n   — a restart runs on the failsafe value, not unlimited\n",
-        pump.system().effective_limit()
+        pump.system(lpc::DIRECTION).unwrap().effective_limit()
     );
     assert_eq!(
-        pump.system().effective_limit(),
+        pump.system(lpc::DIRECTION).unwrap().effective_limit(),
         EffectiveLimit::failsafe(FAILSAFE_WATTS)
     );
 
@@ -139,13 +142,22 @@ fn main() {
         })
         .expect("the heat pump answered");
 
-    assert_eq!(pump.system().state(), LimitationState::Limited);
     assert_eq!(
-        pump.system().effective_limit(),
+        pump.system(lpc::DIRECTION).unwrap().state(),
+        LimitationState::Limited
+    );
+    assert_eq!(
+        pump.system(lpc::DIRECTION).unwrap().effective_limit(),
         EffectiveLimit::active(3_000.0)
     );
-    println!("6. The heat pump is now in {:?}", pump.system().state());
-    println!("   limited to {}", pump.system().effective_limit());
+    println!(
+        "6. The heat pump is now in {:?}",
+        pump.system(lpc::DIRECTION).unwrap().state()
+    );
+    println!(
+        "   limited to {}",
+        pump.system(lpc::DIRECTION).unwrap().effective_limit()
+    );
     println!(
         "   the guard recorded {:.0} W accepted — the §14a evidence\n",
         accepted.watts()
@@ -159,16 +171,22 @@ fn main() {
 
     now += Duration::from_secs(200);
     pump.handle_timeout(&mut pump_engine, now);
-    assert_eq!(pump.system().state(), LimitationState::FailsafeState);
     assert_eq!(
-        pump.system().effective_limit(),
+        pump.system(lpc::DIRECTION).unwrap().state(),
+        LimitationState::FailsafeState
+    );
+    assert_eq!(
+        pump.system(lpc::DIRECTION).unwrap().effective_limit(),
         EffectiveLimit::failsafe(FAILSAFE_WATTS)
     );
     println!(
         "7. After two minutes of silence: {:?}",
-        pump.system().state()
+        pump.system(lpc::DIRECTION).unwrap().state()
     );
-    println!("   limited to {}", pump.system().effective_limit());
+    println!(
+        "   limited to {}",
+        pump.system(lpc::DIRECTION).unwrap().effective_limit()
+    );
 }
 
 /// The two actors, so the exchange helper can drive both sides.
@@ -201,7 +219,7 @@ impl Link<'_> {
                 moved = true;
             }
             for event in drain(pump_engine) {
-                if self.pump.handle_event(pump_engine, &event, now).is_some() {
+                if self.pump.handle_event(pump_engine, &event, now).is_empty() {
                     moved = true;
                 }
             }
@@ -317,23 +335,25 @@ fn build_heat_pump(now: Duration) -> (Engine, ControllableSystemActor) {
     let mut engine = Engine::new(device);
     engine.add_use_case([1], 1, &lpc::CONTROLLABLE_SYSTEM);
 
-    let actor = ControllableSystemActor::builder(
+    let actor = ControllableSystemActor::builder(CsFeatures {
+        load_control,
+        device_configuration: configuration,
+        device_diagnosis: diagnosis,
+        device_diagnosis_client: diagnosis_client,
+    })
+    .serving(
+        lpc::DIRECTION,
         ControllableSystem::new(
             CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
                 .with_nominal_max(11_000.0),
             now,
-        ),
-        lpc::DIRECTION,
-        CsFeatures {
-            load_control,
-            device_configuration: configuration,
-            device_diagnosis: diagnosis,
-            device_diagnosis_client: diagnosis_client,
-        },
+        )
+        .unwrap(),
     )
     // Scenario 4: the nameplate the Energy Guard needs to turn a percentage into watts.
     .with_electrical_connection(electrical)
-    .install(&mut engine, now);
+    .install(&mut engine, now)
+    .unwrap();
     (engine, actor)
 }
 

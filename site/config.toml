@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/eebus"
 title = "eebus"
-description = "An unofficial EEBUS implementation in Rust: the SHIP transport, the SPINE information model, and the grid use cases behind Germany's §14a EnWG."
+description = "EEBUS in Rust: SHIP, SPINE and 28 use cases, for heat pumps, wallboxes, inverters, energy managers and § 14a EnWG control boxes (Steuerbox)."
 default_language = "en"
 compile_sass = true
 build_search_index = true
@@ -44,5 +44,5 @@ include_content = true
 repo = "https://github.com/hupe1980/eebus"
 crate = "https://crates.io/crates/eebus"
 apidocs = "https://docs.rs/eebus"
-tagline = "EEBUS for Rust"
+tagline = "EEBUS in Rust: SHIP, SPINE, LPC and LPP"
 og_image = "og.png"

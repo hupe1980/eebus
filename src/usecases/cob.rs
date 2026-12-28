@@ -22,8 +22,13 @@
 //!   what it measures there. This is what self-consumption optimisation actually wants,
 //!   and it is why the inverter rather than the manager does the arithmetic: the inverter
 //!   can react in milliseconds and a manager on a network cannot.
-//! * **`auto`** — the inverter's own business logic. Not a mode a manager sets so much as
-//!   one it is told about ([COB-910/1]).
+//! * **`auto`** — the inverter's own business logic. A mode a manager is told about and may
+//!   not set ([COB-910/1], [COB-030/3]).
+//!
+//! Each [`Frame`] has a setpoint, a default, a failsafe value and constraints of its own. A
+//! number that is right in one is wrong in the other: 0 W at the battery idles it, 0 W at the
+//! grid connection has it follow the house. A manager may write the setpoint of the frame
+//! that is not in force, and it applies once that frame is (§2.3).
 //!
 //! Everything here follows the **passive sign convention** ([COB-001/1]): positive is
 //! consumption, negative is production. A setpoint of −3 000 W is discharging at three
@@ -47,15 +52,19 @@
 //! use core::time::Duration;
 //! use eebus::model::ScaledNumber;
 //! use eebus::usecases::cob::{
-//!     BatteryControl, CobConfig, CobState, ControlMode, EffectiveControl, InverterKind,
-//!     SetpointWrite,
+//!     BatteryControl, Bounds, CobConfig, CobState, ControlMode, EffectiveControl, Frame,
+//!     InverterKind, SetpointWrite,
 //! };
 //!
-//! // A hybrid inverter that falls back to holding the grid connection at zero.
+//! // A hybrid inverter with a 5 kW battery behind a 15 kW connection. Without a manager it
+//! // idles the battery in one frame, and holds the grid connection at zero in the other.
 //! let mut inverter = BatteryControl::new(
-//!     CobConfig::new(InverterKind::Hybrid, Duration::from_secs(2 * 3_600))
-//!         .with_failsafe(0.0)
-//!         .with_default(0.0),
+//!     CobConfig::new(
+//!         InverterKind::Hybrid,
+//!         Duration::from_secs(2 * 3_600),
+//!         Bounds::new(-5_000, 5_000),
+//!         Bounds::new(-15_000, 15_000),
+//!     ),
 //!     Duration::ZERO,
 //! );
 //! assert_eq!(inverter.state(), CobState::Init);
@@ -69,7 +78,11 @@
 //!
 //! // …and then charges the battery at 3 kW. Positive is consumption.
 //! now += Duration::from_secs(1);
-//! assert!(inverter.on_setpoint(&SetpointWrite::active(3_000.0), true, now).is_accepted());
+//! assert!(
+//!     inverter
+//!         .on_setpoint(Frame::Power, &SetpointWrite::active(3_000), true, now)
+//!         .is_accepted()
+//! );
 //! assert_eq!(inverter.effective().watts(), Some(3_000.0));
 //!
 //! // Two minutes of silence and the failsafe applies. [COB-913]
@@ -87,8 +100,9 @@ use crate::model::{
     DeviceConfigurationKeyValueDescriptionData, DeviceConfigurationKeyValueDescriptionListData,
     DeviceConfigurationKeyValueListData, DeviceConfigurationKeyValueType,
     DeviceConfigurationKeyValueValue, EntityType, ErrorNumber, FeatureType, Function, IntoScaled,
-    Role, ScaledNumber, ScopeType, SetpointData, SetpointDescriptionData,
-    SetpointDescriptionListData, SetpointId, SetpointListData, SetpointType, UnitOfMeasurement,
+    Role, ScaledNumber, ScopeType, SetpointConstraintsData, SetpointConstraintsListData,
+    SetpointData, SetpointDescriptionData, SetpointDescriptionListData, SetpointId,
+    SetpointListData, SetpointType, UnitOfMeasurement,
 };
 use crate::spine::{LocalFeature, Operations};
 use crate::usecases::descriptor::{ActorRole, FunctionUse, Scenario, Support, UseCaseDescriptor};
@@ -131,8 +145,11 @@ pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const FAILSAFE_DURATION_RANGE: core::ops::RangeInclusive<Duration> =
     Duration::from_secs(2 * 3_600)..=Duration::from_secs(24 * 3_600);
 
-/// The `setpointId` this implementation gives the control-mode setpoint.
-pub const SETPOINT_ID: SetpointId = SetpointId(1);
+/// The `setpointId` this implementation gives the setpoint of the `power` mode.
+pub const POWER_SETPOINT_ID: SetpointId = SetpointId(1);
+
+/// The `setpointId` this implementation gives the setpoint of the `pcc` mode.
+pub const PCC_SETPOINT_ID: SetpointId = SetpointId(2);
 
 /// The `keyId` of the Active Control Mode.
 pub const CONTROL_MODE_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(1);
@@ -144,14 +161,26 @@ pub const CONTROL_MODE_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(
 pub const CONTROL_MODE_KEY_NAME: DeviceConfigurationKeyName =
     DeviceConfigurationKeyName::BatteryActiveControlMode;
 
-/// The `keyId` of the default setpoint.
-pub const DEFAULT_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(2);
+/// The `keyId` of the `power` mode's default setpoint.
+pub const DEFAULT_POWER_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(2);
 
-/// The `keyId` of the failsafe setpoint.
-pub const FAILSAFE_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(3);
+/// The `keyId` of the `pcc` mode's default setpoint.
+pub const DEFAULT_PCC_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(3);
+
+/// The `keyId` of the `power` mode's failsafe setpoint.
+pub const FAILSAFE_POWER_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(4);
+
+/// The `keyId` of the `pcc` mode's failsafe setpoint.
+pub const FAILSAFE_PCC_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(5);
 
 /// The `keyId` of the Failsafe Duration Minimum.
-pub const FAILSAFE_DURATION_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(4);
+pub const FAILSAFE_DURATION_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(6);
+
+/// The `keyId` of the greatest charge power in the `pcc` mode.
+pub const MAX_CHARGE_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(7);
+
+/// The `keyId` of the greatest discharge power in the `pcc` mode.
+pub const MAX_DISCHARGE_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(8);
 
 /// What kind of machine is being controlled ([COB-970]).
 ///
@@ -165,6 +194,44 @@ pub enum InverterKind {
     Battery,
     /// A hybrid inverter: a battery *and* PV strings on the same DC bus ([COB-970/2]).
     Hybrid,
+}
+
+/// The point at which a setpoint applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Frame {
+    /// The battery itself: its AC or DC power, by [`InverterKind`].
+    Power,
+    /// The grid connection point.
+    Pcc,
+}
+
+impl Frame {
+    /// Both, in the order this implementation numbers them.
+    pub const ALL: [Self; 2] = [Self::Power, Self::Pcc];
+
+    /// The `setpointId` this implementation gives the frame's setpoint.
+    pub const fn setpoint_id(self) -> SetpointId {
+        match self {
+            Self::Power => POWER_SETPOINT_ID,
+            Self::Pcc => PCC_SETPOINT_ID,
+        }
+    }
+
+    /// The `keyId` this implementation gives the frame's default setpoint.
+    pub const fn default_key(self) -> DeviceConfigurationKeyId {
+        match self {
+            Self::Power => DEFAULT_POWER_KEY,
+            Self::Pcc => DEFAULT_PCC_KEY,
+        }
+    }
+
+    /// The `keyId` this implementation gives the frame's failsafe setpoint.
+    pub const fn failsafe_key(self) -> DeviceConfigurationKeyId {
+        match self {
+            Self::Power => FAILSAFE_POWER_KEY,
+            Self::Pcc => FAILSAFE_PCC_KEY,
+        }
+    }
 }
 
 /// How an energy manager is controlling the battery right now ([COB-031]).
@@ -189,6 +256,15 @@ impl ControlMode {
             Self::Power => "power",
             Self::Pcc => "pcc",
             Self::Auto => "auto",
+        }
+    }
+
+    /// The frame whose setpoint this mode follows.
+    pub const fn frame(self) -> Option<Frame> {
+        match self {
+            Self::Power => Some(Frame::Power),
+            Self::Pcc => Some(Frame::Pcc),
+            Self::Auto => None,
         }
     }
 
@@ -235,14 +311,14 @@ impl CobState {
         }
     }
 
-    /// The control mode this state corresponds to, where it has one.
-    pub const fn control_mode(self) -> Option<ControlMode> {
-        match self {
-            Self::PowerControl => Some(ControlMode::Power),
-            Self::PccControl => Some(ControlMode::Pcc),
-            Self::AutoControl | Self::AutoUncontrolled => Some(ControlMode::Auto),
-            Self::Init | Self::Failsafe => None,
-        }
+    /// Whether an energy manager is present and has established a mode.
+    ///
+    /// The states in which writes other than the Active Control Mode are evaluated (§2.3).
+    pub const fn is_established(self) -> bool {
+        matches!(
+            self,
+            Self::PowerControl | Self::PccControl | Self::AutoControl
+        )
     }
 }
 
@@ -423,13 +499,66 @@ pub enum NackReason {
     /// A write that arrived without a recent heartbeat ([COB-495]).
     #[error("no heartbeat within the last 60 seconds")]
     NoRecentHeartbeat,
-    /// A setpoint written before the control mode was established.
+    /// Something else written before the Active Control Mode.
     ///
-    /// §2.3: the heartbeat comes first, then the Active Control Mode, and only then
-    /// anything else. An inverter that took a setpoint before knowing which frame it was
-    /// in would apply a grid-connection number to its battery, or the reverse.
+    /// §2.3: the heartbeat comes first, then the mode, and only then anything else.
     #[error("the active control mode has not been established")]
     ModeNotEstablished,
+    /// A manager asked for `auto`, which only the inverter chooses ([COB-030/3]).
+    #[error("only the inverter may choose the control mode `auto`")]
+    AutoNotPermitted,
+    /// The value is outside what the inverter publishes that it accepts ([COB-980]), or is
+    /// a negative maximum ([COB-001/2]).
+    #[error("the value is outside the inverter's constraints")]
+    OutOfBounds,
+}
+
+/// What an inverter accepts as the setpoint of one frame ([COB-980]), in watts, passive sign
+/// convention.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    /// The lowest: how much it can discharge, or feed in.
+    pub min: ScaledNumber,
+    /// The highest.
+    pub max: ScaledNumber,
+    /// The step, where only some values can be followed. The inverter rounds to it.
+    pub step: Option<ScaledNumber>,
+}
+
+impl Bounds {
+    /// From the lowest setpoint, which is negative, to the highest.
+    pub fn new(min: impl IntoScaled, max: impl IntoScaled) -> Self {
+        Self {
+            min: min.into_scaled().canonical(),
+            max: max.into_scaled().canonical(),
+            step: None,
+        }
+    }
+
+    /// Declares the step.
+    #[must_use]
+    pub fn with_step(mut self, step: impl IntoScaled) -> Self {
+        self.step = Some(step.into_scaled().canonical());
+        self
+    }
+
+    fn contain(&self, value: &ScaledNumber) -> bool {
+        match (value.to_f64(), self.min.to_f64(), self.max.to_f64()) {
+            (Some(value), Some(min), Some(max)) => value >= min && value <= max,
+            _ => false,
+        }
+    }
+}
+
+/// What an inverter is set up with for one frame, in watts, exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameConfig {
+    /// Applied while the manager's setpoint is deactivated ([COB-032] to [COB-034]).
+    pub default: ScaledNumber,
+    /// Applied while the manager is not to be relied on ([COB-041] to [COB-043]).
+    pub failsafe: ScaledNumber,
+    /// What a setpoint may be.
+    pub bounds: Bounds,
 }
 
 /// How this inverter is set up.
@@ -439,68 +568,128 @@ pub struct CobConfig {
     pub kind: InverterKind,
     /// The Failsafe Duration Minimum ([COB-044]), between two and twenty-four hours.
     pub failsafe_duration: Duration,
-    /// The failsafe setpoint, in watts, exactly ([COB-041], [COB-042], [COB-043]).
-    pub failsafe: ScaledNumber,
-    /// The default setpoint, in watts, exactly, applied when the manager's is deactivated
-    /// ([COB-032] to [COB-034]).
-    pub default: ScaledNumber,
+    /// The Active Control Mode last in force, which selects the failsafe setpoint after a
+    /// restart ([COB-901]).
+    pub control_mode: ControlMode,
+    /// The most the battery may charge at in the `pcc` mode, positive ([COB-022], [COB-024]).
+    pub max_charge: ScaledNumber,
+    /// The most it may discharge at, positive as well ([COB-023], [COB-025]).
+    pub max_discharge: ScaledNumber,
+    frames: [FrameConfig; 2],
 }
 
 impl CobConfig {
-    /// A configuration with the mandatory failsafe duration.
+    /// A configuration with everything that has no safe default: what the battery and the
+    /// grid connection can take.
     ///
-    /// Both power values start at nought, which is the safe answer for a battery: a
-    /// machine that does not know what to do should do nothing, rather than charge or
-    /// discharge on a guess.
-    pub fn new(kind: InverterKind, failsafe_duration: Duration) -> Self {
+    /// Defaults and failsafe values start at nought, which idles the battery in one frame and
+    /// holds the grid connection at zero in the other. The charge and discharge maxima start
+    /// at the battery's own, and the Active Control Mode at `pcc` ([COB-903]).
+    pub fn new(
+        kind: InverterKind,
+        failsafe_duration: Duration,
+        power: Bounds,
+        pcc: Bounds,
+    ) -> Self {
+        let zero = ScaledNumber::whole(0);
+        let magnitude = |value: ScaledNumber, sign: f64| {
+            value
+                .to_f64()
+                .and_then(|watts| ScaledNumber::from_f64((watts * sign).max(0.0), 3))
+                .unwrap_or(zero)
+        };
         Self {
             kind,
             failsafe_duration,
-            failsafe: ScaledNumber::whole(0),
-            default: ScaledNumber::whole(0),
+            control_mode: ControlMode::Pcc,
+            max_charge: magnitude(power.max, 1.0),
+            max_discharge: magnitude(power.min, -1.0),
+            frames: [power, pcc].map(|bounds| FrameConfig {
+                default: zero,
+                failsafe: zero,
+                bounds,
+            }),
         }
     }
 
-    /// Sets the failsafe setpoint, in watts ([`IntoScaled`]).
+    /// What is set up for one frame.
+    pub fn frame(&self, frame: Frame) -> &FrameConfig {
+        &self.frames[frame as usize]
+    }
+
+    fn frame_mut(&mut self, frame: Frame) -> &mut FrameConfig {
+        &mut self.frames[frame as usize]
+    }
+
+    /// Sets a frame's failsafe setpoint, in watts ([`IntoScaled`]).
     #[must_use]
-    pub fn with_failsafe(mut self, watts: impl IntoScaled) -> Self {
-        self.failsafe = watts.into_scaled().canonical();
+    pub fn with_failsafe(mut self, frame: Frame, watts: impl IntoScaled) -> Self {
+        self.frame_mut(frame).failsafe = watts.into_scaled().canonical();
         self
     }
 
-    /// Sets the default setpoint, in watts ([`IntoScaled`]).
+    /// Sets a frame's default setpoint, in watts ([`IntoScaled`]).
     #[must_use]
-    pub fn with_default(mut self, watts: impl IntoScaled) -> Self {
-        self.default = watts.into_scaled().canonical();
+    pub fn with_default(mut self, frame: Frame, watts: impl IntoScaled) -> Self {
+        self.frame_mut(frame).default = watts.into_scaled().canonical();
         self
     }
 
-    /// The `keyName` of the default setpoint, which depends on the control mode and on
-    /// what kind of machine this is.
-    pub fn default_key(&self, mode: ControlMode) -> DeviceConfigurationKeyName {
-        match (mode, self.kind) {
-            (ControlMode::Pcc, _) => DeviceConfigurationKeyName::DefaultPccPower,
+    /// Restores the Active Control Mode that was in force before a restart.
+    #[must_use]
+    pub fn with_control_mode(mut self, mode: ControlMode) -> Self {
+        self.control_mode = mode;
+        self
+    }
+
+    /// The `keyName` of a frame's default setpoint on this machine.
+    pub fn default_key_name(&self, frame: Frame) -> DeviceConfigurationKeyName {
+        match (frame, self.kind) {
+            (Frame::Pcc, _) => DeviceConfigurationKeyName::DefaultPccPower,
             (_, InverterKind::Battery) => DeviceConfigurationKeyName::DefaultAcPower,
             (_, InverterKind::Hybrid) => DeviceConfigurationKeyName::DefaultDcPower,
         }
     }
 
-    /// The `keyName` of the failsafe setpoint, likewise.
-    pub fn failsafe_key(&self, mode: ControlMode) -> DeviceConfigurationKeyName {
-        match (mode, self.kind) {
-            (ControlMode::Pcc, _) => DeviceConfigurationKeyName::FailsafePccPowerSetpoint,
+    /// The `keyName` of a frame's failsafe setpoint on this machine.
+    pub fn failsafe_key_name(&self, frame: Frame) -> DeviceConfigurationKeyName {
+        match (frame, self.kind) {
+            (Frame::Pcc, _) => DeviceConfigurationKeyName::FailsafePccPowerSetpoint,
             (_, InverterKind::Battery) => DeviceConfigurationKeyName::FailsafeAcPowerSetpoint,
             (_, InverterKind::Hybrid) => DeviceConfigurationKeyName::FailsafeDcPowerSetpoint,
         }
     }
 
-    /// The `scopeType` of the setpoint the `power` mode writes ([COB-011], [COB-012]).
-    pub const fn power_scope(&self) -> ScopeType {
+    /// The `keyName`s of the greatest charge and discharge power on this machine.
+    pub fn maximum_key_names(&self) -> [DeviceConfigurationKeyName; 2] {
         match self.kind {
-            InverterKind::Battery => ScopeType::BatteryAcPower,
-            InverterKind::Hybrid => ScopeType::BatteryDcPower,
+            InverterKind::Battery => [
+                DeviceConfigurationKeyName::MaxAcChargePower,
+                DeviceConfigurationKeyName::MaxAcDischargePower,
+            ],
+            InverterKind::Hybrid => [
+                DeviceConfigurationKeyName::MaxDcChargePower,
+                DeviceConfigurationKeyName::MaxDcDischargePower,
+            ],
         }
     }
+
+    /// The `scopeType` of a frame's setpoint ([COB-011], [COB-012], [COB-021]).
+    pub const fn scope(&self, frame: Frame) -> ScopeType {
+        match (frame, self.kind) {
+            (Frame::Pcc, _) => ScopeType::PccPower,
+            (_, InverterKind::Battery) => ScopeType::BatteryAcPower,
+            (_, InverterKind::Hybrid) => ScopeType::BatteryDcPower,
+        }
+    }
+}
+
+/// The manager's setpoint for one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    write: SetpointWrite,
+    /// When its duration runs out.
+    expiry: Option<Duration>,
 }
 
 /// The Inverter actor of Control of Battery.
@@ -511,10 +700,8 @@ impl CobConfig {
 pub struct BatteryControl {
     config: CobConfig,
     state: CobState,
-    /// The manager's setpoint, once one has been accepted.
-    setpoint: Option<SetpointWrite>,
-    /// When the current setpoint's duration runs out.
-    setpoint_expiry: Option<Duration>,
+    /// The manager's setpoints, by [`Frame`].
+    setpoints: [Option<Held>; 2],
     last_heartbeat: Option<Duration>,
     entered_state_at: Duration,
     /// When a heartbeat arrived in a state waiting for a control-mode write to follow.
@@ -527,8 +714,7 @@ impl BatteryControl {
         Self {
             config,
             state: CobState::Init,
-            setpoint: None,
-            setpoint_expiry: None,
+            setpoints: [None; 2],
             last_heartbeat: None,
             entered_state_at: now,
             awaiting_mode_since: None,
@@ -545,30 +731,51 @@ impl BatteryControl {
         &self.config
     }
 
-    /// The manager's setpoint, if one has been accepted.
-    pub fn setpoint(&self) -> Option<SetpointWrite> {
-        self.setpoint
+    /// The Active Control Mode, as published ([COB-031]).
+    ///
+    /// Not the same as the [`state`](Self::state): in `Init` and `Failsafe` it is the mode
+    /// last in force, which says whose failsafe setpoint applies.
+    pub fn control_mode(&self) -> ControlMode {
+        self.config.control_mode
+    }
+
+    /// The manager's setpoint for a frame, if one has been accepted.
+    pub fn setpoint(&self, frame: Frame) -> Option<SetpointWrite> {
+        self.setpoints[frame as usize].map(|held| held.write)
     }
 
     /// What is actually driving the inverter right now.
     pub fn effective(&self) -> EffectiveControl {
-        match self.state {
-            CobState::Init | CobState::Failsafe => EffectiveControl::Failsafe(self.config.failsafe),
-            CobState::AutoControl | CobState::AutoUncontrolled => EffectiveControl::Autonomous,
-            CobState::PowerControl | CobState::PccControl => match self.setpoint {
-                // [COB-917]: a deactivated setpoint hands the inverter to its default,
-                // which is a number and not "do nothing".
-                Some(setpoint) if setpoint.is_active => EffectiveControl::Setpoint(setpoint.value),
-                _ => EffectiveControl::Default(self.config.default),
-            },
+        match (self.state, self.config.control_mode.frame()) {
+            // In `auto`, the grid connection's (§2.6.4.1).
+            (CobState::Init | CobState::Failsafe, frame) => {
+                EffectiveControl::Failsafe(self.config.frame(frame.unwrap_or(Frame::Pcc)).failsafe)
+            }
+            (CobState::PowerControl | CobState::PccControl, Some(frame)) => {
+                match self.setpoint(frame) {
+                    Some(setpoint) if setpoint.is_active => {
+                        EffectiveControl::Setpoint(setpoint.value)
+                    }
+                    // [COB-917]: a number, and not "do nothing".
+                    _ => EffectiveControl::Default(self.config.frame(frame).default),
+                }
+            }
+            _ => EffectiveControl::Autonomous,
         }
     }
 
-    /// Whether the setpoint is currently activated, which is what `setpointListData`
-    /// reports ([COB-009]).
-    pub fn is_setpoint_active(&self) -> bool {
-        matches!(self.state, CobState::PowerControl | CobState::PccControl)
-            && self.setpoint.is_some_and(|s| s.is_active)
+    /// The most the battery may charge and discharge at, both positive, while it follows the
+    /// grid connection. [`None`] in every other state, where neither applies (§2.1.2.2).
+    pub fn battery_maxima(&self) -> Option<(ScaledNumber, ScaledNumber)> {
+        (self.state == CobState::PccControl)
+            .then_some((self.config.max_charge, self.config.max_discharge))
+    }
+
+    /// Whether a frame's setpoint is activated, which is what `setpointListData` reports
+    /// ([COB-009]). It stays activated while another mode is in force.
+    pub fn is_setpoint_active(&self, frame: Frame) -> bool {
+        self.setpoint(frame)
+            .is_some_and(|setpoint| setpoint.is_active)
     }
 
     /// Records a heartbeat from the energy manager.
@@ -588,9 +795,11 @@ impl BatteryControl {
     /// Applies a write on the Active Control Mode ([COB-031]).
     ///
     /// `accepted` is the inverter's own answer to "can I run in this mode?", which only
-    /// the inverter can give. A mode it refuses moves it to `Auto Control` rather than
-    /// leaving it where it was ([COB-904/3], [COB-914/3]): the manager is present and the
-    /// inverter is deciding for itself, which is a different thing from either side of it.
+    /// the inverter can give. `auto` is refused whatever it says ([COB-030/3]).
+    ///
+    /// A refusal leaves the mode as it is ([COB-906]), except in `Init` and `Failsafe`: a
+    /// manager that has been heard from ends those either way, and the inverter then runs its
+    /// own logic with the manager present ([COB-904/3], [COB-914/3]).
     pub fn on_control_mode(
         &mut self,
         mode: ControlMode,
@@ -599,79 +808,100 @@ impl BatteryControl {
     ) -> WriteOutcome {
         self.handle_timeout(now);
 
-        if self.needs_recent_heartbeat() && !self.heartbeat_is_recent(now) {
+        if !self.state.is_established() && !self.heartbeat_is_recent(now) {
             return WriteOutcome::Rejected(NackReason::NoRecentHeartbeat);
         }
         self.awaiting_mode_since = None;
 
-        if !accepted {
+        let refusal = match mode.frame() {
+            None => NackReason::AutoNotPermitted,
+            Some(_) if !accepted => NackReason::CannotApply,
+            Some(frame) => {
+                self.take_control(frame, now);
+                return WriteOutcome::Accepted;
+            }
+        };
+        if matches!(self.state, CobState::Init | CobState::Failsafe) {
             self.enter(CobState::AutoControl, now);
-            return WriteOutcome::Rejected(NackReason::CannotApply);
         }
-
-        match mode {
-            ControlMode::Power => self.enter(CobState::PowerControl, now),
-            ControlMode::Pcc => self.enter(CobState::PccControl, now),
-            ControlMode::Auto => self.enter(CobState::AutoControl, now),
-        }
-        WriteOutcome::Accepted
+        WriteOutcome::Rejected(refusal)
     }
 
     /// The inverter deciding for itself, while the manager is still there ([COB-910/1]).
     ///
-    /// Transitions 6 and 9. Does nothing outside the two controlled states, where there is
-    /// no control to hand back.
+    /// Does nothing, and returns `false`, outside the two controlled states.
     pub fn go_autonomous(&mut self, now: Duration) -> bool {
-        if !matches!(self.state, CobState::PowerControl | CobState::PccControl) {
-            return false;
+        let controlled = matches!(self.state, CobState::PowerControl | CobState::PccControl);
+        if controlled {
+            self.enter(CobState::AutoControl, now);
         }
-        self.enter(CobState::AutoControl, now);
-        true
+        controlled
     }
 
-    /// Applies a write on the control-mode setpoint ([COB-011], [COB-012], [COB-021]).
+    /// The inverter handing itself back to the manager ([COB-910/2]).
+    ///
+    /// What it SHOULD do once its reason for [`go_autonomous`](Self::go_autonomous) has
+    /// passed. Does nothing, and returns `false`, outside `Auto Control`.
+    pub fn resume(&mut self, frame: Frame, now: Duration) -> bool {
+        let autonomous = self.state == CobState::AutoControl;
+        if autonomous {
+            self.take_control(frame, now);
+        }
+        autonomous
+    }
+
+    fn take_control(&mut self, frame: Frame, now: Duration) {
+        self.enter(
+            match frame {
+                Frame::Power => CobState::PowerControl,
+                Frame::Pcc => CobState::PccControl,
+            },
+            now,
+        );
+    }
+
+    /// Applies a write on a frame's setpoint ([COB-011], [COB-012], [COB-021]).
     ///
     /// `accepted` is the inverter's own answer. A refusal leaves the old setpoint standing
-    /// ([COB-003/1]) and does not move the state machine — unlike a refused *control mode*,
-    /// which does.
+    /// ([COB-003/1]). The setpoint of a frame that is not in force is stored, and applies
+    /// once it is (§2.3).
     pub fn on_setpoint(
         &mut self,
+        frame: Frame,
         write: &SetpointWrite,
         accepted: bool,
         now: Duration,
     ) -> WriteOutcome {
         self.handle_timeout(now);
-
-        if !matches!(self.state, CobState::PowerControl | CobState::PccControl) {
-            return WriteOutcome::Rejected(NackReason::ModeNotEstablished);
+        if let Err(refusal) = self.evaluable(&write.value) {
+            return WriteOutcome::Rejected(refusal);
         }
-        if !is_quantity(&write.value) {
-            return WriteOutcome::Rejected(NackReason::NotFinite);
+        // Table 35: a deactivated setpoint's value is ignored.
+        if write.is_active && !self.config.frame(frame).bounds.contain(&write.value) {
+            return WriteOutcome::Rejected(NackReason::OutOfBounds);
         }
         if !accepted {
             return WriteOutcome::Rejected(NackReason::CannotApply);
         }
 
-        self.setpoint = Some(SetpointWrite {
-            value: write.value.canonical(),
-            ..*write
+        self.setpoints[frame as usize] = Some(Held {
+            write: SetpointWrite {
+                value: write.value.canonical(),
+                is_active: write.is_active && write.duration != Some(Duration::ZERO),
+                ..*write
+            },
+            // [COB-005/1]: the duration starts running on receipt, whether or not the
+            // setpoint is activated.
+            expiry: write.duration.map(|duration| now.saturating_add(duration)),
         });
-        // [COB-005/1]: the duration starts running on receipt, whether or not the setpoint
-        // is activated.
-        self.setpoint_expiry = write.duration.map(|d| now + d);
-        if write.duration == Some(Duration::ZERO)
-            && let Some(setpoint) = self.setpoint.as_mut()
-        {
-            setpoint.is_active = false;
-        }
         WriteOutcome::Accepted
     }
 
     /// Applies a write on the Failsafe Duration Minimum ([COB-044]).
     pub fn on_failsafe_duration(&mut self, duration: Duration, now: Duration) -> WriteOutcome {
         self.handle_timeout(now);
-        if self.needs_recent_heartbeat() && !self.heartbeat_is_recent(now) {
-            return WriteOutcome::Rejected(NackReason::NoRecentHeartbeat);
+        if !self.state.is_established() {
+            return WriteOutcome::Rejected(NackReason::ModeNotEstablished);
         }
         if !FAILSAFE_DURATION_RANGE.contains(&duration) {
             return WriteOutcome::Rejected(NackReason::DurationOutOfRange);
@@ -680,43 +910,79 @@ impl BatteryControl {
         WriteOutcome::Accepted
     }
 
-    /// Applies a write on the failsafe setpoint ([COB-041] to [COB-043]), exactly as
+    /// Applies a write on a frame's failsafe setpoint ([COB-041] to [COB-043]), exactly as
     /// written — read it with [`read_configured_power`].
-    pub fn on_failsafe_setpoint(&mut self, value: ScaledNumber, now: Duration) -> WriteOutcome {
+    pub fn on_failsafe_setpoint(
+        &mut self,
+        frame: Frame,
+        value: ScaledNumber,
+        now: Duration,
+    ) -> WriteOutcome {
         self.handle_timeout(now);
-        if self.needs_recent_heartbeat() && !self.heartbeat_is_recent(now) {
-            return WriteOutcome::Rejected(NackReason::NoRecentHeartbeat);
+        if let Err(refusal) = self.evaluable(&value) {
+            return WriteOutcome::Rejected(refusal);
         }
-        if !is_quantity(&value) {
-            return WriteOutcome::Rejected(NackReason::NotFinite);
-        }
-        self.config.failsafe = value.canonical();
+        self.config.frame_mut(frame).failsafe = value.canonical();
         WriteOutcome::Accepted
+    }
+
+    /// Applies a write on the greatest charge power ([COB-022], [COB-024]).
+    pub fn on_max_charge(&mut self, value: ScaledNumber, now: Duration) -> WriteOutcome {
+        self.on_maximum(value, now, |config| &mut config.max_charge)
+    }
+
+    /// Applies a write on the greatest discharge power ([COB-023], [COB-025]).
+    pub fn on_max_discharge(&mut self, value: ScaledNumber, now: Duration) -> WriteOutcome {
+        self.on_maximum(value, now, |config| &mut config.max_discharge)
+    }
+
+    fn on_maximum(
+        &mut self,
+        value: ScaledNumber,
+        now: Duration,
+        field: impl Fn(&mut CobConfig) -> &mut ScaledNumber,
+    ) -> WriteOutcome {
+        self.handle_timeout(now);
+        if let Err(refusal) = self.evaluable(&value) {
+            return WriteOutcome::Rejected(refusal);
+        }
+        if value.to_f64().is_none_or(|watts| watts < 0.0) {
+            return WriteOutcome::Rejected(NackReason::OutOfBounds);
+        }
+        *field(&mut self.config) = value.canonical();
+        WriteOutcome::Accepted
+    }
+
+    /// Whether a write of a power is evaluated at all, in this state and with this value.
+    fn evaluable(&self, value: &ScaledNumber) -> Result<(), NackReason> {
+        if !self.state.is_established() {
+            Err(NackReason::ModeNotEstablished)
+        } else if !is_quantity(value) {
+            Err(NackReason::NotFinite)
+        } else {
+            Ok(())
+        }
     }
 
     /// Advances the timers.
     pub fn handle_timeout(&mut self, now: Duration) {
         // [COB-913]: no heartbeat for 120 seconds, from any controlled state.
-        if matches!(
-            self.state,
-            CobState::PowerControl | CobState::PccControl | CobState::AutoControl
-        ) && now.saturating_sub(self.last_heartbeat.unwrap_or(self.entered_state_at))
-            >= HEARTBEAT_TIMEOUT
+        if self.state.is_established()
+            && now.saturating_sub(self.last_heartbeat.unwrap_or(self.entered_state_at))
+                >= HEARTBEAT_TIMEOUT
         {
             // [COB-009/2]: every control-mode setpoint is deactivated on the way in.
-            self.setpoint = None;
-            self.setpoint_expiry = None;
+            self.setpoints = [None; 2];
             self.enter(CobState::Failsafe, now);
             return;
         }
 
         // [COB-006/1]: an expired duration deactivates the setpoint. The state does not
         // change — the manager is still in control, and the default applies.
-        if let Some(expiry) = self.setpoint_expiry
-            && now >= expiry
-            && let Some(setpoint) = self.setpoint.as_mut()
-        {
-            setpoint.is_active = false;
+        for held in self.setpoints.iter_mut().flatten() {
+            if held.expiry.is_some_and(|expiry| now >= expiry) {
+                held.write.is_active = false;
+            }
         }
 
         match self.state {
@@ -757,10 +1023,10 @@ impl BatteryControl {
         match self.state {
             CobState::PowerControl | CobState::PccControl | CobState::AutoControl => {
                 consider(self.last_heartbeat.unwrap_or(self.entered_state_at) + HEARTBEAT_TIMEOUT);
-                if let Some(expiry) = self.setpoint_expiry
-                    && self.setpoint.is_some_and(|s| s.is_active)
-                {
-                    consider(expiry);
+                for held in self.setpoints.iter().flatten() {
+                    if let Some(expiry) = held.expiry.filter(|_| held.write.is_active) {
+                        consider(expiry);
+                    }
                 }
             }
             CobState::Init => consider(self.entered_state_at + SETTLE_TIMEOUT),
@@ -775,14 +1041,6 @@ impl BatteryControl {
         next
     }
 
-    /// True in the states where a control-mode write needs a fresh heartbeat behind it.
-    fn needs_recent_heartbeat(&self) -> bool {
-        matches!(
-            self.state,
-            CobState::Init | CobState::Failsafe | CobState::AutoUncontrolled
-        )
-    }
-
     fn heartbeat_is_recent(&self, now: Duration) -> bool {
         self.last_heartbeat
             .is_some_and(|hb| now.saturating_sub(hb) < WRITE_WINDOW)
@@ -793,6 +1051,13 @@ impl BatteryControl {
             return;
         }
         self.state = state;
+        // `Init` and `Failsafe` keep the mode, which selects their failsafe setpoint.
+        self.config.control_mode = match state {
+            CobState::PowerControl => ControlMode::Power,
+            CobState::PccControl => ControlMode::Pcc,
+            CobState::AutoControl | CobState::AutoUncontrolled => ControlMode::Auto,
+            CobState::Init | CobState::Failsafe => self.config.control_mode,
+        };
         self.entered_state_at = now;
         self.awaiting_mode_since = None;
     }
@@ -804,6 +1069,20 @@ impl crate::usecases::signals::Signals for BatteryControl {
         use crate::usecases::signals::{Signal, SignalSet, SignalValue};
         use alloc::borrow::Cow;
 
+        let watts = |name, value: Option<ScaledNumber>| {
+            Signal::new(
+                name,
+                SignalValue::number(value.and_then(|watts| watts.to_f64())),
+            )
+            .in_unit("W")
+        };
+        let setpoint = |frame| {
+            self.setpoint(frame)
+                .filter(|setpoint| setpoint.is_active)
+                .map(|setpoint| setpoint.value)
+        };
+        let failsafe = |frame| Some(self.config.frame(frame).failsafe);
+
         SignalSet::new()
             .with(Signal::new(
                 "cob:state",
@@ -811,40 +1090,13 @@ impl crate::usecases::signals::Signals for BatteryControl {
             ))
             .with(Signal::new(
                 "cob:controlMode",
-                match self.state.control_mode() {
-                    Some(mode) => SignalValue::Text(Cow::Borrowed(mode.as_str())),
-                    None => SignalValue::Absent,
-                },
+                SignalValue::Text(Cow::Borrowed(self.control_mode().as_str())),
             ))
-            .with(
-                Signal::new(
-                    "cob:setpoint",
-                    SignalValue::number(
-                        self.setpoint
-                            .filter(|s| s.is_active)
-                            .and_then(|s| s.value.to_f64()),
-                    ),
-                )
-                .in_unit("W"),
-            )
-            .with(Signal::new(
-                "cob:isActive",
-                SignalValue::Bool(self.is_setpoint_active()),
-            ))
-            .with(
-                Signal::new(
-                    "cob:effective",
-                    SignalValue::number(self.effective().watts()),
-                )
-                .in_unit("W"),
-            )
-            .with(
-                Signal::new(
-                    "cob:failsafeSetpoint",
-                    SignalValue::number(self.config.failsafe.to_f64()),
-                )
-                .in_unit("W"),
-            )
+            .with(watts("cob:effective", self.effective().scaled()))
+            .with(watts("cob:powerSetpoint", setpoint(Frame::Power)))
+            .with(watts("cob:pccSetpoint", setpoint(Frame::Pcc)))
+            .with(watts("cob:powerFailsafe", failsafe(Frame::Power)))
+            .with(watts("cob:pccFailsafe", failsafe(Frame::Pcc)))
             .with(Signal::new(
                 "cob:failsafeDuration",
                 SignalValue::Seconds(self.config.failsafe_duration.as_secs_f64()),
@@ -874,7 +1126,7 @@ pub fn setpoint_feature(address: u32) -> LocalFeature {
         .with_function(Function::SetpointListData, Operations::read_write())
 }
 
-/// Builds the `DeviceConfiguration` feature scenarios 3 and 4 are served from.
+/// Builds the `DeviceConfiguration` feature scenarios 2, 3 and 4 are served from.
 pub fn device_configuration_feature(address: u32) -> LocalFeature {
     LocalFeature::new(address, FeatureType::DeviceConfiguration, Role::Server)
         .with_deferred_writes()
@@ -889,51 +1141,84 @@ pub fn device_configuration_feature(address: u32) -> LocalFeature {
 }
 
 /// Builds the `DeviceDiagnosis` feature that carries the heartbeat (scenario 5).
+///
+/// Both actors serve one: the inverter beats for the manager as well ([COB-052]). Drive it
+/// with a [`HeartbeatProducer`](crate::spine::HeartbeatProducer) of
+/// [`HEARTBEAT_PERIOD`].
 pub fn device_diagnosis_feature(address: u32) -> LocalFeature {
     LocalFeature::new(address, FeatureType::DeviceDiagnosis, Role::Server)
         .with_function(Function::DeviceDiagnosisHeartbeatData, Operations::read())
 }
 
-/// The setpoint description an inverter publishes for a control mode.
-pub fn setpoint_description(config: &CobConfig, mode: ControlMode) -> CmdData {
-    let scope = match mode {
-        ControlMode::Pcc => ScopeType::PccPower,
-        _ => config.power_scope(),
-    };
+/// The descriptions of both setpoints (Table 33).
+pub fn setpoint_descriptions(config: &CobConfig) -> CmdData {
     CmdData::SetpointDescriptionListData(SetpointDescriptionListData {
-        setpoint_description_data: Some(vec![SetpointDescriptionData {
-            setpoint_id: Some(SETPOINT_ID),
-            setpoint_type: Some(SetpointType::ValueAbsolute),
-            unit: Some(UnitOfMeasurement::W),
-            scope_type: Some(scope),
-            ..Default::default()
-        }]),
+        setpoint_description_data: Some(
+            Frame::ALL
+                .iter()
+                .map(|frame| SetpointDescriptionData {
+                    setpoint_id: Some(frame.setpoint_id()),
+                    setpoint_type: Some(SetpointType::ValueAbsolute),
+                    unit: Some(UnitOfMeasurement::W),
+                    scope_type: Some(config.scope(*frame)),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
     })
 }
 
-/// The current setpoint, as `setpointListData`.
+/// What both setpoints may be (Table 34).
+pub fn setpoint_constraints(config: &CobConfig) -> CmdData {
+    CmdData::SetpointConstraintsListData(SetpointConstraintsListData {
+        setpoint_constraints_data: Some(
+            Frame::ALL
+                .iter()
+                .map(|frame| {
+                    let bounds = config.frame(*frame).bounds;
+                    SetpointConstraintsData {
+                        setpoint_id: Some(frame.setpoint_id()),
+                        setpoint_range_min: Some(bounds.min),
+                        setpoint_range_max: Some(bounds.max),
+                        setpoint_step_size: bounds.step,
+                    }
+                })
+                .collect(),
+        ),
+    })
+}
+
+/// Both setpoints, as `setpointListData` (Table 35).
 pub fn setpoint_data(control: &BatteryControl) -> CmdData {
     CmdData::SetpointListData(SetpointListData {
-        setpoint_data: Some(vec![SetpointData {
-            setpoint_id: Some(SETPOINT_ID),
-            is_setpoint_changeable: Some(true),
-            is_setpoint_active: Some(control.is_setpoint_active()),
-            value: Some(
-                control
-                    .setpoint()
-                    .map_or(ScaledNumber::whole(0), |s| s.value),
-            ),
-            ..Default::default()
-        }]),
+        setpoint_data: Some(
+            Frame::ALL
+                .iter()
+                .map(|frame| SetpointData {
+                    setpoint_id: Some(frame.setpoint_id()),
+                    is_setpoint_changeable: Some(true),
+                    is_setpoint_active: Some(control.is_setpoint_active(*frame)),
+                    value: Some(
+                        control
+                            .setpoint(*frame)
+                            .map_or(ScaledNumber::whole(0), |setpoint| setpoint.value),
+                    ),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
     })
 }
 
-/// Reads a `setpointListData` payload as a setpoint change.
+/// Reads one setpoint out of a `setpointListData` payload.
+///
+/// `id` is the identifier on the device the payload belongs to: [`Frame::setpoint_id`] on an
+/// inverter built with this crate. An inverter asks for each frame its write names.
 ///
 /// **Give this the resolved state, not a partial update** — the same rule as everywhere
 /// else in this crate: an absent `isSetpointActive` reads as *not active*, which is right
 /// for a complete value and wrong for a fragment.
-pub fn read_setpoint_write(data: &CmdData) -> Option<SetpointWrite> {
+pub fn read_setpoint_write(data: &CmdData, id: SetpointId) -> Option<SetpointWrite> {
     let CmdData::SetpointListData(list) = data else {
         return None;
     };
@@ -941,7 +1226,7 @@ pub fn read_setpoint_write(data: &CmdData) -> Option<SetpointWrite> {
         .setpoint_data
         .as_ref()?
         .iter()
-        .find(|e| e.setpoint_id == Some(SETPOINT_ID))?;
+        .find(|e| e.setpoint_id == Some(id))?;
 
     // Exactly as written: a value that is not a representable number is a broken write
     // (NACK), never a substituted zero. Only an absent value — a deactivation carries
@@ -972,9 +1257,12 @@ pub fn read_setpoint_write(data: &CmdData) -> Option<SetpointWrite> {
 ///
 /// The CEM side of [`read_setpoint_write`], and its inverse: whatever goes in comes out of
 /// the inverter's reader unchanged. `id` is the **inverter's** `setpointId`, resolved from
-/// its `setpointDescriptionListData`; it is [`SETPOINT_ID`] only when the inverter numbers
-/// its setpoints the way this crate does. The duration goes out as a relative `endTime`
-/// ([COB-005/1]).
+/// its `setpointDescriptionListData`; it is [`Frame::setpoint_id`] only when the inverter
+/// numbers its setpoints the way this crate does. The duration goes out as a relative
+/// `endTime` ([COB-005/1]).
+///
+/// Send it with [`write_entries`](crate::usecases::write_entries), which leaves the other
+/// setpoint standing on an inverter that takes full writes only.
 ///
 /// ```
 /// use core::time::Duration;
@@ -982,8 +1270,8 @@ pub fn read_setpoint_write(data: &CmdData) -> Option<SetpointWrite> {
 /// use eebus::usecases::cob::{self, SetpointWrite};
 ///
 /// let write = SetpointWrite::active_for(ScaledNumber::whole(-3_000), Duration::from_secs(900));
-/// let payload = cob::setpoint_write_data(&write, cob::SETPOINT_ID);
-/// assert_eq!(cob::read_setpoint_write(&payload), Some(write));
+/// let payload = cob::setpoint_write_data(&write, cob::POWER_SETPOINT_ID);
+/// assert_eq!(cob::read_setpoint_write(&payload, cob::POWER_SETPOINT_ID), Some(write));
 /// ```
 pub fn setpoint_write_data(write: &SetpointWrite, id: SetpointId) -> CmdData {
     CmdData::SetpointListData(SetpointListData {
@@ -1000,83 +1288,99 @@ pub fn setpoint_write_data(write: &SetpointWrite, id: SetpointId) -> CmdData {
     })
 }
 
-/// The configuration keys of scenarios 3 and 4.
-pub fn configuration_descriptions(config: &CobConfig, mode: ControlMode) -> CmdData {
+/// The configuration keys of scenarios 2, 3 and 4 (Table 36).
+pub fn configuration_descriptions(config: &CobConfig) -> CmdData {
+    use DeviceConfigurationKeyValueType::{Duration, ScaledNumber, String};
+    let [max_charge, max_discharge] = config.maximum_key_names();
     CmdData::DeviceConfigurationKeyValueDescriptionListData(
         DeviceConfigurationKeyValueDescriptionListData {
-            device_configuration_key_value_description_data: Some(vec![
-                DeviceConfigurationKeyValueDescriptionData {
-                    key_id: Some(CONTROL_MODE_KEY),
-                    key_name: Some(CONTROL_MODE_KEY_NAME),
-                    value_type: Some(DeviceConfigurationKeyValueType::String),
-                    ..Default::default()
-                },
-                DeviceConfigurationKeyValueDescriptionData {
-                    key_id: Some(DEFAULT_KEY),
-                    key_name: Some(config.default_key(mode)),
-                    value_type: Some(DeviceConfigurationKeyValueType::ScaledNumber),
-                    unit: Some(UnitOfMeasurement::W),
-                    ..Default::default()
-                },
-                DeviceConfigurationKeyValueDescriptionData {
-                    key_id: Some(FAILSAFE_KEY),
-                    key_name: Some(config.failsafe_key(mode)),
-                    value_type: Some(DeviceConfigurationKeyValueType::ScaledNumber),
-                    unit: Some(UnitOfMeasurement::W),
-                    ..Default::default()
-                },
-                DeviceConfigurationKeyValueDescriptionData {
-                    key_id: Some(FAILSAFE_DURATION_KEY),
-                    key_name: Some(DeviceConfigurationKeyName::FailsafeDurationMinimum),
-                    value_type: Some(DeviceConfigurationKeyValueType::Duration),
-                    ..Default::default()
-                },
-            ]),
+            device_configuration_key_value_description_data: Some(
+                [
+                    (CONTROL_MODE_KEY, CONTROL_MODE_KEY_NAME, String),
+                    (
+                        DEFAULT_POWER_KEY,
+                        config.default_key_name(Frame::Power),
+                        ScaledNumber,
+                    ),
+                    (
+                        DEFAULT_PCC_KEY,
+                        config.default_key_name(Frame::Pcc),
+                        ScaledNumber,
+                    ),
+                    (
+                        FAILSAFE_POWER_KEY,
+                        config.failsafe_key_name(Frame::Power),
+                        ScaledNumber,
+                    ),
+                    (
+                        FAILSAFE_PCC_KEY,
+                        config.failsafe_key_name(Frame::Pcc),
+                        ScaledNumber,
+                    ),
+                    (
+                        FAILSAFE_DURATION_KEY,
+                        DeviceConfigurationKeyName::FailsafeDurationMinimum,
+                        Duration,
+                    ),
+                    (MAX_CHARGE_KEY, max_charge, ScaledNumber),
+                    (MAX_DISCHARGE_KEY, max_discharge, ScaledNumber),
+                ]
+                .into_iter()
+                .map(
+                    |(key, name, value_type)| DeviceConfigurationKeyValueDescriptionData {
+                        key_id: Some(key),
+                        key_name: Some(name),
+                        unit: (value_type == ScaledNumber).then_some(UnitOfMeasurement::W),
+                        value_type: Some(value_type),
+                        ..Default::default()
+                    },
+                )
+                .collect(),
+            ),
         },
     )
 }
 
-/// The current configuration values.
+/// The current configuration values (Table 37).
+///
+/// The defaults are the one thing a manager may not change ([COB-030/2]).
 pub fn configuration_values(control: &BatteryControl) -> CmdData {
     let config = control.config();
-    let mode = control.state().control_mode().unwrap_or(ControlMode::Auto);
+    let watts = |value| DeviceConfigurationKeyValueValue {
+        scaled_number: Some(value),
+        ..Default::default()
+    };
+    let mode = DeviceConfigurationKeyValueValue {
+        string: Some(control.control_mode().as_str().into()),
+        ..Default::default()
+    };
+    let duration = DeviceConfigurationKeyValueValue {
+        duration: Some(crate::model::format_iso8601_duration(
+            config.failsafe_duration,
+        )),
+        ..Default::default()
+    };
+    let [power, pcc] = &config.frames;
     CmdData::DeviceConfigurationKeyValueListData(DeviceConfigurationKeyValueListData {
-        device_configuration_key_value_data: Some(vec![
-            DeviceConfigurationKeyValueData {
-                key_id: Some(CONTROL_MODE_KEY),
-                value: Some(DeviceConfigurationKeyValueValue {
-                    string: Some(mode.as_str().into()),
-                    ..Default::default()
-                }),
-                is_value_changeable: Some(true),
-            },
-            DeviceConfigurationKeyValueData {
-                key_id: Some(DEFAULT_KEY),
-                value: Some(DeviceConfigurationKeyValueValue {
-                    scaled_number: Some(config.default),
-                    ..Default::default()
-                }),
-                is_value_changeable: Some(true),
-            },
-            DeviceConfigurationKeyValueData {
-                key_id: Some(FAILSAFE_KEY),
-                value: Some(DeviceConfigurationKeyValueValue {
-                    scaled_number: Some(config.failsafe),
-                    ..Default::default()
-                }),
-                is_value_changeable: Some(true),
-            },
-            DeviceConfigurationKeyValueData {
-                key_id: Some(FAILSAFE_DURATION_KEY),
-                value: Some(DeviceConfigurationKeyValueValue {
-                    duration: Some(crate::model::format_iso8601_duration(
-                        config.failsafe_duration,
-                    )),
-                    ..Default::default()
-                }),
-                is_value_changeable: Some(true),
-            },
-        ]),
+        device_configuration_key_value_data: Some(
+            [
+                (CONTROL_MODE_KEY, mode, true),
+                (DEFAULT_POWER_KEY, watts(power.default), false),
+                (DEFAULT_PCC_KEY, watts(pcc.default), false),
+                (FAILSAFE_POWER_KEY, watts(power.failsafe), true),
+                (FAILSAFE_PCC_KEY, watts(pcc.failsafe), true),
+                (FAILSAFE_DURATION_KEY, duration, true),
+                (MAX_CHARGE_KEY, watts(config.max_charge), true),
+                (MAX_DISCHARGE_KEY, watts(config.max_discharge), true),
+            ]
+            .into_iter()
+            .map(|(key, value, changeable)| DeviceConfigurationKeyValueData {
+                key_id: Some(key),
+                value: Some(value),
+                is_value_changeable: Some(changeable),
+            })
+            .collect(),
+        ),
     })
 }
 
@@ -1099,10 +1403,11 @@ pub fn read_control_mode(data: &CmdData, key: DeviceConfigurationKeyId) -> Optio
         .and_then(|value| ControlMode::read(value.as_str()))
 }
 
-/// Reads a power configuration value — the default or failsafe setpoint — exactly.
+/// Reads a power configuration value — a default, a failsafe setpoint or a maximum —
+/// exactly.
 ///
-/// `key` is the identifier on the device the payload came from: [`DEFAULT_KEY`] or
-/// [`FAILSAFE_KEY`] on an inverter built with this crate, a resolved `keyId` otherwise.
+/// `key` is the identifier on the device the payload came from: [`Frame::failsafe_key`] and
+/// its siblings on an inverter built with this crate, a resolved `keyId` otherwise.
 /// [`None`] when the key is absent or its value is not a representable number, which the
 /// inverter answers with a NACK rather than a substituted zero.
 pub fn read_configured_power(
@@ -1122,11 +1427,12 @@ pub fn read_configured_power(
         .map(ScaledNumber::canonical)
 }
 
-/// A default- or failsafe-setpoint write an energy manager sends, the inverse of
+/// A write of a failsafe setpoint or a maximum that an energy manager sends, the inverse of
 /// [`read_configured_power`].
 ///
 /// `key` is the **inverter's** `keyId`, resolved from its descriptions with
-/// [`CobConfig::default_key`] or [`CobConfig::failsafe_key`] as the `keyName`.
+/// [`CobConfig::failsafe_key_name`] or [`CobConfig::maximum_key_names`]. An inverter refuses
+/// a write to its defaults ([COB-030/2]).
 pub fn configured_power_payload(value: ScaledNumber, key: DeviceConfigurationKeyId) -> CmdData {
     CmdData::DeviceConfigurationKeyValueListData(DeviceConfigurationKeyValueListData {
         device_configuration_key_value_data: Some(vec![DeviceConfigurationKeyValueData {
@@ -1166,31 +1472,55 @@ pub fn control_mode_payload(mode: ControlMode, key: DeviceConfigurationKeyId) ->
 const INVERTER_ENTITIES: &[EntityType] = &[EntityType::Inverter];
 const CEM_ENTITIES: &[EntityType] = &[EntityType::CEM];
 
-const SERVER_SETPOINTS: &[FunctionUse] = &[
+// Scenario 2 is scenario 1's functions and the charge and discharge maxima, which are
+// configuration keys.
+const SERVER_PCC: &[FunctionUse] = &[
     FunctionUse::server(FeatureType::Setpoint, Function::SetpointDescriptionListData),
     FunctionUse::server(FeatureType::Setpoint, Function::SetpointConstraintsListData),
     FunctionUse::server_writeable(FeatureType::Setpoint, Function::SetpointListData),
+    FunctionUse::server(
+        FeatureType::DeviceConfiguration,
+        Function::DeviceConfigurationKeyValueDescriptionListData,
+    ),
+    FunctionUse::server_writeable(
+        FeatureType::DeviceConfiguration,
+        Function::DeviceConfigurationKeyValueListData,
+    ),
 ];
 
-const CLIENT_SETPOINTS: &[FunctionUse] = &[
+const SERVER_SETPOINTS: &[FunctionUse] = SERVER_PCC.split_at(3).0;
+
+const CLIENT_PCC: &[FunctionUse] = &[
     FunctionUse::client(FeatureType::Setpoint, Function::SetpointDescriptionListData),
     FunctionUse::client(FeatureType::Setpoint, Function::SetpointConstraintsListData),
     FunctionUse::client_writes(FeatureType::Setpoint, Function::SetpointListData),
+    FunctionUse::client(
+        FeatureType::DeviceConfiguration,
+        Function::DeviceConfigurationKeyValueDescriptionListData,
+    ),
+    FunctionUse::client_writes(
+        FeatureType::DeviceConfiguration,
+        Function::DeviceConfigurationKeyValueListData,
+    ),
 ];
+
+const CLIENT_SETPOINTS: &[FunctionUse] = CLIENT_PCC.split_at(3).0;
 
 // [COB-008]: the heartbeat is the one function here that arrives on a clock, so it is
 // the one whose silence is a fact rather than a value that has not changed.
-const SERVER_HEARTBEAT: &[FunctionUse] = &[FunctionUse::client(
-    FeatureType::DeviceDiagnosis,
-    Function::DeviceDiagnosisHeartbeatData,
-)
-.periodic(HEARTBEAT_PERIOD)];
-
-const CLIENT_HEARTBEAT: &[FunctionUse] = &[FunctionUse::server(
-    FeatureType::DeviceDiagnosis,
-    Function::DeviceDiagnosisHeartbeatData,
-)
-.periodic(HEARTBEAT_PERIOD)];
+// Both actors send one ([COB-051], [COB-052]) and both read the other's.
+const HEARTBEAT: &[FunctionUse] = &[
+    FunctionUse::server(
+        FeatureType::DeviceDiagnosis,
+        Function::DeviceDiagnosisHeartbeatData,
+    )
+    .periodic(HEARTBEAT_PERIOD),
+    FunctionUse::client(
+        FeatureType::DeviceDiagnosis,
+        Function::DeviceDiagnosisHeartbeatData,
+    )
+    .periodic(HEARTBEAT_PERIOD),
+];
 
 const NAMES: [&str; 5] = [
     "Control mode \"Power\"",
@@ -1220,7 +1550,7 @@ pub static INVERTER: UseCaseDescriptor = UseCaseDescriptor {
             number: 2,
             name: NAMES[1],
             support: Support::Mandatory,
-            functions: SERVER_SETPOINTS,
+            functions: SERVER_PCC,
         },
         Scenario {
             number: 3,
@@ -1238,7 +1568,7 @@ pub static INVERTER: UseCaseDescriptor = UseCaseDescriptor {
             number: 5,
             name: NAMES[4],
             support: Support::Mandatory,
-            functions: SERVER_HEARTBEAT,
+            functions: HEARTBEAT,
         },
     ],
 };
@@ -1263,7 +1593,7 @@ pub static CEM: UseCaseDescriptor = UseCaseDescriptor {
             number: 2,
             name: NAMES[1],
             support: Support::Mandatory,
-            functions: CLIENT_SETPOINTS,
+            functions: CLIENT_PCC,
         },
         Scenario {
             number: 3,
@@ -1281,7 +1611,7 @@ pub static CEM: UseCaseDescriptor = UseCaseDescriptor {
             number: 5,
             name: NAMES[4],
             support: Support::Mandatory,
-            functions: CLIENT_HEARTBEAT,
+            functions: HEARTBEAT,
         },
     ],
 };
@@ -1295,11 +1625,21 @@ mod tests {
         Duration::from_secs(n)
     }
 
+    fn config(kind: InverterKind) -> CobConfig {
+        CobConfig::new(
+            kind,
+            secs(2 * 3_600),
+            Bounds::new(-5_000, 5_000),
+            Bounds::new(-15_000, 15_000),
+        )
+    }
+
     fn hybrid() -> BatteryControl {
         BatteryControl::new(
-            CobConfig::new(InverterKind::Hybrid, secs(2 * 3_600))
-                .with_failsafe(0.0)
-                .with_default(-500.0),
+            config(InverterKind::Hybrid)
+                .with_default(Frame::Power, -500.0)
+                .with_default(Frame::Pcc, 100.0)
+                .with_failsafe(Frame::Power, 200.0),
             Duration::ZERO,
         )
     }
@@ -1315,7 +1655,7 @@ mod tests {
         let with_end_time = |end_time: &str| {
             CmdData::SetpointListData(SetpointListData {
                 setpoint_data: Some(alloc::vec![SetpointData {
-                    setpoint_id: Some(SETPOINT_ID),
+                    setpoint_id: Some(POWER_SETPOINT_ID),
                     is_setpoint_active: Some(true),
                     value: ScaledNumber::from_f64(-2_000.0, 3),
                     time_period: Some(crate::model::TimePeriod {
@@ -1329,13 +1669,13 @@ mod tests {
 
         for unreadable in ["2026-09-05T10:00:00Z", "", "P1M"] {
             assert_eq!(
-                read_setpoint_write(&with_end_time(unreadable)),
+                read_setpoint_write(&with_end_time(unreadable), POWER_SETPOINT_ID),
                 None,
                 "{unreadable:?} is not a relative time"
             );
         }
         assert_eq!(
-            read_setpoint_write(&with_end_time("PT2H"))
+            read_setpoint_write(&with_end_time("PT2H"), POWER_SETPOINT_ID)
                 .expect("a well-formed write")
                 .duration,
             Some(secs(7_200)),
@@ -1350,9 +1690,11 @@ mod tests {
         assert_eq!(inverter.state(), CobState::Init);
         assert_eq!(
             inverter.effective(),
-            EffectiveControl::Failsafe(ScaledNumber::whole(0))
+            EffectiveControl::Failsafe(ScaledNumber::whole(0)),
+            "[COB-903]: the grid connection's, not the battery's 200 W"
         );
-        assert!(!inverter.is_setpoint_active());
+        assert_eq!(inverter.control_mode(), ControlMode::Pcc);
+        assert!(!inverter.is_setpoint_active(Frame::Power));
     }
 
     /// Transitions 1, 2 and 3, and the rule underneath them: a heartbeat opens the window
@@ -1383,7 +1725,7 @@ mod tests {
         );
         assert_eq!(inverter.state(), CobState::PowerControl);
 
-        // Transition 3: a mode the inverter refuses moves it to Auto Control, not back.
+        // Transition 3: refusing the first mode ends `Init` all the same.
         let mut refuses = hybrid();
         refuses.on_heartbeat(secs(10));
         assert_eq!(
@@ -1407,7 +1749,12 @@ mod tests {
 
         assert!(
             inverter
-                .on_setpoint(&SetpointWrite::active(3_000.0), true, secs(12))
+                .on_setpoint(
+                    Frame::Power,
+                    &SetpointWrite::active(3_000.0),
+                    true,
+                    secs(12)
+                )
                 .is_accepted()
         );
         assert_eq!(
@@ -1417,7 +1764,7 @@ mod tests {
 
         assert!(
             inverter
-                .on_setpoint(&SetpointWrite::deactivated(), true, secs(13))
+                .on_setpoint(Frame::Power, &SetpointWrite::deactivated(), true, secs(13))
                 .is_accepted()
         );
         assert_eq!(
@@ -1435,6 +1782,7 @@ mod tests {
         inverter.on_heartbeat(secs(10));
         inverter.on_control_mode(ControlMode::Power, true, secs(11));
         inverter.on_setpoint(
+            Frame::Power,
             &SetpointWrite::active_for(3_000.0, secs(60)),
             true,
             secs(12),
@@ -1452,31 +1800,199 @@ mod tests {
             inverter.effective(),
             EffectiveControl::Default(ScaledNumber::whole(-500))
         );
-        assert!(!inverter.is_setpoint_active());
+        assert!(!inverter.is_setpoint_active(Frame::Power));
     }
 
-    /// Transitions 7, 10 and 13: two minutes of silence, from any controlled state.
+    /// Transitions 7, 10 and 13: two minutes of silence, from any controlled state, and the
+    /// failsafe setpoint of the frame that was in force.
     #[test]
     fn cob_913_silence_moves_every_controlled_state_to_failsafe() {
-        for mode in [ControlMode::Power, ControlMode::Pcc, ControlMode::Auto] {
+        for (mode, failsafe) in [
+            (ControlMode::Power, 200),
+            (ControlMode::Pcc, 0),
+            (ControlMode::Auto, 0),
+        ] {
             let mut inverter = hybrid();
             inverter.on_heartbeat(secs(10));
-            inverter.on_control_mode(mode, true, secs(11));
+            match mode {
+                // Only the inverter gets there, and from `Init` by refusing.
+                ControlMode::Auto => inverter.on_control_mode(ControlMode::Pcc, false, secs(11)),
+                _ => inverter.on_control_mode(mode, true, secs(11)),
+            };
 
             inverter.handle_timeout(secs(10) + HEARTBEAT_TIMEOUT - secs(1));
             assert_ne!(inverter.state(), CobState::Failsafe, "not yet, {mode:?}");
 
             inverter.handle_timeout(secs(10) + HEARTBEAT_TIMEOUT);
             assert_eq!(inverter.state(), CobState::Failsafe, "{mode:?}");
+            assert_eq!(inverter.control_mode(), mode, "the mode is kept");
             assert_eq!(
                 inverter.effective(),
-                EffectiveControl::Failsafe(ScaledNumber::whole(0))
+                EffectiveControl::Failsafe(ScaledNumber::whole(failsafe))
             );
             assert!(
-                inverter.setpoint().is_none(),
+                Frame::ALL.iter().all(|f| inverter.setpoint(*f).is_none()),
                 "[COB-009/2]: every setpoint is deactivated on the way in"
             );
         }
+    }
+
+    fn controlled(mode: ControlMode) -> BatteryControl {
+        let mut inverter = hybrid();
+        inverter.on_heartbeat(secs(10));
+        assert!(inverter.on_control_mode(mode, true, secs(11)).is_accepted());
+        inverter
+    }
+
+    /// §2.3: a setpoint of the frame that is not in force is stored, and is not applied in
+    /// the other one. −3 kW at the grid connection is not −3 kW at the battery.
+    #[test]
+    fn each_frame_has_a_setpoint_of_its_own() {
+        let mut inverter = controlled(ControlMode::Power);
+        let write = |watts: i64| SetpointWrite::active(watts);
+        assert!(
+            inverter
+                .on_setpoint(Frame::Power, &write(3_000), true, secs(12))
+                .is_accepted()
+        );
+        assert!(
+            inverter
+                .on_setpoint(Frame::Pcc, &write(-3_000), true, secs(12))
+                .is_accepted()
+        );
+        assert_eq!(inverter.effective().watts(), Some(3_000.0));
+
+        inverter.on_control_mode(ControlMode::Pcc, true, secs(13));
+        assert_eq!(inverter.effective().watts(), Some(-3_000.0));
+
+        // Published under two identifiers, each with its own value.
+        let published = setpoint_data(&inverter);
+        for (id, watts) in [(POWER_SETPOINT_ID, 3_000), (PCC_SETPOINT_ID, -3_000)] {
+            assert_eq!(read_setpoint_write(&published, id), Some(write(watts)));
+        }
+    }
+
+    /// §2.3, the note on switching to `Auto Control State`: activated setpoints stay
+    /// activated there, and new ones are taken.
+    #[test]
+    fn a_setpoint_written_in_auto_control_applies_afterwards() {
+        let mut inverter = controlled(ControlMode::Pcc);
+        assert!(inverter.go_autonomous(secs(12)));
+        assert_eq!(inverter.effective(), EffectiveControl::Autonomous);
+        let write = SetpointWrite::active(1_000);
+        assert!(
+            inverter
+                .on_setpoint(Frame::Pcc, &write, true, secs(13))
+                .is_accepted()
+        );
+        assert!(inverter.is_setpoint_active(Frame::Pcc));
+        assert_eq!(inverter.effective(), EffectiveControl::Autonomous);
+
+        assert!(inverter.resume(Frame::Pcc, secs(14)), "[COB-910/2]");
+        assert_eq!(inverter.effective().watts(), Some(1_000.0));
+    }
+
+    /// [COB-906]: outside `Init` and `Failsafe` a refused mode changes nothing.
+    #[test]
+    fn cob_906_a_refused_mode_leaves_the_current_one_in_force() {
+        let mut inverter = controlled(ControlMode::Power);
+        assert_eq!(
+            inverter.on_control_mode(ControlMode::Pcc, false, secs(12)),
+            WriteOutcome::Rejected(NackReason::CannotApply)
+        );
+        assert_eq!(inverter.state(), CobState::PowerControl);
+
+        // [COB-914/3]: in `Failsafe` it ends the state.
+        inverter.handle_timeout(secs(200));
+        assert_eq!(inverter.state(), CobState::Failsafe);
+        inverter.on_heartbeat(secs(201));
+        inverter.on_control_mode(ControlMode::Pcc, false, secs(202));
+        assert_eq!(inverter.state(), CobState::AutoControl);
+    }
+
+    /// [COB-030/3]: `auto` is the inverter's to choose, whatever it answers.
+    #[test]
+    fn cob_030_a_manager_may_not_set_auto() {
+        let mut inverter = controlled(ControlMode::Power);
+        assert_eq!(
+            inverter.on_control_mode(ControlMode::Auto, true, secs(12)),
+            WriteOutcome::Rejected(NackReason::AutoNotPermitted)
+        );
+        assert_eq!(inverter.state(), CobState::PowerControl);
+    }
+
+    /// [COB-030/2], Table 37: a manager may change everything except the defaults.
+    #[test]
+    fn cob_030_the_defaults_are_not_changeable() {
+        let CmdData::DeviceConfigurationKeyValueListData(list) = configuration_values(&hybrid())
+        else {
+            panic!("the configuration values");
+        };
+        let fixed: Vec<_> = list
+            .device_configuration_key_value_data
+            .iter()
+            .flatten()
+            .filter(|entry| entry.is_value_changeable == Some(false))
+            .filter_map(|entry| entry.key_id)
+            .collect();
+        assert_eq!(fixed, [DEFAULT_POWER_KEY, DEFAULT_PCC_KEY]);
+    }
+
+    /// [COB-980], Table 34: both setpoints have a range, and a setpoint outside is refused.
+    #[test]
+    fn cob_980_the_constraints_are_published_and_hold() {
+        let mut inverter = controlled(ControlMode::Power);
+        let CmdData::SetpointConstraintsListData(list) = setpoint_constraints(inverter.config())
+        else {
+            panic!("the constraints");
+        };
+        let maxima: Vec<_> = list
+            .setpoint_constraints_data
+            .iter()
+            .flatten()
+            .map(|entry| (entry.setpoint_id, entry.setpoint_range_max))
+            .collect();
+        assert_eq!(
+            maxima,
+            [
+                (Some(POWER_SETPOINT_ID), Some(ScaledNumber::whole(5_000))),
+                (Some(PCC_SETPOINT_ID), Some(ScaledNumber::whole(15_000))),
+            ]
+        );
+        let write = SetpointWrite::active(-6_000);
+        assert_eq!(
+            inverter.on_setpoint(Frame::Power, &write, true, secs(12)),
+            WriteOutcome::Rejected(NackReason::OutOfBounds)
+        );
+        assert!(
+            inverter
+                .on_setpoint(Frame::Pcc, &write, true, secs(12))
+                .is_accepted()
+        );
+    }
+
+    /// [COB-022] to [COB-025]: pre-configured to what the battery can do, positive in both
+    /// directions, and applied in the `pcc` mode only.
+    #[test]
+    fn cob_022_the_battery_maxima_apply_at_the_grid_connection_only() {
+        let mut inverter = controlled(ControlMode::Pcc);
+        let nominal = ScaledNumber::whole(5_000);
+        assert_eq!(inverter.battery_maxima(), Some((nominal, nominal)));
+
+        let written = ScaledNumber::whole(2_000);
+        assert!(inverter.on_max_discharge(written, secs(12)).is_accepted());
+        assert_eq!(inverter.battery_maxima(), Some((nominal, written)));
+        assert_eq!(
+            read_configured_power(&configuration_values(&inverter), MAX_DISCHARGE_KEY),
+            Some(written)
+        );
+        assert_eq!(
+            inverter.on_max_charge(ScaledNumber::whole(-1), secs(12)),
+            WriteOutcome::Rejected(NackReason::OutOfBounds)
+        );
+
+        inverter.on_control_mode(ControlMode::Power, true, secs(13));
+        assert_eq!(inverter.battery_maxima(), None);
     }
 
     /// Transitions 14 and 17, and the rule that a setpoint may not be written before the
@@ -1492,7 +2008,7 @@ mod tests {
         // A setpoint on its own is refused, and the state does not move.
         let now = secs(10) + HEARTBEAT_TIMEOUT + secs(1);
         assert_eq!(
-            inverter.on_setpoint(&SetpointWrite::active(1_000.0), true, now),
+            inverter.on_setpoint(Frame::Power, &SetpointWrite::active(1_000.0), true, now),
             WriteOutcome::Rejected(NackReason::ModeNotEstablished)
         );
         assert_eq!(inverter.state(), CobState::Failsafe);
@@ -1507,7 +2023,12 @@ mod tests {
         assert_eq!(inverter.state(), CobState::PowerControl);
         assert!(
             inverter
-                .on_setpoint(&SetpointWrite::active(1_000.0), true, now + secs(2))
+                .on_setpoint(
+                    Frame::Power,
+                    &SetpointWrite::active(1_000.0),
+                    true,
+                    now + secs(2)
+                )
                 .is_accepted()
         );
     }
@@ -1563,10 +2084,20 @@ mod tests {
         inverter.on_heartbeat(secs(10));
         inverter.on_control_mode(ControlMode::Power, true, secs(11));
 
-        inverter.on_setpoint(&SetpointWrite::active(3_000.0), true, secs(12));
+        inverter.on_setpoint(
+            Frame::Power,
+            &SetpointWrite::active(3_000.0),
+            true,
+            secs(12),
+        );
         assert_eq!(inverter.effective().watts(), Some(3_000.0), "charging");
 
-        inverter.on_setpoint(&SetpointWrite::active(-3_000.0), true, secs(13));
+        inverter.on_setpoint(
+            Frame::Power,
+            &SetpointWrite::active(-3_000.0),
+            true,
+            secs(13),
+        );
         assert_eq!(inverter.effective().watts(), Some(-3_000.0), "discharging");
     }
 
@@ -1576,7 +2107,12 @@ mod tests {
         let mut inverter = hybrid();
         inverter.on_heartbeat(secs(10));
         inverter.on_control_mode(ControlMode::Power, true, secs(11));
-        inverter.on_setpoint(&SetpointWrite::active(-2_500.5), true, secs(12));
+        inverter.on_setpoint(
+            Frame::Power,
+            &SetpointWrite::active(-2_500.5),
+            true,
+            secs(12),
+        );
         let CmdData::SetpointListData(list) = setpoint_data(&inverter) else {
             panic!("a setpoint list");
         };
@@ -1590,32 +2126,42 @@ mod tests {
     }
 
     /// The setpoint a `power` mode writes depends on the machine, and the two are not
-    /// interchangeable ([COB-011] against [COB-012]).
+    /// interchangeable ([COB-011] against [COB-012]). The grid connection's does not.
     #[test]
     fn cob_011_and_012_the_machine_decides_which_setpoint_power_mode_uses() {
-        let battery = CobConfig::new(InverterKind::Battery, secs(2 * 3_600));
-        let hybrid = CobConfig::new(InverterKind::Hybrid, secs(2 * 3_600));
+        let battery = config(InverterKind::Battery);
+        let hybrid = config(InverterKind::Hybrid);
+        assert_eq!(battery.scope(Frame::Power), ScopeType::BatteryAcPower);
+        assert_eq!(hybrid.scope(Frame::Power), ScopeType::BatteryDcPower);
+        assert_eq!(battery.scope(Frame::Pcc), hybrid.scope(Frame::Pcc));
 
-        assert_eq!(battery.power_scope(), ScopeType::BatteryAcPower);
-        assert_eq!(hybrid.power_scope(), ScopeType::BatteryDcPower);
+        let names = |config: &CobConfig| -> Vec<alloc::string::String> {
+            let CmdData::DeviceConfigurationKeyValueDescriptionListData(list) =
+                configuration_descriptions(config)
+            else {
+                panic!("the key descriptions");
+            };
+            list.device_configuration_key_value_description_data
+                .iter()
+                .flatten()
+                .filter_map(|entry| Some(entry.key_name.as_ref()?.as_str().into()))
+                .collect()
+        };
         assert_eq!(
-            battery.default_key(ControlMode::Power).as_str(),
-            "defaultAcPower"
+            names(&hybrid),
+            [
+                "batteryActiveControlMode",
+                "defaultDcPower",
+                "defaultPccPower",
+                "failsafeDcPowerSetpoint",
+                "failsafePccPowerSetpoint",
+                "failsafeDurationMinimum",
+                "maxDcChargePower",
+                "maxDcDischargePower",
+            ]
         );
-        assert_eq!(
-            hybrid.default_key(ControlMode::Power).as_str(),
-            "defaultDcPower"
-        );
-        // PCC is the same for both: it is a property of the grid connection, not of the
-        // machine behind it.
-        assert_eq!(
-            battery.default_key(ControlMode::Pcc),
-            hybrid.default_key(ControlMode::Pcc)
-        );
-        assert_eq!(
-            battery.failsafe_key(ControlMode::Pcc).as_str(),
-            "failsafePccPowerSetpoint"
-        );
+        assert_eq!(names(&battery)[1], "defaultAcPower");
+        assert_eq!(names(&battery)[6], "maxAcChargePower");
     }
 
     /// The setpoint round-trips through the wire form.
@@ -1624,16 +2170,21 @@ mod tests {
         let mut inverter = hybrid();
         inverter.on_heartbeat(secs(10));
         inverter.on_control_mode(ControlMode::Power, true, secs(11));
-        inverter.on_setpoint(&SetpointWrite::active(-2_500.0), true, secs(12));
+        inverter.on_setpoint(
+            Frame::Power,
+            &SetpointWrite::active(-2_500.0),
+            true,
+            secs(12),
+        );
 
         let published = setpoint_data(&inverter);
-        let read = read_setpoint_write(&published).expect("a setpoint");
+        let read = read_setpoint_write(&published, POWER_SETPOINT_ID).expect("a setpoint");
         assert_eq!(read.scaled(), ScaledNumber::whole(-2_500));
         assert!(read.is_active);
 
         // The inverter's own key, resolved from what it published rather than assumed.
         let key = crate::usecases::addressing::find_key_id(
-            &configuration_descriptions(inverter.config(), ControlMode::Power),
+            &configuration_descriptions(inverter.config()),
             &CONTROL_MODE_KEY_NAME,
         )
         .expect("the inverter describes its control-mode key");
@@ -1648,19 +2199,29 @@ mod tests {
         let mut inverter = hybrid();
         inverter.on_heartbeat(secs(10));
         inverter.on_control_mode(ControlMode::Power, true, secs(11));
-        inverter.on_setpoint(&SetpointWrite::active(-1_000.0), true, secs(12));
+        inverter.on_setpoint(
+            Frame::Power,
+            &SetpointWrite::active(-1_000.0),
+            true,
+            secs(12),
+        );
 
         let overflowing = CmdData::SetpointListData(SetpointListData {
             setpoint_data: Some(vec![SetpointData {
-                setpoint_id: Some(SETPOINT_ID),
+                setpoint_id: Some(POWER_SETPOINT_ID),
                 is_setpoint_active: Some(true),
                 value: Some(ScaledNumber::new(i64::MAX, i16::MAX)),
                 ..Default::default()
             }]),
         });
-        assert_eq!(read_setpoint_write(&overflowing), None, "NACK, not zero");
+        assert_eq!(
+            read_setpoint_write(&overflowing, POWER_SETPOINT_ID),
+            None,
+            "NACK, not zero"
+        );
 
         let outcome = inverter.on_setpoint(
+            Frame::Power,
             &SetpointWrite::active(ScaledNumber::new(i64::MAX, i16::MAX)),
             true,
             secs(13),
@@ -1681,26 +2242,48 @@ mod tests {
     /// configured, and a CEM's write on either key reads back exactly.
     #[test]
     fn configured_power_is_published_and_read_exactly() {
-        let config = CobConfig::new(InverterKind::Hybrid, secs(2 * 3_600))
-            .with_default(ScaledNumber::new(1_234_567, -3))
-            .with_failsafe(-500.0);
-        let inverter = BatteryControl::new(config, secs(0));
+        let config = config(InverterKind::Hybrid)
+            .with_default(Frame::Power, ScaledNumber::new(1_234_567, -3))
+            .with_failsafe(Frame::Pcc, -500.0);
+        let mut inverter = BatteryControl::new(config, secs(0));
         let published = configuration_values(&inverter);
         assert_eq!(
-            read_configured_power(&published, DEFAULT_KEY),
+            read_configured_power(&published, DEFAULT_POWER_KEY),
             Some(ScaledNumber::new(1_234_567, -3))
         );
         assert_eq!(
-            read_configured_power(&published, FAILSAFE_KEY),
+            read_configured_power(&published, FAILSAFE_PCC_KEY),
             Some(ScaledNumber::whole(-500))
         );
 
-        let write = configured_power_payload(ScaledNumber::new(-15, 2), FAILSAFE_KEY);
-        let value = read_configured_power(&write, FAILSAFE_KEY).expect("a value");
+        let write = configured_power_payload(ScaledNumber::new(-15, 2), FAILSAFE_PCC_KEY);
+        let value = read_configured_power(&write, FAILSAFE_PCC_KEY).expect("a value");
         assert_eq!(value, ScaledNumber::whole(-1_500));
+
+        // Evaluated once a mode is established, and for the frame it names.
+        assert_eq!(
+            inverter.on_failsafe_setpoint(Frame::Pcc, value, secs(1)),
+            WriteOutcome::Rejected(NackReason::ModeNotEstablished)
+        );
+        inverter.on_heartbeat(secs(1));
+        inverter.on_control_mode(ControlMode::Pcc, true, secs(2));
+        assert!(
+            inverter
+                .on_failsafe_setpoint(Frame::Pcc, value, secs(3))
+                .is_accepted()
+        );
+        assert_eq!(inverter.config().frame(Frame::Pcc).failsafe, value);
+        assert_eq!(
+            inverter.config().frame(Frame::Power).failsafe,
+            ScaledNumber::whole(0)
+        );
+
         let unrepresentable =
-            configured_power_payload(ScaledNumber::new(1, i16::MAX), FAILSAFE_KEY);
-        assert_eq!(read_configured_power(&unrepresentable, FAILSAFE_KEY), None);
+            configured_power_payload(ScaledNumber::new(1, i16::MAX), FAILSAFE_PCC_KEY);
+        assert_eq!(
+            read_configured_power(&unrepresentable, FAILSAFE_PCC_KEY),
+            None
+        );
     }
 
     /// 021-trustworthy-edges/SR-021: what the CEM builds is what the inverter reads.
@@ -1711,8 +2294,11 @@ mod tests {
             SetpointWrite::active(ScaledNumber::new(-25_005, -1)),
             SetpointWrite::deactivated(),
         ] {
-            let payload = setpoint_write_data(&write, SETPOINT_ID);
-            assert_eq!(read_setpoint_write(&payload), Some(write));
+            let payload = setpoint_write_data(&write, POWER_SETPOINT_ID);
+            assert_eq!(
+                read_setpoint_write(&payload, POWER_SETPOINT_ID),
+                Some(write)
+            );
         }
     }
 
@@ -1754,6 +2340,13 @@ mod tests {
             CEM.required_scenarios().collect::<Vec<_>>(),
             [1, 2, 3, 4, 5]
         );
+
+        // [COB-051], [COB-052], Tables 14 and 38: each serves a heartbeat and reads one.
+        for descriptor in [&INVERTER, &CEM] {
+            let heartbeat = descriptor.scenario(5).expect("the heartbeat").functions;
+            let roles: Vec<_> = heartbeat.iter().map(|function| function.role).collect();
+            assert_eq!(roles, [Role::Server, Role::Client]);
+        }
 
         // The manager writes both the setpoint and the configuration, so it binds to both.
         let binding: Vec<_> = CEM.features_needing_binding().collect();

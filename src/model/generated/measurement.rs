@@ -106,7 +106,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_identity!(MeasurementData { measurement_id });
+crate::eebus_identity!(MeasurementData { measurement_id } default { value_type: MeasurementValueType::Value });
 
 crate::eebus_struct! {
     /// `MeasurementDescriptionDataElementsType`.
@@ -199,7 +199,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(MeasurementData => MeasurementListDataSelectors { measurement_id, value_type } unsupported { timestamp_interval: "timestampInterval" });
+crate::eebus_selectors!(MeasurementData => MeasurementListDataSelectors { measurement_id, value_type } unsupported { timestamp_interval });
 
 crate::eebus_struct! {
     /// `MeasurementListDataType`.
@@ -257,7 +257,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_identity!(MeasurementSeriesData { measurement_id });
+crate::eebus_identity!(MeasurementSeriesData { measurement_id, timestamp } default { value_type: MeasurementValueType::Value });
 
 crate::eebus_struct! {
     /// `MeasurementSeriesListDataSelectorsType`.
@@ -271,7 +271,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(MeasurementSeriesData => MeasurementSeriesListDataSelectors { measurement_id, value_type } unsupported { timestamp_interval: "timestampInterval" });
+crate::eebus_selectors!(MeasurementSeriesData => MeasurementSeriesListDataSelectors { measurement_id, value_type } unsupported { timestamp_interval });
 
 crate::eebus_struct! {
     /// `MeasurementSeriesListDataType`.
@@ -317,7 +317,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(MeasurementThresholdRelationData => MeasurementThresholdRelationListDataSelectors { measurement_id } unsupported { threshold_id: "thresholdId" });
+crate::eebus_selectors!(MeasurementThresholdRelationData => MeasurementThresholdRelationListDataSelectors { measurement_id } unsupported { threshold_id });
 
 crate::eebus_struct! {
     /// `MeasurementThresholdRelationListDataType`.

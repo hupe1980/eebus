@@ -3,6 +3,7 @@ title = "Use cases"
 description = "What an EEBUS use case is, how a device publishes the ones it plays, and how a peer discovers them before exchanging anything."
 weight = 70
 [extra]
+seo_title = "EEBUS use cases supported in Rust: all 28"
 group = "Use cases"
 +++
 
@@ -195,12 +196,14 @@ The grid, e-mobility and storage use cases can only ask an appliance to do less 
 
 ## Two use cases, one implementation
 
-LPC and LPP share four scenarios and thirteen state transitions. The actor's `Direction`
-selects the peer's use case, published characteristics and wire sign of the active limit.
+LPC and LPP share four scenarios and thirteen state transitions. A `Direction` selects the
+peer's use case, the published characteristics and the wire sign of the active limit. One
+actor serves whichever of them the appliance is limited in:
 
 ```rust
-ControllableSystemActor::builder(system, lpc::DIRECTION, features).install(&mut engine, now)
-ControllableSystemActor::builder(system, lpp::DIRECTION, features).install(&mut engine, now)
+ControllableSystemActor::builder(features).consumption(lpc).install(&mut engine, now)?;                  // a heat pump
+ControllableSystemActor::builder(features).production(lpp).install(&mut engine, now)?;                   // an inverter
+ControllableSystemActor::builder(features).consumption(lpc).production(lpp).install(&mut engine, now)?;  // a battery
 ```
 
 `features` is a [`CsFeatures`](https://docs.rs/eebus/latest/eebus/usecases/limitation/struct.CsFeatures.html)

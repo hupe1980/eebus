@@ -132,9 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             ),
             Some(_) => println!("the grid permits unlimited {direction}"),
-            None => println!(
-                "no {direction} limit given; the opening deactivation still goes out (§2.11)"
-            ),
+            None => println!("no {direction} limit given: every device is released (§2.11)"),
         }
     }
 
@@ -165,6 +163,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (engine, client, diagnosis) = build();
     let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, Duration::ZERO)?;
+    // Before the first connection: the opening write to every device carries this (§2.13).
+    for (direction, limit) in required {
+        guard.require_all(direction, limit)?;
+    }
     let mut hub = Hub::new(node, engine);
 
     // A control box dials — the §14a conversation is its to open — but SHIP §8.1 is about
@@ -247,10 +249,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match event {
             HubEvent::Found { peer, trusted } => {
                 println!(
-                    "found {} at {:?}:{}  {}",
+                    "found {} at {:?}  {}",
                     peer.ski.to_display_string(),
                     peer.addresses,
-                    peer.port,
                     if trusted {
                         "— trusted, dialling"
                     } else {
@@ -287,15 +288,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             HubEvent::PinVerified { ski, level } => {
                 println!("[box]  {ski} proved the PIN; it is now trusted at {level:?}");
             }
+            HubEvent::PinRequested { peer, .. } => {
+                println!(
+                    "[box]  {} requires its PIN; scan its QR code with --pair",
+                    peer.ski.to_display_string()
+                );
+            }
+            HubEvent::PinRejected { ski } => println!("[box]  {ski} says the PIN is wrong"),
             HubEvent::PinWithheld { ski, level } => {
                 println!("[box]  the PIN was NOT sent to {ski}: it is only trusted at {level}");
             }
             HubEvent::PeerDiscovered { device, .. } => {
                 let remote = hub.engine().peer(&device).expect("just discovered");
                 let mut plays = false;
-                // The guard attaches itself to each direction the device plays; this is
-                // only what the grid asks of it, and what to print.
-                for (direction, limit) in required {
+                // The guard attaches itself to each direction the device plays, with what
+                // the grid requires; this is only what to print.
+                for direction in Direction::ALL {
                     if limitation::locate(remote, direction).is_none() {
                         continue;
                     }
@@ -305,11 +313,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         device.as_str(),
                         direction.use_case_name()
                     );
-                    if let Some(limit) = limit {
-                        guard
-                            .require(&device, direction, Some(limit))
-                            .expect("a valid limit");
-                    }
                 }
                 if !plays {
                     println!("[box]  no unique LPC or LPP target on {}", device.as_str());
@@ -391,6 +394,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     println!("[box]  {direction} {:.0} W refused: {error}", limit.watts());
                 }
+                GuardEvent::BindingRefused {
+                    device,
+                    direction,
+                    error,
+                    ..
+                } => println!(
+                    "[box]  {} refused the {direction} binding ({error}); another energy manager may hold it",
+                    device.as_str()
+                ),
                 GuardEvent::PeerHeartbeatLost { device, .. } => {
                     println!("[box]  no heartbeat from {}", device.as_str());
                 }
@@ -472,6 +484,9 @@ fn pairing_request(
         .ok_or("the QR code carries no SPSEC pairing secret")?;
     let secret = PairingSecret::from_hex(secret)?;
 
+    if let Some(pin) = &qr.pin {
+        node.enter_pin(qr.ski, pin.clone());
+    }
     trust.remember(TrustedPeer::new(qr.ski).with_ship_id(for_id.as_str().to_string()));
 
     // §5.4 and §6.3: a fresh nonce per request, from a cryptographic generator.

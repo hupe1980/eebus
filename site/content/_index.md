@@ -14,7 +14,9 @@ let failsafe = FailsafeValues::new(Duration::from_secs(2 * 3_600))
     .production(0);
 let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, now)?;
 
-// Cap a 10 kW inverter at 40% of rated output: −4,000 W over SPINE.
+// Every appliance, also one that connects later: at most 4.2 kW.
+guard.require_all(Direction::Consumption, Some(LimitWrite::active(4_200)))?;
+// One device: cap a 10 kW inverter at 40% of rated output, −4,000 W over SPINE.
 guard.require(&inverter, Direction::Production, Some(LimitWrite::active(4_000)))?;
 for event in guard.handle_event(&mut engine, &event, now) {
     if let GuardEvent::LimitAccepted { direction, limit, .. } = event {
@@ -52,6 +54,14 @@ body = "Limits and battery setpoints keep the exact value from the wire. One tab
 [[extra.features]]
 title = "Measured conformance"
 body = "Library tests exercise 189 of 203 abstract test cases for the grid use cases. CI exchanges LPC and LPP limits with eebus-go in both roles."
+
+[[extra.faq]]
+q = "What is EEBUS?"
+a = "EEBUS is an open standard that connects heat pumps, wallboxes, batteries and inverters with energy managers and the grid operator. SHIP is its transport, SPINE its information model, and use cases such as LPC say what devices do. See [What EEBUS is](@/docs/introduction.md)."
+
+[[extra.faq]]
+q = "What are LPC and LPP?"
+a = "Limitation of Power Consumption and Limitation of Power Production: the EEBUS use cases with which a control box or energy manager caps what a device draws or feeds in. They are the technical basis for § 14a EnWG and § 9 EEG. See [LPC and LPP](@/docs/limitation.md)."
 
 [[extra.faq]]
 q = "Does eebus implement the § 14a EnWG control box (Steuerbox)?"

@@ -21,27 +21,26 @@
 //!
 //! Requires the `tls` feature.
 //!
-//! # The cipher-suite gap
+//! # Cipher suites
 //!
-//! SHIP §9.4 marks `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256` a SHALL, and rustls
-//! implements no CBC suite at all — a deliberate decision on its part, CBC-in-TLS having
-//! a long history of padding-oracle attacks. This backend therefore offers the GCM and
-//! ChaCha20-Poly1305 suites, which the installation requirements recommend, and
-//! [`ShipTls::mandatory_suite_available`] reports the gap rather than hiding it. A peer
-//! that offers CBC alone will not connect; the concept's answer is an OpenSSL backend for
-//! that case.
+//! SHIP §9.1 mandates `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`, which `rustls` does not
+//! implement and some peers offer alone. This module adds it, with the MAC and the padding
+//! checked in constant time. It is the last resort in both roles: a peer that offers an
+//! AEAD suite gets that one, whichever order it lists them in.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error as RustlsError, ServerConfig,
-    SignatureScheme,
+    SignatureScheme, SupportedCipherSuite, Tls12CipherSuite, crypto::CipherSuiteCommon,
 };
+
+use crate::tls_cbc::Aes128CbcSha256;
 
 use crate::cert::{self, Identity};
 use crate::ship::{Fingerprint, Ski};
@@ -60,23 +59,45 @@ use rustls::crypto::aws_lc_rs as backend;
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use rustls::crypto::ring as backend;
 
-/// The cipher suite SHIP §9.4 marks as SHALL, which rustls does not implement.
-pub const MANDATORY_SUITE: &str = "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256";
-
-/// The suites SHIP permits that this backend can offer.
+/// The suites SHIP §9.1 permits, in order of preference: AEAD first, and the mandatory CBC
+/// suite for the peer that has nothing else.
 ///
-/// SHIP §9.4 allows ECDHE-ECDSA with AES-GCM and ChaCha20-Poly1305 alongside the CBC
-/// suite it mandates. `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8` is deliberately absent: the
-/// installation requirements Annex A.4 say it SHOULD NOT be used.
-fn ship_cipher_suites() -> Vec<rustls::SupportedCipherSuite> {
+/// `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8` is optional and absent: the installation
+/// requirements Annex A.4 say it SHOULD NOT be used.
+fn ship_cipher_suites() -> Vec<SupportedCipherSuite> {
     use backend::cipher_suite::*;
 
     alloc::vec![
         TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
         TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        SupportedCipherSuite::Tls12(&MANDATORY_SUITE),
     ]
 }
+
+/// `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`: the backend's AES-128-GCM suite, which has
+/// the same key exchange, signatures and PRF, with the record protection exchanged.
+static MANDATORY_SUITE: LazyLock<Tls12CipherSuite> = LazyLock::new(|| {
+    let SupportedCipherSuite::Tls12(gcm) =
+        backend::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    else {
+        unreachable!("an ECDHE-ECDSA suite is a TLS 1.2 suite")
+    };
+    static RECORDS: LazyLock<Aes128CbcSha256> = LazyLock::new(|| Aes128CbcSha256 {
+        random: backend::default_provider().secure_random,
+    });
+    Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+            hash_provider: gcm.common.hash_provider,
+            confidentiality_limit: 1 << 32,
+        },
+        prf_provider: gcm.prf_provider,
+        kx: gcm.kx,
+        sign: gcm.sign,
+        aead_alg: &*RECORDS,
+    }
+});
 
 /// The key exchange group SHIP §9.3 requires.
 ///
@@ -237,23 +258,13 @@ impl ShipTls {
             .with_single_cert(self.chain(), self.key())?;
         config.max_fragment_size = Some(self.record_size);
         config.session_storage = rustls::server::ServerSessionMemoryCache::new(0);
+        // The peer's order does not decide: it could list the CBC suite first.
+        config.ignore_client_order = true;
         let config = Arc::new(config);
         if let Ok(mut held) = self.server.lock() {
             *held = Some(config.clone());
         }
         Ok(config)
-    }
-
-    /// Whether the active provider offers the suite SHIP marks as SHALL.
-    ///
-    /// It does not, with rustls. The method exists so that a node can log the gap at
-    /// start-up rather than discover it as an unexplained handshake failure against one
-    /// particular vendor's firmware.
-    pub fn mandatory_suite_available(&self) -> bool {
-        self.provider
-            .cipher_suites
-            .iter()
-            .any(|suite| alloc::format!("{:?}", suite.suite()).contains("CBC"))
     }
 
     /// The suites this node will offer, for logging at start-up.
@@ -537,11 +548,65 @@ mod tests {
                 .any(|s| alloc::format!("{s:?}").contains("RSA")),
             "SHIP fixes the certificate to ECDSA, so an RSA suite could never be used"
         );
-        assert!(
-            !node.mandatory_suite_available(),
-            "the CBC suite SHIP marks as SHALL is not implemented by rustls, and this \
-             reports the gap rather than hiding it"
+        assert_eq!(
+            offered.last(),
+            Some(&rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256),
+            "SHIP §9.1: the mandatory suite is offered, after every AEAD"
         );
+    }
+
+    /// A node that offers only `suites`.
+    fn node_offering(name: &str, keep: impl Fn(&rustls::CipherSuite) -> bool) -> ShipTls {
+        let mut node = node(name);
+        let mut provider = ship_provider();
+        provider.cipher_suites.retain(|suite| keep(&suite.suite()));
+        node.provider = Arc::new(provider);
+        node
+    }
+
+    const CBC: rustls::CipherSuite = rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256;
+
+    /// A stack that implements SHIP's mandatory suite and nothing else, as jEEBus does,
+    /// connects in either role, and data of every length crosses.
+    #[test]
+    fn ship_9_1_a_peer_that_offers_only_the_mandatory_suite_connects() {
+        let full = node("i:46925_u:Full");
+        let cbc_only = node_offering("i:46925_u:CbcOnly", |suite| *suite == CBC);
+        for (client, server) in [(&cbc_only, &full), (&full, &cbc_only)] {
+            let (result, mut client, mut server) = handshake(client, server);
+            result.expect("the handshake completes on the mandatory suite");
+            assert_eq!(client.negotiated_cipher_suite().unwrap().suite(), CBC);
+
+            for length in [0, 1, 15, 16, 17, 31, 32, 33, 511, 512, 513, 2_000] {
+                let sent: Vec<u8> = (0..length).map(|i| i as u8).collect();
+                client.writer().write_all(&sent).unwrap();
+                let mut wire = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut wire).unwrap();
+                }
+                let mut wire = wire.as_slice();
+                while !wire.is_empty() {
+                    server.read_tls(&mut wire).unwrap();
+                    server.process_new_packets().unwrap();
+                }
+                let mut received = Vec::new();
+                server.reader().read_to_end(&mut received).ok();
+                assert_eq!(received, sent, "{length} bytes");
+            }
+        }
+    }
+
+    /// Whatever order the client lists them in, CBC is the last resort.
+    #[test]
+    fn an_aead_suite_is_preferred_even_when_the_client_puts_cbc_first() {
+        // 029-audit-hardening/SR-024
+        let mut cbc_first = node("i:46925_u:CbcFirst");
+        let mut provider = ship_provider();
+        provider.cipher_suites.reverse();
+        cbc_first.provider = Arc::new(provider);
+        let (result, client, _) = handshake(&cbc_first, &node("i:46925_u:B"));
+        result.unwrap();
+        assert_ne!(client.negotiated_cipher_suite().unwrap().suite(), CBC);
     }
 
     #[test]
@@ -613,6 +678,24 @@ mod tests {
             None,
             "and nobody was identified"
         );
+    }
+
+    /// TC_SHIP_SEC_001, TC_SHIP_SEC_002: a certificate whose Subject Key Identifier is not
+    /// the digest of its key names somebody else, and ends the connection — in either role.
+    #[test]
+    fn ship_12_2_a_certificate_that_claims_another_nodes_ski_is_refused() {
+        // 029-audit-hardening/SR-020
+        let victim = node("i:46925_u:ControlBox-1");
+        let forged = ShipTls::new(cert::claiming(victim.ski(), "i:46925_u:ControlBox-1"));
+        let honest = node("i:46925_u:HeatPump-1");
+
+        let (as_client, _, server) = handshake(&forged, &honest);
+        assert!(as_client.is_err(), "a dialling impostor is refused");
+        assert_ne!(peer_ski(&server), Some(victim.ski()));
+
+        let (as_server, client, _) = handshake(&honest, &forged);
+        assert!(as_server.is_err(), "a listening impostor is refused");
+        assert_ne!(peer_ski(&client), Some(victim.ski()));
     }
 
     #[test]

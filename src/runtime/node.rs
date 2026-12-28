@@ -2,9 +2,10 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::sync::Mutex;
+
+use std::net::SocketAddr;
 
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::watch;
@@ -17,570 +18,103 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::ship::{
-    COMMISSIONING_TRUST, DEFAULT_PATH, Fingerprint, HandshakeConfig, Role, SUBPROTOCOL, Ski, Trust,
-    TrustLevel,
+    DEFAULT_PATH, Fingerprint, HandshakeConfig, HeldPin, OwnKeys, Role, SUBPROTOCOL, Ski, Trust,
 };
 use crate::tls::{ShipTls, peer_fingerprint, peer_ski};
 
+use super::MAX_CONNECTIONS_PER_PEER;
 use super::connection::{
-    ConnectionError, ShipConnection, TrustReporter, check_subprotocol, run_handshake,
+    ConnectionError, ShipConnection, TrustReporter, check_subprotocol, run_handshake, tls_failure,
 };
+use super::trust::TrustStore;
 
-/// One remembered peer.
+/// Where a peer can be reached, and what to call it when asking.
 ///
-/// The SKI is what the trust decision is made on; everything else is what SHIP §12.2.2.1
-/// calls optional storage, and is here because a store that can only say "40 hex digits"
-/// is a store a user cannot audit. A person deciding whether to revoke something needs to
-/// see which box it was.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TrustedPeer {
-    /// The Subject Key Identifier, which is the identity SHIP trusts.
-    pub ski: Ski,
-    /// What the user calls it.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub name: Option<String>,
-    /// The SHIP ID it announced over mDNS, `<IANA PEN>_<vendor product ID>`.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub ship_id: Option<String>,
-    /// When trust was established, ISO 8601, where the device had a clock to read.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub trusted_at: Option<String>,
-    /// The SHA-256 fingerprint of the certificate it presented.
-    ///
-    /// Recorded when it is known — a peer paired through the Pairing Service announces
-    /// it, and every peer that completes TLS proves it — and used for nothing on its
-    /// own: the trust decision for this record is the SKI. It is here because §10.4 asks
-    /// a store to carry what it has learned about a peer, and because a person auditing
-    /// a pairing is owed the value that was on the sticker.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub fingerprint: Option<Fingerprint>,
-    /// What this key is trusted **at** (SHIP §12.3.2, Table 10).
-    ///
-    /// A level, not a boolean: §12.3.2 and §12.5 state rules about the numbers, among them
-    /// "the SHIP node PIN SHALL NOT be transmitted if the public key of the corresponding
-    /// communication partner has a user trust level that is less than '32'".
-    ///
-    /// [`TrustLevel::USER_VERIFIED`] is the default because it is what
-    /// [`TrustStore::trust`] means: a person compared the SKI with the label and said yes.
-    /// It is also the value when stored JSON has no such field.
-    #[serde(default = "default_trust_level")]
-    pub trust: TrustLevel,
-}
-
-fn default_trust_level() -> TrustLevel {
-    TrustLevel::USER_VERIFIED
-}
-
-impl TrustedPeer {
-    /// A peer known only by its SKI, which is all trust actually requires.
-    ///
-    /// There is deliberately no [`Default`]: a trust record with no SKI in it is not a
-    /// record of trusting anything.
-    pub fn new(ski: Ski) -> Self {
-        Self {
-            ski,
-            name: None,
-            ship_id: None,
-            trusted_at: None,
-            fingerprint: None,
-            trust: TrustLevel::USER_VERIFIED,
-        }
-    }
-
-    /// Records what this key is trusted at (§12.3.2, Table 10).
-    ///
-    /// Use it where the mechanism was not a person comparing forty hex digits: a device
-    /// admitted by a commissioning tool is [`TrustLevel::commissioned`], one whose key a
-    /// person typed in is [`TrustLevel::USER_INPUT`].
-    #[must_use]
-    pub fn at_level(mut self, trust: TrustLevel) -> Self {
-        self.trust = trust;
-        self
-    }
-
-    /// Names it, so a user can tell one line of the store from the next.
-    #[must_use]
-    pub fn named(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
-
-    /// Records the SHIP ID it announced.
-    #[must_use]
-    pub fn with_ship_id(mut self, ship_id: impl Into<String>) -> Self {
-        self.ship_id = Some(ship_id.into());
-        self
-    }
-
-    /// Records when trust was established.
-    #[must_use]
-    pub fn at_time(mut self, timestamp: impl Into<String>) -> Self {
-        self.trusted_at = Some(timestamp.into());
-        self
-    }
-
-    /// Records the fingerprint of the certificate it presented.
-    #[must_use]
-    pub fn with_fingerprint(mut self, fingerprint: Fingerprint) -> Self {
-        self.fingerprint = Some(fingerprint);
-        self
-    }
-}
-
-/// A control unit trusted through the SHIP Pairing Service.
+/// A bare [`SocketAddr`] converts into one. What mDNS found converts with everything it
+/// announced, because SHIP §10.2 has a client present the host, port and path "in the exact
+/// same fashion as previously discovered".
 ///
-/// The Pairing Service trusts a **certificate**, not a key identifier: what `devZ`
-/// announces is the SHA-256 fingerprint of the certificate it will present, and §10.2
-/// says that matching it at the TLS handshake "SHALL be seen like a successful trust in
-/// an SKI". So it is stored as what it is, rather than as a `TrustedPeer` with an
-/// invented SKI — the SKI is not known until the unit connects, and §10.4 makes the SHIP
-/// ID the primary identifier instead.
-///
-/// A node holds at most one of these: §10.3 is explicit that "devA will never consider
-/// more than one SHIP node as devZ", and accepting a new request untrusts the previous
-/// unit.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PairedUnit {
-    /// The unit's SHIP ID, from the request's `trustId`. §10.4 calls this the primary
-    /// identifier throughout a node's lifetime.
-    pub ship_id: String,
-    /// The fingerprint of the certificate it will present, from `trustPar`.
-    pub fingerprint: Fingerprint,
-    /// The curve of its key, from `trustCurve`.
-    pub curve: String,
-    /// Its SKI, once a connection has proved one. §10.2 makes recording it optional and
-    /// explicitly not part of the authentication; it is kept so that everything else in
-    /// this crate — routing, the redial schedule, a user interface — can name the unit
-    /// the way it names every other peer.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub ski: Option<Ski>,
-    /// When the request was accepted, ISO 8601, where the device had a clock to read.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub paired_at: Option<String>,
-}
-
-impl PairedUnit {
-    /// The unit an accepted request describes.
-    #[cfg(feature = "pairing")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "pairing")))]
-    pub fn from_request(request: &crate::ship::pairing::PairingRequest) -> Self {
-        Self {
-            ship_id: request.trust_id.clone(),
-            fingerprint: request.trust_par,
-            curve: request.trust_curve.clone(),
-            ski: None,
-            paired_at: None,
-        }
-    }
-
-    /// A unit trusted by SHIP ID and certificate fingerprint.
-    ///
-    /// [`from_request`](Self::from_request) is the ordinary source; this is for a store
-    /// restored from disk, and for a device whose pairing was configured some other way.
-    pub fn new(
-        ship_id: impl Into<String>,
-        fingerprint: Fingerprint,
-        curve: impl Into<String>,
-    ) -> Self {
-        Self {
-            ship_id: ship_id.into(),
-            fingerprint,
-            curve: curve.into(),
-            ski: None,
-            paired_at: None,
-        }
-    }
-
-    /// Records when the pairing was accepted.
-    #[must_use]
-    pub fn at_time(mut self, timestamp: impl Into<String>) -> Self {
-        self.paired_at = Some(timestamp.into());
-        self
-    }
-}
-
-/// The peers a node is willing to exchange data with.
-///
-/// SHIP's whole trust model is this list. A peer whose SKI is not in it may still connect
-/// and complete TLS — it has to, so that its SKI can be shown to a user — but the SHIP
-/// handshake will hold it in the pending state rather than open the data phase. **Adding
-/// the SKI while that handshake is waiting is what lets it through**: every change to the
-/// store wakes the handshakes that are pending on it, so a user approving a SKI off a
-/// screen is a pairing completed, not a reconnection owed.
-///
-/// The store is shared: clones refer to the same list, so the one a [`Node`] was built
-/// with and the one an application keeps a handle on are one store.
-///
-/// # Persistence
-///
-/// SHIP §12.2.2 is emphatic that this list should survive a restart: "to avoid
-/// re-verification by user interaction, persistent storage of mandatory key material is
-/// STRONGLY RECOMMENDED". Nothing here writes to disk — where a device keeps its state is
-/// the device's business — but [`to_json`](Self::to_json) and
-/// [`from_json`](Self::from_json) are the two calls that make saving it a one-liner:
-///
-/// ```no_run
-/// use eebus::runtime::TrustStore;
-///
-/// let store = TrustStore::from_json(&std::fs::read_to_string("trust.json")?)?;
-/// // … a user approves another box …
-/// std::fs::write("trust.json", store.to_json()?)?;
-/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+/// use eebus::runtime::Endpoint;
 ///
-/// # Resetting
-///
-/// SHIP §12.2.2 also states a hard requirement: "a SHIP node SHALL offer a possibility to
-/// delete all stored foreign public keys (e.g. via factory reset)". That is
-/// [`forget_all`](Self::forget_all), and it is what an "EEBUS reset" on a device's user
-/// interface has to reach.
-#[derive(Clone, Debug)]
-pub struct TrustStore {
-    inner: Arc<Mutex<Trusted>>,
-    /// Bumped on every change, so a handshake waiting for a decision is woken by it.
-    changed: watch::Sender<u64>,
+/// let address: core::net::SocketAddr = "192.0.2.10:4712".parse()?;
+/// let endpoint = Endpoint::from(address);
+/// assert_eq!(endpoint.addresses, [address]);
+/// assert_eq!(endpoint.path, "/ship/");
+/// # Ok::<(), core::net::AddrParseError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    /// The addresses to try, in turn, until one accepts a connection.
+    pub addresses: Vec<SocketAddr>,
+    /// The peer's host name, sent as the TLS server name (§9.4) and in the `Host` header.
+    ///
+    /// [`None`] where only an address is known. TLS wants a name regardless, and §9.4 has a
+    /// local SHIP server ignore it, so `ship.local` is sent.
+    pub host: Option<String>,
+    /// The WebSocket path.
+    pub path: String,
+    /// The peer expected there, by any SKI its trust record holds.
+    ///
+    /// TLS proves who answers. Somebody else is refused with
+    /// [`ConnectionError::UnexpectedPeer`] before SHIP starts, because an address changes
+    /// hands and the device that has it now may be connected already. [`None`] takes
+    /// whoever answers.
+    pub ski: Option<Ski>,
 }
 
-/// What a store holds: peers trusted by SKI, and the one unit trusted by certificate.
-#[derive(Debug, Default)]
-struct Trusted {
-    peers: BTreeMap<Ski, TrustedPeer>,
-    /// §10.3: at most one, ever.
-    unit: Option<PairedUnit>,
-}
-
-/// The persisted form of a [`TrustStore`].
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct StoredTrust {
-    peers: Vec<TrustedPeer>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    unit: Option<PairedUnit>,
-}
-
-impl Default for TrustStore {
-    fn default() -> Self {
+impl From<SocketAddr> for Endpoint {
+    fn from(address: SocketAddr) -> Self {
         Self {
-            inner: Arc::default(),
-            changed: watch::Sender::new(0),
+            addresses: alloc::vec![address],
+            host: None,
+            path: DEFAULT_PATH.into(),
+            ski: None,
         }
     }
 }
 
-impl TrustStore {
-    /// An empty store: nothing is trusted yet.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A store that already trusts these peers, as loaded from disk at start-up.
-    pub fn with(skis: impl IntoIterator<Item = Ski>) -> Self {
-        let store = Self::new();
-        for ski in skis {
-            store.trust(ski);
-        }
-        store
-    }
-
-    /// A store holding these records, as loaded from disk at start-up.
-    pub fn restored(peers: impl IntoIterator<Item = TrustedPeer>) -> Self {
-        let store = Self::new();
-        for peer in peers {
-            store.remember(peer);
-        }
-        store
-    }
-
-    /// Adds a peer, which is what a user approving a SKI amounts to.
-    ///
-    /// A handshake held in the pending state for this SKI proceeds at once.
-    pub fn trust(&self, ski: Ski) {
-        self.remember(TrustedPeer::new(ski));
-    }
-
-    /// Adds a peer, with whatever else is known about it.
-    ///
-    /// Replaces an existing record for the same SKI: re-approving a peer is a fresh
-    /// decision, and the details that come with it are the current ones.
-    pub fn remember(&self, peer: TrustedPeer) {
-        if let Ok(mut trusted) = self.inner.lock() {
-            trusted.peers.insert(peer.ski, peer);
-        }
-        self.touch();
-    }
-
-    /// Trusts a control unit's certificate: the outcome of an accepted pairing request.
-    ///
-    /// §10.3: a node considers at most one unit at a time, so this replaces any previous
-    /// one — and untrusts the SKI that unit was reached under, which is what "remove SHIP
-    /// trust of past devZ" means in a store keyed by SKI. Returns the unit it displaced.
-    pub fn trust_unit(&self, unit: PairedUnit) -> Option<PairedUnit> {
-        let displaced = match self.inner.lock() {
-            Ok(mut trusted) => {
-                // A unit restored from disk already knows the SKI it presents, so the
-                // SKI-keyed half of the store is filled in here rather than waiting for
-                // the connection that proves it again.
-                let known = unit.ski.map(|ski| {
-                    TrustedPeer::new(ski)
-                        .with_ship_id(unit.ship_id.clone())
-                        .with_fingerprint(unit.fingerprint)
-                });
-                let previous = trusted.unit.replace(unit);
-                if let Some(ski) = previous.as_ref().and_then(|p| p.ski) {
-                    trusted.peers.remove(&ski);
-                }
-                if let Some(known) = known {
-                    trusted.peers.insert(known.ski, known);
-                }
-                previous
-            }
-            Err(_) => None,
-        };
-        self.touch();
-        displaced
-    }
-
-    /// The control unit trusted through the Pairing Service, if there is one.
-    pub fn unit(&self) -> Option<PairedUnit> {
-        self.inner.lock().ok().and_then(|t| t.unit.clone())
-    }
-
-    /// Forgets the paired control unit, and the SKI it was reached under.
-    ///
-    /// §10.4: removing this trust is what reactivates the processing of pairing
-    /// requests, which is why it is a call of its own rather than a `forget` of a SKI.
-    pub fn forget_unit(&self) -> Option<PairedUnit> {
-        let unit = match self.inner.lock() {
-            Ok(mut trusted) => {
-                let unit = trusted.unit.take();
-                if let Some(ski) = unit.as_ref().and_then(|p| p.ski) {
-                    trusted.peers.remove(&ski);
-                }
-                unit
-            }
-            Err(_) => None,
-        };
-        self.touch();
-        unit
-    }
-
-    /// Whether a certificate is the paired unit's (§10.2).
-    ///
-    /// This is the whole of the Pairing Service's authentication: the fingerprint of the
-    /// certificate presented at TLS against the one the request announced.
-    pub fn is_certificate_trusted(&self, fingerprint: &Fingerprint) -> bool {
-        self.inner
-            .lock()
-            .map(|trusted| {
-                trusted
-                    .unit
-                    .as_ref()
-                    .is_some_and(|u| &u.fingerprint == fingerprint)
-            })
-            .unwrap_or(false)
-    }
-
-    /// Records the SKI a paired unit turned out to present (§10.2, note).
-    ///
-    /// Called once its first connection has proved one, so that everything keyed by SKI —
-    /// routing, the redial schedule, what a user is shown — can name it. Nothing about
-    /// the trust decision changes: the fingerprint is what admitted it.
-    pub(crate) fn observe_unit_ski(&self, fingerprint: &Fingerprint, ski: Ski) {
-        let changed = match self.inner.lock() {
-            Ok(mut trusted) => {
-                let Some(unit) = trusted
-                    .unit
-                    .as_mut()
-                    .filter(|u| &u.fingerprint == fingerprint)
-                else {
-                    return;
-                };
-                if unit.ski == Some(ski) {
-                    return;
-                }
-                let previous = unit.ski.replace(ski);
-                let ship_id = unit.ship_id.clone();
-                if let Some(previous) = previous {
-                    trusted.peers.remove(&previous);
-                }
-                trusted.peers.insert(
-                    ski,
-                    TrustedPeer::new(ski)
-                        .with_ship_id(ship_id)
-                        .with_fingerprint(*fingerprint),
-                );
-                true
-            }
-            Err(_) => false,
-        };
-        if changed {
-            self.touch();
+#[cfg(feature = "mdns")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mdns")))]
+impl From<&crate::mdns::Discovered> for Endpoint {
+    fn from(found: &crate::mdns::Discovered) -> Self {
+        Self {
+            addresses: found.addresses.clone(),
+            host: Some(found.host.clone()),
+            path: found.record.path.clone(),
+            ski: Some(found.ski),
         }
     }
+}
 
-    /// Removes a peer. Existing connections are not torn down by this.
+impl Endpoint {
+    /// Opens a socket to the first address that accepts one.
     ///
-    /// A peer that was trusted through the Pairing Service is untrusted *there* as well:
-    /// §10.4 makes removing the trust the thing that reactivates the pairing process, and
-    /// leaving the certificate trusted would let the unit straight back in.
-    pub fn forget(&self, ski: &Ski) {
-        if let Ok(mut trusted) = self.inner.lock() {
-            trusted.peers.remove(ski);
-            if trusted.unit.as_ref().and_then(|u| u.ski) == Some(*ski) {
-                trusted.unit = None;
+    /// Each address gets [`CONNECT_TIMEOUT`](super::CONNECT_TIMEOUT). The error is the last
+    /// address's.
+    pub(crate) async fn open(&self) -> Result<(TcpStream, SocketAddr), ConnectionError> {
+        let mut failed = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into();
+        for address in &self.addresses {
+            match bounded(async { Ok(TcpStream::connect(address).await?) }).await {
+                Ok(stream) => return Ok((stream, *address)),
+                Err(error) => failed = error,
             }
         }
-        self.touch();
+        Err(failed)
     }
 
-    /// Forgets every peer: the "delete all stored foreign public keys" of SHIP §12.2.2.
-    ///
-    /// This is half of an EEBUS reset. The other half is the device's own — restoring the
-    /// original certificate and private key, so that the SKI printed on the label is the
-    /// one the node presents again (SHIP §12.1.1) — and this crate cannot do that for it,
-    /// because it never chose where the identity was stored.
-    ///
-    /// Returns how many were forgotten, for the log entry a user-initiated reset deserves.
-    /// Existing connections are not torn down: SHIP re-checks trust on the next handshake,
-    /// and dropping a live limitation exchange mid-reset would be its own hazard. A device
-    /// that means to disconnect as well should say so through its [`Hub`](super::Hub).
-    pub fn forget_all(&self) -> usize {
-        let count = match self.inner.lock() {
-            Ok(mut trusted) => {
-                let count = trusted.peers.len() + usize::from(trusted.unit.is_some());
-                trusted.peers.clear();
-                trusted.unit = None;
-                count
-            }
-            Err(_) => 0,
-        };
-        self.touch();
-        count
-    }
-
-    /// Awards a peer the second-factor trust it earned by proving it holds this node's
-    /// PIN (§12.5), and reports how much.
-    ///
-    /// The rule is once-only and the store is the only thing that can apply it: "The first
-    /// communication partner after factory default that sends the SHIP node PIN MAY gain a
-    /// higher second factor trust level of '32' […] In SHIP, it is not possible that two
-    /// SHIP nodes may gain a second factor trust of '32' with the SHIP node PIN. Any SHIP
-    /// node that sends the PIN afterwards SHALL only get a second factor trust of '16'."
-    ///
-    /// So the first caller since the store was empty of any such award gets
-    /// [`TrustLevel::SECOND_FACTOR_PIN_FIRST`] and every later one
-    /// [`TrustLevel::SECOND_FACTOR_PIN_LATER`] — and the "after factory reset" half is
-    /// [`forget_all`](Self::forget_all), which is what an EEBUS reset calls.
-    ///
-    /// A peer that is not in the store gains nothing: a second factor is trust *added* to a
-    /// key, not a way in on its own.
-    ///
-    /// Answer [`Event::PeerPinVerified`](crate::ship::Event::PeerPinVerified) with this.
-    pub fn award_pin_trust(&self, ski: &Ski) -> Option<TrustLevel> {
-        let mut held = self.inner.lock().ok()?;
-        let taken = held
-            .peers
-            .values()
-            .any(|peer| peer.trust.second_factor >= TrustLevel::SECOND_FACTOR_PIN_FIRST);
-        let awarded = if taken {
-            TrustLevel::SECOND_FACTOR_PIN_LATER
-        } else {
-            TrustLevel::SECOND_FACTOR_PIN_FIRST
-        };
-        let peer = held.peers.get_mut(ski)?;
-        peer.trust = peer
-            .trust
-            .merged(TrustLevel::UNTRUSTED.with_second_factor(awarded));
-        let level = peer.trust;
-        drop(held);
-        self.touch();
-        Some(level)
-    }
-
-    /// Whether a peer is trusted.
-    pub fn is_trusted(&self, ski: &Ski) -> bool {
-        self.inner
-            .lock()
-            .map(|trusted| trusted.peers.contains_key(ski))
-            .unwrap_or(false)
-    }
-
-    /// What is known about one trusted peer.
-    pub fn get(&self, ski: &Ski) -> Option<TrustedPeer> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|trusted| trusted.peers.get(ski).cloned())
-    }
-
-    /// How many peers are trusted.
-    pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|trusted| trusted.peers.len())
-            .unwrap_or(0)
-    }
-
-    /// Whether nothing is trusted — a node fresh out of the box, or freshly reset.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0 && self.unit().is_none()
-    }
-
-    /// Every trusted SKI.
-    pub fn all(&self) -> Vec<Ski> {
-        self.inner
-            .lock()
-            .map(|trusted| trusted.peers.keys().copied().collect())
-            .unwrap_or_default()
-    }
-
-    /// Every record, in SKI order, for persisting or for showing a user.
-    pub fn peers(&self) -> Vec<TrustedPeer> {
-        self.inner
-            .lock()
-            .map(|trusted| trusted.peers.values().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// The store as JSON, for writing to disk.
-    ///
-    /// Both halves: the peers trusted by SKI, and the control unit trusted by
-    /// certificate. The Pairing Service §10.4 is explicit that it needs no store of its
-    /// own — "a SHIP implementation is responsible to store trust from a shippairing
-    /// request like it stores trust from classic SHIP trust mechanisms" — so this is the
-    /// one file a device writes.
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(&StoredTrust {
-            peers: self.peers(),
-            unit: self.unit(),
-        })
-    }
-
-    /// A store read back from [`to_json`](Self::to_json).
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        let stored: StoredTrust = serde_json::from_str(json)?;
-        let store = Self::restored(stored.peers);
-        if let Some(unit) = stored.unit {
-            store.trust_unit(unit);
-        }
-        Ok(store)
-    }
-
-    /// A receiver that is woken by every change to the store.
-    ///
-    /// This is how a SHIP handshake held in the pending state learns that the user has
-    /// decided: it waits on this rather than polling, and re-reads the store when it
-    /// wakes. The value is a change counter and carries no meaning of its own.
-    pub fn watch(&self) -> watch::Receiver<u64> {
-        self.changed.subscribe()
-    }
-
-    /// Wakes everything waiting on [`watch`](Self::watch).
-    ///
-    /// Every mutating method calls it; a [`Node`] calls it too when a pairing is refused,
-    /// which is a decision about a peer that leaves the store itself unchanged.
-    pub(crate) fn touch(&self) {
-        self.changed
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    /// The host to name, and the URI to ask for.
+    fn request(&self, port: u16) -> (rustls::pki_types::ServerName<'static>, String) {
+        use rustls::pki_types::ServerName;
+        let named = self.host.as_deref().map(|host| host.trim_end_matches('.'));
+        let (host, name) = named
+            .and_then(|host| Some((host, ServerName::try_from(String::from(host)).ok()?)))
+            .unwrap_or_else(|| {
+                let host = "ship.local";
+                (host, ServerName::try_from(host).expect("a valid DNS name"))
+            });
+        let path = self.path.trim_start_matches('/');
+        (name, alloc::format!("wss://{host}:{port}/{path}"))
     }
 }
 
@@ -627,28 +161,29 @@ pub struct Node {
     tls: ShipTls,
     trust: TrustStore,
     handshake: HandshakeConfig,
-    /// Peers whose pending pairing a user has said no to, consumed by the handshake that
-    /// was waiting. A refusal is about *this* attempt: the peer may ask again, and the
-    /// user may answer differently.
-    refusals: Mutex<Vec<Ski>>,
-    /// Peers whose handshake is holding, waiting on a trust decision right now.
-    ///
-    /// One entry per waiting *handshake*, so a peer that dialled twice appears twice —
-    /// which is the truth an installer's screen should show, and what makes the entry
-    /// disappear when its own handshake ends rather than when some other one does.
-    pending: Mutex<Vec<PendingPeer>>,
-    /// Bumped whenever `pending` changes, so a user interface can wait rather than poll.
+    /// Changes while the node runs, when a certificate update begins.
+    key_material: Mutex<Option<OwnKeys>>,
+    /// The handshakes running right now, and what has been decided about them.
+    handshakes: Mutex<Handshakes>,
+    /// Bumped whenever [`pending_peers`](Self::pending_peers) changes, so a user interface
+    /// can wait rather than poll.
     pending_changed: watch::Sender<u64>,
 }
 
-/// A peer that has proved who it is and is waiting for somebody to approve it.
+/// What a peer in [`Node::pending_peers`] is waiting for a person to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Awaiting {
+    /// Approve its SKI: [`TrustStore::trust`], or [`Node::refuse_pairing`].
+    Trust,
+    /// Enter **its** PIN, which it requires before it exchanges data: [`Node::enter_pin`].
+    Pin,
+}
+
+/// A peer that has proved who it is and is waiting for somebody to do something.
 ///
-/// It has completed TLS — the SKI and the fingerprint are *proved*, not claimed — and has
-/// been told `hello: pending` (SHIP §13.4.4.1). While its SHIP timers allow, a person can
-/// compare these forty hex digits with the label on the box; field reports make that
-/// exchange the most common §14a commissioning failure.
-///
-/// Answer with [`TrustStore::trust`] or [`Node::refuse_pairing`].
+/// It has completed TLS — the SKI and the fingerprint are *proved*, not claimed. While the
+/// SHIP timers allow, a person can compare these forty hex digits with the label on the box;
+/// field reports make that exchange the most common §14a commissioning failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingPeer {
     /// The Subject Key Identifier of the peer's public key: what SHIP §12.2 trusts, and
@@ -659,21 +194,95 @@ pub struct PendingPeer {
     /// The other identity SHIP knows a node by (Pairing Service §10.2), and the one a QR
     /// code carries as `FPH256`. A peer may be admitted on either.
     pub fingerprint: Fingerprint,
+    /// What it is waiting for.
+    pub awaiting: Awaiting,
 }
 
-/// Keeps a [`PendingPeer`] listed for as long as its handshake is waiting.
+#[derive(Debug, Default)]
+struct Handshakes {
+    next_id: u64,
+    running: Vec<Running>,
+    /// PINs a person has entered, each until the peer it belongs to has been sent it.
+    pins: BTreeMap<Ski, HeldPin>,
+}
+
+/// One handshake between the end of TLS and the start of data exchange.
+#[derive(Debug)]
+struct Running {
+    id: u64,
+    peer: PeerIdentity,
+    awaiting: Option<Awaiting>,
+    verdict: Option<Verdict>,
+}
+
+/// Why a running handshake is to end.
 ///
-/// Dropped when the handshake ends however it ends — approved, refused, timed out, socket
-/// gone, or the caller's future cancelled — because a list of peers waiting for a decision
-/// that nobody is waiting for any more is worse than no list.
-pub(crate) struct PendingGuard<'a> {
-    node: &'a Node,
-    ski: Ski,
+/// Addressed to the handshake rather than to the SKI: a verdict exists only while there is
+/// somebody to hear it, so it cannot outlast its occasion and turn away a later attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// A person said no.
+    Refused,
+    /// The same peer has started newer ones, and a node runs only so many.
+    Superseded,
 }
 
-impl Drop for PendingGuard<'_> {
+/// A handshake's entry in its [`Node`], for as long as the handshake runs.
+///
+/// Dropped when the handshake ends however it ends, a cancelled future included.
+pub(crate) struct Registration<'a> {
+    node: &'a Node,
+    id: u64,
+    peer: PeerIdentity,
+}
+
+impl Registration<'_> {
+    /// What has been decided about this handshake, if anything.
+    pub(crate) fn verdict(&self) -> Option<Verdict> {
+        let handshakes = self.node.handshakes();
+        handshakes.running.iter().find(|r| r.id == self.id)?.verdict
+    }
+
+    /// Lists the peer as waiting for a person, or takes it off the list.
+    pub(crate) fn set_awaiting(&self, awaiting: Option<Awaiting>) -> Option<PendingPeer> {
+        {
+            let mut handshakes = self.node.handshakes();
+            let entry = handshakes.running.iter_mut().find(|r| r.id == self.id)?;
+            if entry.awaiting == awaiting {
+                return None;
+            }
+            entry.awaiting = awaiting;
+        }
+        self.node.note_pending_changed();
+        Some(self.peer.awaiting(awaiting?))
+    }
+
+    /// Takes the peer off the list if approval is what it was waiting for.
+    pub(crate) fn trust_granted(&self) {
+        let waiting = self
+            .node
+            .handshakes()
+            .running
+            .iter()
+            .any(|r| r.id == self.id && r.awaiting == Some(Awaiting::Trust));
+        if waiting {
+            self.set_awaiting(None);
+        }
+    }
+
+    /// The PIN a person has entered for this peer.
+    pub(crate) fn pin(&self) -> Option<HeldPin> {
+        self.node.handshakes().pins.get(&self.peer.ski).cloned()
+    }
+}
+
+impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.node.forget_pending(&self.ski);
+        self.node
+            .handshakes()
+            .running
+            .retain(|running| running.id != self.id);
+        self.node.note_pending_changed();
     }
 }
 
@@ -689,8 +298,8 @@ impl Node {
             ship_id,
             tls,
             trust,
-            refusals: Mutex::new(Vec::new()),
-            pending: Mutex::new(Vec::new()),
+            key_material: Mutex::default(),
+            handshakes: Mutex::default(),
             pending_changed: watch::Sender::new(0),
         }
     }
@@ -702,13 +311,42 @@ impl Node {
     /// rides in every `hello` and a renewal reaches peers over the connections the old
     /// certificate still secures.
     #[must_use]
-    pub fn key_material(mut self, keys: crate::ship::OwnKeys) -> Self {
-        self.handshake.key_material = Some(keys);
+    pub fn key_material(self, keys: OwnKeys) -> Self {
+        self.set_key_material(keys);
         self
     }
 
+    /// Replaces the key material that every connection from now on announces.
+    ///
+    /// Connections that are already open keep theirs:
+    /// [`Hub::announce_key_material`](super::Hub::announce_key_material) does both.
+    pub fn set_key_material(&self, keys: OwnKeys) {
+        *self
+            .key_material
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keys);
+    }
+
+    /// What a handshake that starts now is configured with.
+    fn handshake_now(&self) -> HandshakeConfig {
+        HandshakeConfig {
+            key_material: self.current_key_material(),
+            ..self.handshake.clone()
+        }
+    }
+
+    pub(super) fn current_key_material(&self) -> Option<OwnKeys> {
+        self.key_material
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Overrides the handshake timers, for a device with unusual constraints.
-    pub fn handshake_config(mut self, config: HandshakeConfig) -> Self {
+    pub fn handshake_config(mut self, mut config: HandshakeConfig) -> Self {
+        if let Some(keys) = config.key_material.take() {
+            self.set_key_material(keys);
+        }
         self.handshake = HandshakeConfig {
             ship_id: config.ship_id.or_else(|| Some(self.ship_id.clone())),
             ..config
@@ -740,30 +378,55 @@ impl Node {
         &self.trust
     }
 
-    /// Refuses a peer whose handshake is waiting for a decision.
+    fn handshakes(&self) -> std::sync::MutexGuard<'_, Handshakes> {
+        self.handshakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Refuses a peer whose handshake is waiting for a person.
     ///
     /// The other answer to a pending pairing. Approving is
-    /// [`trust_store().trust(ski)`](TrustStore::trust); this tells the waiting handshake to
-    /// abort with `hello: aborted` instead, so the peer learns it was turned down rather
-    /// than timing out. It says nothing about the future — the peer may ask again — and
-    /// nothing at all about a peer that is not currently waiting.
-    pub fn refuse_pairing(&self, ski: Ski) {
-        if let Ok(mut refusals) = self.refusals.lock()
-            && !refusals.contains(&ski)
-        {
-            refusals.push(ski);
+    /// [`trust_store().trust(ski)`](TrustStore::trust); this ends every handshake that is
+    /// waiting on this peer, with `hello: aborted`, so the peer learns it was turned down
+    /// rather than timing out. It says nothing about the future — the peer may ask again —
+    /// and does nothing at all about a peer that is not currently waiting. Returns whether
+    /// one was.
+    pub fn refuse_pairing(&self, ski: Ski) -> bool {
+        let mut refused = false;
+        for running in &mut self.handshakes().running {
+            if running.peer.ski == ski && running.awaiting.is_some() {
+                running.verdict = Some(Verdict::Refused);
+                refused = true;
+            }
         }
+        self.trust.touch();
+        refused
+    }
+
+    /// Supplies a peer's PIN, as a person read it off that peer's label or a QR code.
+    ///
+    /// The peer is sent it when it asks (SHIP §13.4.4.3), and only at a user trust of 32 or
+    /// more (§12.5). Entering it before connecting is as good as entering it while the peer
+    /// is [waiting](Awaiting::Pin). It is held in memory until then and discarded once sent.
+    pub fn enter_pin(&self, ski: Ski, pin: impl Into<String>) {
+        self.handshakes().pins.insert(ski, HeldPin(pin.into()));
         self.trust.touch();
     }
 
-    /// The peers whose handshake is waiting on a trust decision right now.
+    /// Discards a peer's PIN: it has been sent, or the peer has none.
+    pub(crate) fn discard_pin(&self, ski: &Ski) {
+        self.handshakes().pins.remove(ski);
+    }
+
+    /// The peers whose handshake is waiting for a person right now.
     ///
     /// **This is what a box shows an installer** (see [`PendingPeer`]).
     ///
     /// Every peer here is also reported once through the
     /// [`TrustReporter`](super::TrustReporter) a call to
     /// [`accept_reporting`](Self::accept_reporting) or
-    /// [`connect_reporting`](Self::connect_reporting) passed, if it passed one. This is
+    /// [`connect_over_reporting`](Self::connect_over_reporting) passed, if it passed one. This is
     /// the same thing for a caller that would rather ask than be told — a plain
     /// [`accept`](Self::accept) fills it in too.
     ///
@@ -784,10 +447,11 @@ impl Node {
     /// # }
     /// ```
     pub fn pending_peers(&self) -> Vec<PendingPeer> {
-        self.pending
-            .lock()
-            .map(|pending| pending.clone())
-            .unwrap_or_default()
+        self.handshakes()
+            .running
+            .iter()
+            .filter_map(|running| Some(running.peer.awaiting(running.awaiting?)))
+            .collect()
     }
 
     /// Wakes whenever [`pending_peers`](Self::pending_peers) changes.
@@ -801,41 +465,43 @@ impl Node {
         self.pending_changed.subscribe()
     }
 
-    /// Lists a peer as waiting, and keeps it listed until the guard is dropped.
-    pub(crate) fn note_pending(&self, peer: PendingPeer) -> PendingGuard<'_> {
-        let ski = peer.ski;
-        if let Ok(mut pending) = self.pending.lock() {
-            // Bounded by the connections the caller is running: a `Hub` caps those with
-            // `MAX_PENDING_TRUST`, and a consumer driving `accept` itself decides how many
-            // handshakes it starts. Nothing a peer sends adds an entry on its own.
-            pending.push(peer);
-        }
-        self.pending_changed
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
-        PendingGuard { node: self, ski }
-    }
-
-    /// Drops one waiting entry for `ski` — the one whose handshake has ended.
-    fn forget_pending(&self, ski: &Ski) {
-        if let Ok(mut pending) = self.pending.lock()
-            && let Some(index) = pending.iter().position(|peer| &peer.ski == ski)
-        {
-            pending.remove(index);
-        }
+    fn note_pending_changed(&self) {
         self.pending_changed
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    /// Takes a refusal for `ski`, if one was recorded.
-    pub(crate) fn take_refusal(&self, ski: &Ski) -> bool {
-        let Ok(mut refusals) = self.refusals.lock() else {
-            return false;
+    /// Enters a handshake whose peer has just proved who it is.
+    ///
+    /// A peer runs at most [`MAX_CONNECTIONS_PER_PEER`] of them. One more ends the oldest,
+    /// not the newest: a device that lost power twice in a minute has left two dead
+    /// handshakes behind and is on the third.
+    pub(crate) fn register(&self, peer: PeerIdentity) -> Registration<'_> {
+        let id = {
+            let mut handshakes = self.handshakes();
+            let mut same: Vec<&mut Running> = handshakes
+                .running
+                .iter_mut()
+                .filter(|r| r.peer.ski == peer.ski && r.verdict.is_none())
+                .collect();
+            if same.len() >= MAX_CONNECTIONS_PER_PEER {
+                same[0].verdict = Some(Verdict::Superseded);
+            }
+            handshakes.next_id += 1;
+            let id = handshakes.next_id;
+            handshakes.running.push(Running {
+                id,
+                peer,
+                awaiting: None,
+                verdict: None,
+            });
+            id
         };
-        let Some(index) = refusals.iter().position(|s| s == ski) else {
-            return false;
-        };
-        refusals.remove(index);
-        true
+        self.trust.touch();
+        Registration {
+            node: self,
+            id,
+            peer,
+        }
     }
 
     /// The part of an "EEBUS reset" this crate can perform: forgetting every peer.
@@ -874,63 +540,56 @@ impl Node {
         &self,
         address: impl ToSocketAddrs,
     ) -> Result<ShipConnection, ConnectionError> {
-        self.connect_reporting(address, None).await
-    }
-
-    /// [`connect`](Self::connect), telling `report` when the peer turns out to be one
-    /// this node has not approved.
-    ///
-    /// The dialling half of [`accept_reporting`](Self::accept_reporting); see there.
-    ///
-    /// Cancel-safe, like [`connect`](Self::connect).
-    pub async fn connect_reporting(
-        &self,
-        address: impl ToSocketAddrs,
-        report: Option<TrustReporter>,
-    ) -> Result<ShipConnection, ConnectionError> {
-        let stream = TcpStream::connect(address).await?;
-        // SHIP §10.2: Nagle would delay the small control messages the handshake is made
-        // of behind an acknowledgement that has nothing to do with them.
-        stream.set_nodelay(true)?;
-        self.connect_over_reporting(stream, report).await
+        let addresses = tokio::net::lookup_host(address).await?.collect();
+        let endpoint = Endpoint {
+            addresses,
+            host: None,
+            path: DEFAULT_PATH.into(),
+            ski: None,
+        };
+        let (stream, _) = endpoint.open().await?;
+        self.connect_over_reporting(stream, &endpoint, None).await
     }
 
     /// Runs the stack over a socket that is already open.
     ///
     /// Useful for a transport this crate does not provide — a test harness, a tunnel, a
     /// serial bridge — and it is what [`connect`](Self::connect) does once it has a
-    /// socket.
-    ///
-    /// Cancel-safe, like [`connect`](Self::connect).
-    pub async fn connect_over(&self, stream: TcpStream) -> Result<ShipConnection, ConnectionError> {
-        self.connect_over_reporting(stream, None).await
-    }
-
-    /// [`connect_over`](Self::connect_over), telling `report` when the peer turns out to
-    /// be one this node has not approved.
+    /// socket. `endpoint` says what to call the peer; `report` is told when the peer turns
+    /// out to need a person, as [`accept_reporting`](Self::accept_reporting) describes.
     ///
     /// Cancel-safe, like [`connect`](Self::connect).
     pub async fn connect_over_reporting(
         &self,
         stream: TcpStream,
+        endpoint: &Endpoint,
         report: Option<TrustReporter>,
     ) -> Result<ShipConnection, ConnectionError> {
         let connector = TlsConnector::from(self.tls.client_config()?);
+        // SHIP §10.2: Nagle would delay the small control messages the handshake is made
+        // of behind an acknowledgement that has nothing to do with them.
+        stream.set_nodelay(true)?;
+        let (server_name, uri) = endpoint.request(stream.peer_addr()?.port());
 
         // TLS and the upgrade have no timer of their own, and SHIP's start only once they
         // are done: a peer that accepts the socket and then says nothing would hold this
         // dial for ever.
         let (socket, peer) = bounded(async {
-            // SHIP §9.5 requires SNI to be sent; a SHIP server is required to ignore it,
-            // so any syntactically valid name serves.
-            let server_name =
-                rustls::pki_types::ServerName::try_from("ship.local").expect("a valid DNS name");
-            let stream = connector.connect(server_name, stream).await?;
+            let stream = connector
+                .connect(server_name, stream)
+                .await
+                .map_err(tls_failure)?;
             // The certificate `rustls` kept is the peer's identity: SHIP trusts a Subject
             // Key Identifier, not a name.
             let peer = PeerIdentity::of(stream.get_ref().1)?;
+            if let Some(expected) = endpoint.ski
+                && !self.is_same_peer(&expected, &peer.ski)
+            {
+                let found = peer.ski;
+                return Err(ConnectionError::UnexpectedPeer { expected, found });
+            }
 
-            let mut request = alloc::format!("wss://ship.local{DEFAULT_PATH}")
+            let mut request = uri
                 .into_client_request()
                 .map_err(ConnectionError::WebSocket)?;
             request.headers_mut().insert(
@@ -952,8 +611,7 @@ impl Node {
         run_handshake(
             socket,
             Role::Client,
-            self.handshake.clone(),
-            self.trust_for(&peer),
+            self.handshake_now(),
             peer,
             self,
             report,
@@ -1015,7 +673,7 @@ impl Node {
         // opens a socket and sends nothing needs no key, no pairing and no SKI, and every
         // socket it holds is a slot of the hub's connection cap.
         let (socket, peer) = bounded(async {
-            let stream = acceptor.accept(stream).await?;
+            let stream = acceptor.accept(stream).await.map_err(tls_failure)?;
             let peer = PeerIdentity::of(stream.get_ref().1)?;
             let socket = tokio_tungstenite::accept_hdr_async_with_config(
                 tokio_rustls::TlsStream::Server(stream),
@@ -1030,8 +688,7 @@ impl Node {
         run_handshake(
             socket,
             Role::Server,
-            self.handshake.clone(),
-            self.trust_for(&peer),
+            self.handshake_now(),
             peer,
             self,
             report,
@@ -1055,33 +712,22 @@ impl Node {
         Ok(TcpListener::bind(address).await?)
     }
 
-    /// Whether a peer that has just completed TLS is one this node will talk to, and at
-    /// what level.
-    ///
-    /// Two ways in, and they are equal in standing. The SKI is classic SHIP §12.2. The
-    /// certificate fingerprint is the Pairing Service §10.2, which says that matching it
-    /// "SHALL be seen like a successful trust in an SKI from the perspective of the SHIP
-    /// specification" — so a control unit paired that way reaches the data phase without
-    /// anybody having compared forty hex digits. Matching it also records the SKI, which
-    /// is what every table in this crate is keyed by.
-    ///
-    /// The **level** comes from what the store recorded (§12.3.2, Table 10). A peer added
-    /// with [`TrustStore::trust`] is `user verified`, because that is what approving a SKI
-    /// off a screen is; a control unit trusted through the Pairing Service is a
-    /// commissioning mechanism and is recorded as such. It matters at the next phase but
-    /// one: §12.5 forbids sending this node's PIN to a peer below user trust 32, and a
-    /// stack whose trust is a boolean has nothing to check that against.
+    /// Whether two SKIs name one device: a renewal gives it a second.
+    fn is_same_peer(&self, one: &Ski, other: &Ski) -> bool {
+        one == other
+            || self
+                .trust
+                .get(one)
+                .is_some_and(|peer| peer.keys.contains(other))
+    }
+
+    /// Whether a peer that has completed TLS is one this node will talk to, and at what
+    /// level: what the [`TrustStore`] says of its two identities, or pending.
     pub(crate) fn trust_for(&self, peer: &PeerIdentity) -> Trust {
-        if let Some(known) = self.trust.get(&peer.ski) {
-            return Trust::Trusted(known.trust);
+        match self.trust.admit(peer.ski, &peer.fingerprint) {
+            Some(level) => Trust::Trusted(level),
+            None => Trust::Pending,
         }
-        if self.trust.is_certificate_trusted(&peer.fingerprint) {
-            self.trust.observe_unit_ski(&peer.fingerprint, peer.ski);
-            // Pairing Service §10.2 admits the unit on a fingerprint a user scanned off a
-            // QR code, which Table 10 calls `commissioned`.
-            return Trust::Trusted(TrustLevel::commissioned(COMMISSIONING_TRUST));
-        }
-        Trust::Pending
     }
 }
 
@@ -1099,6 +745,14 @@ pub(crate) struct PeerIdentity {
 }
 
 impl PeerIdentity {
+    fn awaiting(self, awaiting: Awaiting) -> PendingPeer {
+        PendingPeer {
+            ski: self.ski,
+            fingerprint: self.fingerprint,
+            awaiting,
+        }
+    }
+
     /// Reads both identities off a completed TLS connection.
     fn of(state: &rustls::CommonState) -> Result<Self, ConnectionError> {
         Ok(Self {

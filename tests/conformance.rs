@@ -115,7 +115,8 @@ fn cf_cs_init() -> (ControllableSystem, Duration) {
     let cs = ControllableSystem::new(
         CsConfig::new(FCAPL_03, PFSDM).with_nominal_max(APCL_MAX),
         now,
-    );
+    )
+    .unwrap();
     assert_eq!(cs.state(), LimitationState::Init);
     (cs, now)
 }
@@ -264,7 +265,7 @@ fn atc_lpc_com_pt_egconnection_002() {
         pair.now += secs(200);
         pair.pump.handle_timeout(&mut pair.pump_engine, pair.now);
         assert_eq!(
-            pair.pump.system().state(),
+            pair.pump.system(direction).unwrap().state(),
             LimitationState::FailsafeState,
             "CF_CS_FS"
         );
@@ -283,7 +284,7 @@ fn atc_lpc_com_pt_egconnection_002() {
         pair.advance(secs(11));
 
         assert_eq!(
-            pair.pump.system().state(),
+            pair.pump.system(direction).unwrap().state(),
             LimitationState::UnlimitedControlled,
             "a heartbeat and a following limit write, within sixty seconds of each other"
         );
@@ -306,7 +307,7 @@ fn atc_lpc_com_pt_egmessages_001() {
         let device = pair.device();
         pair.advance(secs(1));
         assert_eq!(
-            pair.pump.system().state(),
+            pair.pump.system(direction).unwrap().state(),
             LimitationState::UnlimitedControlled
         );
 
@@ -317,9 +318,12 @@ fn atc_lpc_com_pt_egmessages_001() {
             .expect("a valid limit");
         pair.advance(secs(1));
 
-        assert_eq!(pair.pump.system().state(), LimitationState::Limited);
         assert_eq!(
-            pair.pump.system().effective_limit(),
+            pair.pump.system(direction).unwrap().state(),
+            LimitationState::Limited
+        );
+        assert_eq!(
+            pair.pump.system(direction).unwrap().effective_limit(),
             EffectiveLimit::active(APCL_03)
         );
         assert_eq!(
@@ -352,7 +356,7 @@ fn atc_lpc_com_pt_egmessages_003() {
             // §2.10 holds a guard to one write every five minutes.
             pair.advance(limitation::MIN_WRITE_INTERVAL + secs(1));
             assert_eq!(
-                pair.pump.system().effective_limit(),
+                pair.pump.system(direction).unwrap().effective_limit(),
                 EffectiveLimit::active(*limit),
                 "round {round}"
             );
@@ -385,8 +389,22 @@ fn atc_lpc_com_pt_egmessages_004() {
         pair.commission();
         pair.advance(secs(1));
 
-        assert_eq!(pair.pump.system().config().failsafe_watts(), 3_500.0);
-        assert_eq!(pair.pump.system().config().failsafe_duration, FCAPL_DUR_02);
+        assert_eq!(
+            pair.pump
+                .system(direction)
+                .unwrap()
+                .config()
+                .failsafe_watts(),
+            3_500.0
+        );
+        assert_eq!(
+            pair.pump
+                .system(direction)
+                .unwrap()
+                .config()
+                .failsafe_duration,
+            FCAPL_DUR_02
+        );
     }
 }
 
@@ -518,9 +536,9 @@ fn atc_lpc_com_pt_csconnection_004() {
     assert_eq!(cs.config().failsafe_duration, FCAPL_DUR_02);
 }
 
-/// A Failsafe Duration Minimum above this device's own maximum is *evaluated* — accepted
-/// and clamped, or refused, but not ignored. This implementation refuses, which is the
-/// second of the two branches the test case permits. [LPC-TS-014], [LPC-TS-015],
+/// A Failsafe Duration Minimum above this device's own maximum is refused, and the device
+/// then holds its maximum: the longest protection it can give the Energy Guard that asked
+/// for more. [LPC-TS-014], [LPC-TS-015],
 /// [LPC-TS-015/1], [LPC-TS-016]
 #[test]
 fn atc_lpc_com_pt_csconnection_005() {
@@ -534,8 +552,8 @@ fn atc_lpc_com_pt_csconnection_005() {
     );
     assert_eq!(
         cs.config().failsafe_duration,
-        PFSDM,
-        "[LPC-022/5]: the device reports the value it actually holds"
+        MFSDM,
+        "[LPC-022/5]: refused, and set to the device's maximum"
     );
 
     // And the ceiling is the one the device declared, not merely the specification's.
@@ -545,17 +563,15 @@ fn atc_lpc_com_pt_csconnection_005() {
             ..CsConfig::new(FCAPL_03, PFSDM)
         },
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     modest.on_heartbeat(secs(1));
     modest.on_limit_write(&LimitWrite::deactivated(), LocalDecision::Apply, secs(2));
     assert_eq!(
         modest.on_failsafe_duration_write(secs(12 * 3_600), secs(3)),
         WriteOutcome::Rejected(NackReason::DurationOutOfRange)
     );
-    assert!(
-        MFSDM > secs(6 * 3_600),
-        "the specification's own ceiling is higher"
-    );
+    assert_eq!(modest.config().failsafe_duration, secs(6 * 3_600));
 }
 
 /// Every valid limit value is evaluated and accepted, including one above the device's
@@ -577,7 +593,7 @@ fn atc_lpc_com_pt_csconnection_007() {
 
 /// The failsafe limit and duration are evaluated correctly across their data sets:
 /// FCAPL_DUR_01 is below the two-hour floor and refused, FCAPL_DUR_02 is inside the range
-/// and accepted, FCAPL_DUR_03 is above the ceiling and refused. [LPC-TS-001],
+/// and accepted, FCAPL_DUR_03 is above the ceiling: refused, and the maximum applies. [LPC-TS-001],
 /// [LPC-TS-015/1], [LPC-TS-016], [LPC-TS-038]
 #[test]
 fn atc_lpc_com_pt_csconnection_008() {
@@ -596,11 +612,11 @@ fn atc_lpc_com_pt_csconnection_008() {
     }
 
     let expectations = [
-        (FCAPL_DUR_01, false),
-        (FCAPL_DUR_02, true),
-        (FCAPL_DUR_03, false),
+        (FCAPL_DUR_01, false, PFSDM),
+        (FCAPL_DUR_02, true, FCAPL_DUR_02),
+        (FCAPL_DUR_03, false, MFSDM),
     ];
-    for (duration, accepted) in expectations {
+    for (duration, accepted, held) in expectations {
         let (mut cs, mut now) = cf_cs_unl_cntrl();
         now += secs(1);
         assert_eq!(
@@ -608,6 +624,7 @@ fn atc_lpc_com_pt_csconnection_008() {
             accepted,
             "{duration:?}"
         );
+        assert_eq!(cs.config().failsafe_duration, held, "{duration:?}");
     }
 }
 
@@ -694,7 +711,8 @@ fn atc_lpc_com_pt_csunlcntrl_002() {
             .with_contractual_max(30_000.0)
             .on_cem(),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
 
     let reported = limitation::nominal_max(&manager).expect("a CEM publishes its contract");
     assert_eq!(reported, NominalMax::contractual(30_000.0));
@@ -703,7 +721,8 @@ fn atc_lpc_com_pt_csunlcntrl_002() {
         "[LPC-TS-038]: the value is at or above zero"
     );
 
-    let published = limitation::constraints(&manager, lpc::DIRECTION);
+    let published =
+        limitation::constraints(&limitation::Systems::one(lpc::DIRECTION, manager.clone()));
     assert_eq!(
         limitation::read_constraints(&published, lpc::DIRECTION),
         Some(NominalMax::contractual(30_000.0))
@@ -728,7 +747,7 @@ fn atc_lpc_com_pt_csunlcntrl_003() {
         limitation::nominal_max(&cs),
         Some(NominalMax::device(APCL_MAX))
     );
-    let published = limitation::constraints(&cs, lpc::DIRECTION);
+    let published = limitation::constraints(&limitation::Systems::one(lpc::DIRECTION, cs.clone()));
     assert_eq!(
         limitation::read_constraints(&published, lpc::DIRECTION),
         Some(NominalMax::device(APCL_MAX))
@@ -883,7 +902,8 @@ fn atc_lpc_com_pt_csunlauto_002() {
             .with_contractual_max(30_000.0)
             .on_cem(),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     manager.on_heartbeat(secs(1));
     manager.on_limit_write(&LimitWrite::deactivated(), LocalDecision::Apply, secs(2));
     manager.handle_timeout(secs(2) + limitation::HEARTBEAT_TIMEOUT);
@@ -1194,7 +1214,8 @@ fn atc_lpc_ins1_pt_cstransition1_001() {
                 .with_contractual_max(30_000.0)
                 .on_cem(),
             Duration::ZERO,
-        );
+        )
+        .unwrap();
         cs.on_heartbeat(secs(10));
         assert_eq!(
             cs.on_limit_write(&LimitWrite::deactivated(), LocalDecision::Apply, secs(11)),
@@ -2239,12 +2260,7 @@ const UNCOVERED: [(Specification, &[&str]); 3] = [
     (
         Specification::Ship,
         &[
-            "TC_SHIP_CONN_001",
             "TC_SHIP_ROLE_003",
-            "TC_SHIP_SEC_001",
-            "TC_SHIP_SEC_002",
-            "TC_SHIP_CMI_001",
-            "TC_SHIP_CMI_002",
             "TC_SHIP_AMDATA_002",
             "TC_SHIP_AMDATA_003",
             "TC_SHIP_AMDATA_004",
@@ -2253,9 +2269,7 @@ const UNCOVERED: [(Specification, &[&str]); 3] = [
     (
         Specification::Spine,
         &[
-            "TC_SPINE_COMP_001",
             "TC_SPINE_COMP_004",
-            "TC_SPINE_DATA_004",
             "TC_SPINE_DDISC_002",
             "TC_SPINE_ENTITY_001",
             "TC_SPINE_ENTITY_002",

@@ -71,6 +71,7 @@ use crate::spine::{LocalFeature, Operations};
 use crate::usecases::addressing::{KeyIds, ParameterIds};
 use crate::usecases::descriptor::{ActorRole, FunctionUse, Scenario, Support, UseCaseDescriptor};
 
+use super::charging::{ELECTRICAL_CONNECTION, POWER_BAND_ID};
 use super::{actors, names};
 
 /// The version this implementation speaks.
@@ -85,11 +86,12 @@ pub const ASYMMETRIC_CHARGING_KEY: DeviceConfigurationKeyId = DeviceConfiguratio
 /// The `identificationId` this implementation gives the car's address.
 pub const IDENTIFICATION_ID: IdentificationId = IdentificationId(1);
 
-/// The `electricalConnectionId` scenario 6's power band is published under.
-pub const ELECTRICAL_CONNECTION: ElectricalConnectionId = ElectricalConnectionId(1);
-
-/// The `parameterId` of that band.
-pub const POWER_PARAMETER: ElectricalConnectionParameterId = ElectricalConnectionParameterId(1);
+/// The `parameterId` of scenario 6's power band, on the car's one electrical connection.
+///
+/// Apart from those of the phase currents, which share the feature
+/// (see [`charging`](super::charging)).
+pub const POWER_PARAMETER: ElectricalConnectionParameterId =
+    ElectricalConnectionParameterId(POWER_BAND_ID);
 
 /// How the car and the charging station talk to each other ([EVCC-004]).
 ///
@@ -97,7 +99,7 @@ pub const POWER_PARAMETER: ElectricalConnectionParameterId = ElectricalConnectio
 /// else can be asked of it. A car on IEC 61851 has a pilot wire: a current can be
 /// suggested to it and nothing can be read back. A car on ISO 15118 has a data link, and
 /// [`evsoc`](super::evsoc) and coordinated charging become possible.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CommunicationStandard {
     /// `iso15118-2ed1`: ISO 15118-2, first edition.
     Iso15118Ed1,
@@ -107,15 +109,14 @@ pub enum CommunicationStandard {
     Iec61851,
     /// A value this version of the specification does not define.
     ///
-    /// Kept rather than refused: the list is open, and a manager that cannot name a car's
-    /// protocol can still limit its current. Discarding it would leave a user interface
-    /// showing "unknown" where the car said something specific.
-    Other(&'static str),
+    /// Kept as the car sent it: the list is open, and a manager that cannot name a car's
+    /// protocol can still limit its current and show the user what the car said.
+    Other(String),
 }
 
 impl CommunicationStandard {
     /// The string that crosses the wire, as `value.string` (Table 6).
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Iso15118Ed1 => "iso15118-2ed1",
             Self::Iso15118Ed2 => "iso15118-2ed2",
@@ -136,7 +137,7 @@ impl CommunicationStandard {
             "iso15118-2ed2" => Self::Iso15118Ed2,
             "iec61851" => Self::Iec61851,
             "" => return None,
-            _ => Self::Other("other"),
+            other => Self::Other(other.into()),
         })
     }
 
@@ -146,7 +147,7 @@ impl CommunicationStandard {
     /// for a state of charge or given a charging plan, however willing the energy manager
     /// is. An unrecognised standard answers `false`, because assuming a data link that is
     /// not there produces requests nothing will ever answer.
-    pub const fn has_data_link(self) -> bool {
+    pub const fn has_data_link(&self) -> bool {
         matches!(self, Self::Iso15118Ed1 | Self::Iso15118Ed2)
     }
 }
@@ -309,7 +310,7 @@ impl EvProfile {
     /// The two key values of scenarios 2 and 3 (Table 7).
     pub fn key_values(&self) -> CmdData {
         let mut entries = Vec::new();
-        if let Some(standard) = self.communication_standard {
+        if let Some(standard) = &self.communication_standard {
             entries.push(DeviceConfigurationKeyValueData {
                 key_id: Some(COMMUNICATION_STANDARD_KEY),
                 value: Some(DeviceConfigurationKeyValueValue {
@@ -423,6 +424,7 @@ impl EvProfile {
     /// not exist produces requests nothing answers.
     pub fn supports_data_exchange(&self) -> bool {
         self.communication_standard
+            .as_ref()
             .is_some_and(CommunicationStandard::has_data_link)
     }
 }
@@ -466,8 +468,8 @@ pub struct EvReader {
     parameters: ParameterIds,
     /// Configuration values as they arrived, by the car's own `keyId`.
     key_values: Vec<(DeviceConfigurationKeyId, DeviceConfigurationKeyValueValue)>,
-    /// Permitted value sets as they arrived, by the car's own `parameterId`.
-    ranges: Vec<(ElectricalConnectionParameterId, (f64, Option<f64>))>,
+    /// Permitted value sets as they arrived, by the car's own identifiers.
+    ranges: Vec<(ParameterKey, (f64, Option<f64>))>,
 }
 
 impl EvReader {
@@ -520,9 +522,10 @@ impl EvReader {
                     .iter()
                     .flatten()
                 {
-                    let Some(id) = entry.parameter_id else {
+                    let Some(parameter) = entry.parameter_id else {
                         continue;
                     };
+                    let id = (entry.electrical_connection_id, parameter);
                     let Some(range) = entry
                         .permitted_value_set
                         .iter()
@@ -603,14 +606,23 @@ impl EvReader {
     /// also publishes a per-phase current parameter has two, and taking whichever came
     /// first would clamp a charging power to a band in amperes.
     fn resolve_ranges(&mut self) {
-        let Some(parameter) = self.parameters.by_scope(&ScopeType::AcPowerTotal) else {
-            return;
-        };
-        if let Some((_, band)) = self.ranges.iter().find(|(id, _)| *id == parameter) {
-            self.profile.charging_power = Some(*band);
-        }
+        self.profile.charging_power = self
+            .parameters
+            .all()
+            .filter(|known| known.scope == Some(ScopeType::AcPowerTotal))
+            .find_map(|known| {
+                let key = (known.connection, known.parameter);
+                self.ranges.iter().find(|(id, _)| *id == key)
+            })
+            .map(|(_, band)| *band);
     }
 }
+
+/// A parameter's identifiers: a `parameterId` is unique within its connection only.
+type ParameterKey = (
+    Option<ElectricalConnectionId>,
+    ElectricalConnectionParameterId,
+);
 
 // ---- the features a car serves ---------------------------------------------------
 
@@ -1015,7 +1027,7 @@ mod tests {
             "a pilot wire and nothing else"
         );
         assert!(
-            !CommunicationStandard::Other("something-new").has_data_link(),
+            !CommunicationStandard::Other("something-new".into()).has_data_link(),
             "assuming a data link that may not be there produces requests nothing answers"
         );
 
@@ -1023,23 +1035,21 @@ mod tests {
         assert!(a_car().supports_data_exchange());
     }
 
-    /// Table 6 fixes the three strings; an unfamiliar one is kept rather than refused.
+    /// Table 6 fixes the three strings; an unfamiliar one is kept as the car sent it.
     #[test]
-    fn the_communication_standard_round_trips_and_survives_an_unknown_value() {
+    fn the_communication_standard_round_trips_and_keeps_an_unknown_value() {
         for standard in [
             CommunicationStandard::Iso15118Ed1,
             CommunicationStandard::Iso15118Ed2,
             CommunicationStandard::Iec61851,
         ] {
             assert_eq!(
-                CommunicationStandard::read(standard.as_str()),
-                Some(standard)
+                CommunicationStandard::read(standard.as_str()).as_ref(),
+                Some(&standard)
             );
         }
-        assert_eq!(
-            CommunicationStandard::read("iso15118-20"),
-            Some(CommunicationStandard::Other("other"))
-        );
+        let unknown = CommunicationStandard::read("iso15118-20").unwrap();
+        assert_eq!(unknown.as_str(), "iso15118-20");
         assert_eq!(CommunicationStandard::read(""), None);
     }
 

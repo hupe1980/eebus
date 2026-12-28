@@ -1,8 +1,9 @@
 +++
 title = "Inverters, PV and batteries"
-description = "MOI, MPS and MOB: what an inverter, a PV string and a battery report. COB: controlling the battery."
+description = "MOI, MPS and MOB report what an inverter, a PV string and a battery do. COB controls the battery: setpoints, failsafe values and the grid frame."
 weight = 95
 [extra]
+seo_title = "EEBUS for inverters, PV and batteries: MOI, MPS, MOB, COB"
 group = "Use cases"
 +++
 
@@ -69,16 +70,24 @@ known-safe number rather than towards the last thing it was told.
 A manager may control a battery in either of two frames:
 
 ```rust
-use eebus::usecases::cob::{ControlMode, SetpointWrite};
+use eebus::usecases::cob::{ControlMode, Frame, SetpointWrite};
 
 // "Charge at 3 kW."
 inverter.on_control_mode(ControlMode::Power, true, now);
-inverter.on_setpoint(&SetpointWrite::active(3_000.0), true, now);
+inverter.on_setpoint(Frame::Power, &SetpointWrite::active(3_000), true, now);
 
 // Or: "hold the grid connection at zero, and work the rest out yourself."
 inverter.on_control_mode(ControlMode::Pcc, true, now);
-inverter.on_setpoint(&SetpointWrite::active(0.0), true, now);
+inverter.on_setpoint(Frame::Pcc, &SetpointWrite::active(0), true, now);
 ```
+
+Each frame has a setpoint, a default, a failsafe value and constraints of its own, because a
+number that is right in one is wrong in the other: 0 W at the battery idles it, and 0 W at the
+grid connection has it follow the house. A setpoint written for the frame that is not in force
+applies once that frame is. A manager may not choose `auto`, the inverter's own logic.
+
+`CobConfig::new` takes the `Bounds` of both frames; `with_default(frame, watts)` and
+`with_failsafe(frame, watts)` set the values the inverter falls back to, 0 W otherwise.
 
 `pcc` suits self-consumption optimisation: the inverter, which reacts to the grid
 connection in milliseconds, does the arithmetic.
@@ -100,12 +109,17 @@ milliwatt). `ScaledNumber::to_i64()` returns whole watts without float arithmeti
 
 ```rust
 use eebus::usecases::cob::{self, SetpointWrite};
+use eebus::usecases::write_entries;
 
 // The CEM: discharge at 2.5 kW for fifteen minutes, against the inverter's own setpoint id.
 let write = SetpointWrite::active_for(-2_500, fifteen_minutes);
 let payload = cob::setpoint_write_data(&write, inverter_setpoint_id);
-engine.write(&inverter_setpoint_feature, &cem_setpoint_client, payload, false, now);
+write_entries(&mut engine, &cem_client, &inverter_setpoint_feature, payload, now);
 ```
+
+`usecases::write_entries` sends the entry alone where the peer takes partial writes, and
+otherwise the peer's whole list with this entry changed: a full write replaces the list, so the
+other frame's setpoint would be lost.
 
 **Which setpoint `power` mode uses depends on the machine.** A *battery inverter* has only
 an AC side, so [COB-011] sets AC power. A *hybrid inverter* also has PV strings on its DC
@@ -114,8 +128,9 @@ bus, so [COB-012] sets DC power and the AC side is whatever the sun leaves over.
 
 ## Deactivated is not zero
 
-[COB-917]: a deactivated setpoint hands the inverter to its **default setpoint**, which is a configured number — not nought, and not the last thing
-the manager said. `EffectiveControl` names which of the four is driving the machine:
+[COB-917]: a deactivated setpoint hands the inverter to its **default setpoint**, a configured number: not zero, and not the last thing the manager
+said. The frame in force decides which default. `EffectiveControl` names what is driving the
+machine:
 
 ```rust
 EffectiveControl::Setpoint(value)   // the manager's number, exactly

@@ -4,6 +4,168 @@ Notable changes to `eebus`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [semantic](https://semver.org/), with the usual pre-1.0 caveat that a minor bump may break.
 
+## [0.20.0] — 2026-12-28
+
+### Security
+
+- **Authentication bypass fixed. Upgrade from every earlier version.** A node's SKI was read
+  from its certificate instead of computed from its key. Certificates are self-signed, so
+  anyone on the network could state a paired node's SKI and be accepted as that node. The SKI
+  is now always the SHA-1 of the public key (SHIP §12.2), and a certificate that states
+  another one is refused with `CertError::SkiMismatch`.
+- **A datagram without a source device bypassed the binding check.** It could write any
+  writable data of the device it reached. The hub now fills in the device it authenticated,
+  and the engine discards a datagram without one.
+- A paired peer could panic the engine by announcing a very long `maxResponseDelay`.
+- A stranger could keep an approval slot by announcing long waiting times. The hello phase
+  now ends after 30 minutes at the latest (`HELLO_LIMIT`).
+- A car that publishes a power range beside its current range could panic the overload guard.
+
+### Added
+
+- **The mandatory cipher suite.** `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`, which SHIP §9.1
+  requires and `rustls` lacks. Peers that offer nothing else can connect. It is used only
+  with them. Tested against OpenSSL in both roles.
+- TLS failures have names: `ConnectionError::NoCommonCipherSuite`, `TlsRefused(alert)` and
+  `CertificateRefused`, in both roles.
+- `Endpoint`: a dial presents the host name and path the peer announced (SHIP §10.2) and
+  falls back to its next address.
+- `HubEvent::PinRequested` and `PinRejected`, answered with `enter_pin`: a PIN can be typed in
+  while the peer waits.
+- `Disconnect::Removed`: a peer that removed this node says so, and is not dialled again.
+- **One appliance, both directions.** `ControllableSystemActor` serves LPC, LPP or both on
+  one entity, as a storage inverter needs.
+- `EnergyGuardActor::require_all` is a standing requirement: it also reaches devices that are
+  away or appear later.
+- `EnergyGuardActor::expedite(&device, direction)` sends one limit without the five-minute
+  spacing.
+- `GuardEvent::RequirementMissing` and `GuardEvent::BindingRefused`.
+- The guard writes whole lists to a device that takes no partial write.
+- `SpineEvent::UpdateUnresolved`: a partial update that cannot be applied. The engine keeps
+  what it knew and reads the function whole.
+- `Engine::cancel_request`, `Engine::request_for`, `LocalEntity::remove_feature`.
+- Partial updates and reads addressed by selectors, including OHPCF's `sequenceId`.
+- One guard limits every car of a wallbox: `locate_all` finds them, `UnitId` names them.
+- One `EvActor` plays OPEV and OSCEV together: `ceiling()` binds, `offer()` does not.
+- COB keeps a setpoint, default, failsafe value and constraints per frame, and has builders
+  for its heartbeat, constraints and maximum charge and discharge power.
+- OHPCF publishes when a process may run (Table 11's `scheduleConstraints`).
+- `UnitLost` in the monitoring and HVAC actors, when an entity goes.
+- Integers written as floating-point tokens (`4.2e3`) are read, exactly or not at all.
+- `tests/spine_test_specification.rs`: 21 cases of the SPINE test specification, step by step.
+- Nightly CI runs the interop suite at `eebus-go`'s `dev` head and reports how far the pin is
+  behind.
+
+### Changed
+
+- **Breaking:**
+
+  | | 0.19 | 0.20 |
+  |---|---|---|
+  | `ControllableSystem::new` | `-> Self` | `-> Result<Self, InvalidCsConfig>` |
+  | `ControllableSystemActor::builder` | `(system, direction, features)` | `(features)`, then `.consumption(system)`, `.production(system)` or both |
+  | `ControllableSystemBuilder::install` | `-> ControllableSystemActor` | `-> Result<ControllableSystemActor, InvalidSystems>` |
+  | `ControllableSystemActor::system()`, `system_mut()` | `&ControllableSystem` | `(direction) -> Option<&ControllableSystem>` |
+  | `ControllableSystemActor::direction()` | one direction | `directions()` |
+  | `ControllableSystemActor::interrupt` | `(engine, reason, now)` | `(engine, direction, reason, now)` |
+  | `handle_event`, `handle_event_with`, `handle_timeout` on it | `Option<CsEvent>` | `Vec<CsEvent>` |
+  | the policy closure of `handle_event_with` | `(&LimitWrite)` | `(Direction, &LimitWrite)` |
+  | `CsEvent::{LimitDecided, StateChanged, LimitUnreadable}` | no direction | `direction`; an `Option` on `LimitUnreadable` |
+  | `limitation::{LIMIT_ID, FAILSAFE_LIMIT_KEY, CHARACTERISTIC_ID}` | constants | `limit_id(direction)`, `failsafe_limit_key_id(direction)`, `characteristic_id(direction)` |
+  | `limit_description` | `(direction)` | `limit_descriptions(&Systems)` |
+  | `limit_data`, `constraints`, `failsafe_values`, `failsafe_descriptions` | a `&ControllableSystem`, a direction, or both | `&Systems`: `Systems::one(direction, system)` |
+  | `LimitRecord::direction` | `Direction` | `Option<Direction>` |
+  | `LimitRecord::outcome` | `WriteOutcome` | `LimitAnswer`: `Accepted`, `Refused(reason)`, `Unanswered` |
+  | `Hub::peer_keys`, `Hub::restore_peer_keys` | the application stores them | removed: part of each `TrustedPeer` in the `TrustStore` |
+  | `TrustedPeer::ski` | a field | `ski()`; `keys` holds every SKI |
+  | `TrustStore::all` | | removed |
+  | `HandshakeConfig::peer_pin` | a PIN set in advance | `Node::enter_pin`, `Hub::enter_pin` |
+  | `Hub::disconnect` | | `Hub::close` |
+  | `Disconnect::Duplicate` | | removed: a second connection ends without ending the peer |
+  | `Node::connect_over`, `connect_reporting` | `(stream, …)`, `(address, …)` | `connect_over_reporting(stream, &Endpoint, report)` |
+  | dialling | `SocketAddr` | `impl Into<Endpoint>`; `"…".parse::<SocketAddr>()?` needs its type |
+  | `ship::policy::newest` | | removed; `resolve` takes the connections |
+  | `Engine::modify_entity` | `(address, now)` after changing the device | `(address, \|entity\| …, now)`; tells peers exactly what changed |
+  | `Relations::remove_binding`, `remove_subscription` and the like | | `release_bindings(client, server)`, `release_subscriptions(client, server)` |
+  | `model::rfe::{restrict_list_by_selectors, restrict_list_by_elements, restrict_plain, delete_entries}` | | `restrict_list`, `restrict_value`, `delete_from_list`, `delete_from_value` |
+  | `OverloadGuardActor::require` | `(device, currents)` | `(engine, &unit, purpose, currents, now) -> Result<(), RequireError>`; sends at once |
+  | `emobility::charging::locate` | first car, one purpose | `locate_all(remote) -> Vec<EvPeer>` |
+  | `EvActor::new` | one purpose, one safe current | `(load_control, electrical_connection, phases, range)`, then `.with_overload_protection(..)`, `.with_self_consumption(..)` or both |
+  | `EvActor::charging()` | `&EvCharging` | `charging(purpose) -> Option<&EvCharging>`, `ceiling()`, `offer()` |
+  | `handle_event` of the monitoring, HVAC and overload-guard actors | `Option<…>` | `(engine, event, now) -> Vec<…>` |
+  | `CobConfig::new` | `(kind, failsafe_duration)` | `(kind, failsafe_duration, power: Bounds, pcc: Bounds)` |
+  | COB `on_setpoint`, `setpoint`, `with_default`, `with_failsafe` | one value for both frames | take a `Frame` first |
+  | `Flexibility::offered` | `(watts)` | `(watts, window)`; `data` and `apply` take `now` |
+  | `ChargingSummary::new` | without a period or shares | `(period, energy_wh, cost, currency, from_grid, self_produced)` |
+  | `Battery::apply` | keeps the last value | `Battery::of(&readings, nominal_capacity)` |
+  | `CommunicationStandard::Other` | `&'static str`, always `"other"` | `String`: what the car sent |
+  | `MsgCounterTracker`, `CounterCheck` | | removed: SPINE §5.2.3.1 does not judge counters |
+  | `CmdData::delete`, `ScaledNumber::normalized`, `FeatureError::Mismatch`, `LocalDevice::with_feature_set` | | removed |
+  | `Hub::announce_key_material`, `ShipConnection::send_key_material`, `queue_key_material`, `Handshake::send_key_material` | send what the node was built with | take the `OwnKeys` to announce; `Node::set_key_material` for later connections |
+  | `RawJson::encode`, `RawJson::decode` | | removed: `from_string` and `get` |
+  | `ShipTls::mandatory_suite_available`, `tls::MANDATORY_SUITE` | | removed: the suite is always offered |
+
+- ⚠️ **Silent:** `require_all` replaces requirements stated per device.
+- ⚠️ **Silent:** a timed limit written again carries the time it has left. It used to start
+  over.
+- ⚠️ **Silent:** 16 functions no longer announce `read.partial`; a client had nothing to select
+  by. 125 of 142 remain.
+- ⚠️ **Silent:** an unmergeable update no longer arrives as `DataNotified`.
+- ⚠️ **Silent:** the server picks the cipher suite by its own preference, not the client's.
+- ⚠️ **Silent:** a charging limit below the car's minimum pauses the car. Both sides used to
+  raise it to the minimum, so an overloaded fuse stayed overloaded.
+- ⚠️ **Silent:** COB refuses a request for `auto` ([COB-030/3]) and keeps its mode when it
+  refuses one ([COB-906]).
+- ⚠️ **Silent:** on an appliance limited in both directions, production uses `limitId` 2 and
+  failsafe `keyId` 3, also when it is served alone.
+
+### Fixed
+
+- A failsafe duration above the appliance's maximum is refused and the maximum takes effect
+  ([LPC-022/5]). The old value used to stay.
+- A failsafe or limit write is applied whole or not at all. A refused write could leave its
+  first value in force.
+- Two nodes that dial each other at once keep one connection and the session on it.
+- A certificate update can begin while the node runs. `Hub::announce_key_material` could only
+  repeat the keys the node was built with.
+- A renewed certificate keeps the peer's name, level and revocation. It used to be a second
+  peer, which stayed trusted when the first was forgotten.
+- A peer that hangs up at once is dialled with a growing delay, not in a loop.
+- A stale address no longer disturbs the peer that has it now.
+- Revoking trust aborts a handshake that is past hello.
+- PIN penalties survive a reconnection and a restart.
+- A close is confirmed, and its reason is read.
+- An opening read that went unanswered is retried on its own connection, and dropped with it.
+- mDNS records live two minutes, as SHIP asks.
+- A pairing request that came too early is evaluated when its time comes.
+- `Paired` is reported before the disconnection of the unit it replaces, not after.
+- A heartbeat that arrives after the 120 s timeout no longer hides the missed failsafe.
+- A changed limit is sent after the peer's response time, not after the 21-minute retry
+  ladder of the limit it replaces.
+- A refused or unanswered opening limit write is repeated.
+- A release is written again after the device was silent.
+- A limit write cut off by a lost connection is in the audit log, as `Unanswered`.
+- A call addressed to another device is no longer executed.
+- Either partner can release a binding or a subscription, by feature, entity or device.
+- Measurements that differ only in `valueType` are separate entries.
+- A failed partial update no longer erases the state before it.
+- A partial OHPCF notification is merged into the offer it names. It used to replace every
+  offer.
+- A discovery update addressed by selectors is followed by a full read. It used to be misread.
+- When a peer removes an entity, its data, bindings, subscriptions and undecided writes go
+  too. The next car at that address used to inherit them.
+- A new charging limit is sent at once, not with the next heartbeat.
+- A charging limit for fewer phases releases the others. They used to keep the old limit.
+- An active charging limit without a value is refused. It used to lift the limit.
+- A car reads the guard's heartbeat and state when it connects, and starts a session clean.
+- OPEV, OSCEV, EVCC and EVSOC on one car no longer overwrite each other's data.
+- Measurements that arrive before their descriptions are kept.
+- A state of charge the car reports as faulty is no longer replaced by the last good one.
+- An OHPCF start time counts down. A late reader used to get the original delay.
+- A restarted peer's datagrams are no longer dropped as duplicates.
+- A list longer than the engine keeps is refused before it is merged, not after.
+- Stating the same limit again no longer resets the retry backoff.
+
 ## [0.19.0] — 2026-12-18
 
 ### Added
@@ -2079,6 +2241,7 @@ that the code did not keep.
 First tagged version. SHIP transport, SPINE model and engine, the Tokio runtime, and six
 use cases: LPC, LPP, MPC, MGCP, EVSECC and OPEV.
 
+[0.20.0]: https://github.com/hupe1980/eebus/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/hupe1980/eebus/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/hupe1980/eebus/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/hupe1980/eebus/compare/v0.16.0...v0.17.0

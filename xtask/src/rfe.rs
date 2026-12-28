@@ -138,11 +138,12 @@ fn render(all: &[String], rows: &BTreeMap<String, Row>) -> String {
     out.push_str(
         "+++\n\
          title = \"Which functions can be exchanged in part\"\n\
-         description = \"The generated Restricted Function Exchange table: every SPINE \
-         function this crate can serve a filtered read, a partial write or a filtered \
-         delete on, and every function it cannot.\"\n\
+         description = \"Every SPINE function by whether eebus serves a filtered read, a \
+         partial write and a filtered delete on it: the generated Restricted Function \
+         Exchange table.\"\n\
          weight = 65\n\
          [extra]\n\
+         seo_title = \"SPINE restricted function exchange, function by function\"\n\
          group = \"Protocol\"\n\
          +++\n\n",
     );
@@ -196,13 +197,13 @@ fn render(all: &[String], rows: &BTreeMap<String, Row>) -> String {
     let _ = write!(
         out,
         "\n## Whole function only\n\n\
-         The schemas give {} no selectors and no elements filter, so there is nothing to \
-         narrow {} by. A feature serving one announces `read` without `partial`, and a peer \
-         that sends a filter for it is answered `errorNumber` 8, so no client acts on a \
-         reply it thinks was filtered.\n\n",
+         {} cannot be narrowed: the schemas give no filter for {}, or none that can be \
+         matched against identified entries. A feature serving one announces `read` without \
+         `partial`, and a peer that sends a filter for it is answered `errorNumber` 8, so no \
+         client acts on a reply it thinks was filtered.\n\n",
         match uncovered.len() {
-            1 => "one function".to_string(),
-            n => format!("these **{n}** functions"),
+            1 => "One function".to_string(),
+            n => format!("These **{n}** functions"),
         },
         if uncovered.len() == 1 { "it" } else { "them" },
     );

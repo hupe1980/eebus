@@ -3,6 +3,7 @@ title = "Embedded targets"
 description = "eebus on a microcontroller: the no_std + alloc protocol core, run on a Cortex-M4F in CI with flash, RAM, heap and stack budgets."
 weight = 120
 [extra]
+seo_title = "EEBUS on microcontrollers: no_std on Cortex-M"
 group = "Deployment"
 +++
 

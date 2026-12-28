@@ -8,7 +8,7 @@
 #![cfg(feature = "runtime")]
 
 use eebus::runtime::{Node, TrustStore, TrustedPeer};
-use eebus::ship::Ski;
+use eebus::ship::{CURVE_SECP256R1, OwnKeys, Ski};
 
 fn ski(byte: u8) -> Ski {
     format!("{:038}{byte:02x}", 0)
@@ -102,7 +102,7 @@ fn forgetting_one_peer_leaves_the_others() {
 
     assert!(!store.is_trusted(&ski(1)));
     assert!(store.is_trusted(&ski(2)));
-    assert_eq!(store.all(), [ski(2)]);
+    assert_eq!(store.len(), 1);
 }
 
 /// §12.5: only the first peer to present a valid PIN may become the commissioning tool.
@@ -142,4 +142,99 @@ fn only_the_first_peer_to_prove_the_pin_may_commission() {
         store.award_pin_trust(&second).map(|l| l.second_factor),
         Some(TrustLevel::SECOND_FACTOR_PIN_FIRST)
     );
+}
+
+/// Forgetting the commissioning tool does not make the second factor of 32 available
+/// again, and neither does a restart: §12.5 names a factory reset and nothing less.
+#[test]
+fn only_a_reset_reopens_the_pin_award() {
+    use eebus::ship::TrustLevel;
+
+    let store = TrustStore::with([ski(1), ski(2)]);
+    store.award_pin_trust(&ski(1)).expect("a known peer");
+    store.forget(&ski(1));
+    let store = TrustStore::from_json(&store.to_json().unwrap()).unwrap();
+    assert_eq!(
+        store.award_pin_trust(&ski(2)).map(|l| l.second_factor),
+        Some(TrustLevel::SECOND_FACTOR_PIN_LATER)
+    );
+}
+
+// ---- one device, one record, several keys (SHIP §12.1.3.3) -------------------------
+
+/// A peer that is `current`, and announces `successor`.
+fn renewing(current: Ski, successor: Ski) -> OwnKeys {
+    let mut keys = OwnKeys::new(current);
+    keys.begin_update(successor).expect("a first update");
+    keys
+}
+
+/// A renewed key is trusted as the device it belongs to: same level, same name, one record.
+///
+/// §12.1.3.3 has the foreign SKIs "stored together with the trust level of the sender". A
+/// device commissioned at 32 that came back at some other level could suddenly be sent a
+/// PIN, or refused one.
+#[test]
+fn a_renewed_key_inherits_the_record() {
+    use eebus::ship::TrustLevel;
+
+    let store = TrustStore::new();
+    let mut peer = TrustedPeer::new(ski(1))
+        .named("Wallbox")
+        .at_level(TrustLevel::AUTO_ACCEPT);
+    peer.invalid_pins = 4;
+    store.remember(peer);
+
+    let mut keys = renewing(ski(1), ski(2));
+    let update = store
+        .update_keys(&ski(1), &keys.to_message(), CURVE_SECP256R1)
+        .expect("a newer announcement");
+    assert_eq!(update.trust, [ski(2)]);
+    assert_eq!(store.len(), 1, "one device is one record");
+    let renewed = store.get(&ski(2)).expect("by the new key");
+    assert_eq!(renewed, store.get(&ski(1)).expect("and by the old one"));
+    assert_eq!(renewed.trust, TrustLevel::AUTO_ACCEPT);
+    assert_eq!(renewed.name.as_deref(), Some("Wallbox"));
+    assert_eq!(renewed.invalid_pins, 4, "and what it owes");
+
+    let restored = TrustStore::from_json(&store.to_json().unwrap()).unwrap();
+    assert_eq!(restored.peers(), store.peers(), "counter and keys persist");
+
+    // The transition ends: the retired key opens nothing.
+    keys.complete_update();
+    let update = store
+        .update_keys(&ski(1), &keys.to_message(), CURVE_SECP256R1)
+        .expect("the switch");
+    assert_eq!(update.untrust, [ski(1)]);
+    assert!(!store.is_trusted(&ski(1)));
+    assert!(store.is_trusted(&ski(2)));
+}
+
+/// Revoking a device revokes every key it has.
+#[test]
+fn forgetting_a_peer_by_either_key_removes_both() {
+    for named in [ski(1), ski(2)] {
+        let store = TrustStore::with([ski(1), ski(3)]);
+        let keys = renewing(ski(1), ski(2));
+        store.update_keys(&ski(1), &keys.to_message(), CURVE_SECP256R1);
+        store.forget(&named);
+        assert!(!store.is_trusted(&ski(1)) && !store.is_trusted(&ski(2)));
+        assert!(store.is_trusted(&ski(3)));
+    }
+}
+
+/// A peer speaks for its own keys: an announcement naming another record's is refused
+/// whole, or one device could take over, and then retire, somebody else's trust.
+#[test]
+fn a_peer_cannot_announce_another_peers_key() {
+    let store = TrustStore::with([ski(1), ski(2)]);
+    let grab = renewing(ski(1), ski(2)).to_message();
+    assert_eq!(store.update_keys(&ski(1), &grab, CURVE_SECP256R1), None);
+    assert_eq!(store.len(), 2);
+    assert_eq!(store.get(&ski(1)).unwrap().keys.update_counter(), 0);
+
+    // Nor does a stranger get in by announcing anything.
+    let stranger = renewing(ski(8), ski(9)).to_message();
+    assert_eq!(store.update_keys(&ski(8), &stranger, CURVE_SECP256R1), None);
+    assert!(!store.is_trusted(&ski(9)));
 }

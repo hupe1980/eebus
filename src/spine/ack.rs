@@ -52,9 +52,9 @@ pub const fn ack_scope(classifier: CmdClassifier) -> AckScope {
 /// Whether a received message is to be answered with a `result`.
 ///
 /// `ack_request` is the message's `ackRequest` element and `error` the outcome of
-/// processing it. The rule is §5.2.5.1's four conditions taken together: the classifier
-/// must permit an acknowledgement, the outcome must be within the scope that classifier
-/// allows, and the sender must have asked for one.
+/// processing it. The classifier has to permit an acknowledgement and the outcome has to be
+/// within its scope (§5.2.5.1). A success is reported when the sender asked; a failure is
+/// always reported.
 ///
 /// ```
 /// use eebus::model::CmdClassifier;
@@ -73,8 +73,9 @@ pub const fn ack_scope(classifier: CmdClassifier) -> AckScope {
 pub fn owes_ack(classifier: CmdClassifier, ack_request: bool, error: ErrorNumber) -> bool {
     match ack_scope(classifier) {
         AckScope::None => false,
-        // An error indication is owed whether or not it was asked for: §5.2.4 says the
-        // obligation to report a failure is independent of `ackRequest`.
+        // §5.2.4 owes a failed read its error whether or not `ackRequest` was set. The other
+        // classifiers owe theirs only on request, and are told anyway: nothing forbids it,
+        // and a limit refused in silence looks like a limit in force.
         AckScope::ApplicationErrorOnly => !error.is_success(),
         AckScope::ApplicationSuccessOrError | AckScope::TransmissionSuccessOrError => {
             ack_request || !error.is_success()
@@ -86,9 +87,9 @@ pub fn owes_ack(classifier: CmdClassifier, ack_request: bool, error: ErrorNumber
 mod tests {
     use super::*;
 
-    /// `TC_SPINE_DATA_007`: a successful read is answered by its reply, not by a result.
+    /// A successful read is answered by its reply, not by a result.
     #[test]
-    fn tc_spine_data_007_ack_request_is_ignored_for_a_successful_read() {
+    fn ack_request_is_ignored_for_a_successful_read() {
         assert!(!owes_ack(CmdClassifier::Read, true, ErrorNumber::None));
         assert!(!owes_ack(CmdClassifier::Read, false, ErrorNumber::None));
     }
@@ -103,17 +104,17 @@ mod tests {
         ));
     }
 
-    /// `TC_SPINE_DATA_005`: a notify carrying `ackRequest` is acknowledged.
+    /// A notify carrying `ackRequest` is acknowledged.
     #[test]
-    fn tc_spine_data_005_notify_datagrams_are_acknowledged_on_request() {
+    fn notify_datagrams_are_acknowledged_on_request() {
         assert!(owes_ack(CmdClassifier::Notify, true, ErrorNumber::None));
         assert!(!owes_ack(CmdClassifier::Notify, false, ErrorNumber::None));
     }
 
-    /// `TC_SPINE_DATA_006` and `TC_SPINE_DATA_008`: a result is never answered, in
+    /// A result is never answered, in
     /// either direction. Answering one would produce an unbounded exchange.
     #[test]
-    fn tc_spine_data_006_008_results_are_never_answered() {
+    fn results_are_never_answered() {
         for error in [ErrorNumber::None, ErrorNumber::General] {
             assert!(!owes_ack(CmdClassifier::Result, true, error));
             assert!(!owes_ack(CmdClassifier::Result, false, error));

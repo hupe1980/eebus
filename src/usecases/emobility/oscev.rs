@@ -7,7 +7,7 @@
 //! the car watches, and an error state.
 //!
 //! The wire is nearly identical to OPEV: the same per-phase ceilings in amperes on the same
-//! `LoadControl` feature, the same four-second heartbeat, the same fallback. Two elements
+//! `LoadControl` feature and the same four-second heartbeat. Two elements
 //! differ, and a car that confuses them behaves badly in a way that is hard to see:
 //!
 //! * `limitCategory` is **`recommendation`**, not `obligation`. A car that reads it as an
@@ -15,9 +15,11 @@
 //!   passes — having been *offered* free power, not *limited* to it.
 //! * `scopeType` is **`selfConsumption`**, not `overloadProtection`.
 //!
-//! Both use cases may run over the same connection at the same time, which is the usual
-//! installation: the fuse says what the car may never exceed, and the roof says what is
-//! cheap right now. The obligation always wins, and it wins in the car.
+//! Both use cases usually run over the same connection at the same time: the fuse says what
+//! the car may never exceed, and the roof says what is cheap right now. A car playing both
+//! is one [`EvActor`](super::charging::EvActor), whose
+//! [`offer`](super::charging::EvActor::offer) never exceeds its
+//! [`ceiling`](super::charging::EvActor::ceiling).
 //!
 //! ```
 //! use core::time::Duration;
@@ -25,12 +27,14 @@
 //! use eebus::usecases::emobility::charging::{ChargingCurrents, EvCharging};
 //! use eebus::usecases::emobility::oscev;
 //!
-//! // The same machine as OPEV, pointed at the other reason.
-//! let mut ev = EvCharging::new(ChargingCurrents::same(6.0), Duration::ZERO);
+//! // The same machine as OPEV. Without a manager to rely on there is simply no offer.
+//! let mut ev = EvCharging::new(ChargingCurrents::default(), Duration::ZERO);
 //! let now = Duration::from_secs(1);
 //! ev.on_heartbeat(now);
 //! ev.on_limit(ChargingCurrents::same(12.0), now);
 //! assert_eq!(ev.effective(Phase::A), Some(12.0), "the surplus on offer");
+//! ev.handle_timeout(now + Duration::from_secs(4));
+//! assert_eq!(ev.effective(Phase::A), None, "and nobody vouching for it");
 //!
 //! assert_eq!(oscev::PURPOSE.limit_category().as_str(), "recommendation");
 //! assert_eq!(oscev::PURPOSE.scope_type().as_str(), "selfConsumption");

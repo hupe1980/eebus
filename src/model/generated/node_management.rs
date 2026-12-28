@@ -65,8 +65,6 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(NodeManagementBindingDataBindingEntry => NodeManagementBindingDataSelectors {  } unsupported { binding_entry: "bindingEntry" });
-
 crate::eebus_struct! {
     /// `NodeManagementBindingDataType`.
     pub struct NodeManagementBindingData {
@@ -232,8 +230,6 @@ crate::eebus_struct! {
         "deviceDescription" => device_description: NodeManagementDestinationListDataSelectorsDeviceDescription,
     }
 }
-
-crate::eebus_selectors!(NodeManagementDestinationData => NodeManagementDestinationListDataSelectors {  } unsupported { device_description: "deviceDescription" });
 
 crate::eebus_struct! {
     /// `NodeManagementDestinationListDataType`.
@@ -655,8 +651,6 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(NodeManagementSubscriptionDataSubscriptionEntry => NodeManagementSubscriptionDataSelectors {  } unsupported { subscription_entry: "subscriptionEntry" });
-
 crate::eebus_struct! {
     /// `NodeManagementSubscriptionDataSubscriptionEntryType`.
     pub struct NodeManagementSubscriptionDataSubscriptionEntry {
@@ -822,8 +816,6 @@ crate::eebus_struct! {
         "useCaseInformation" => use_case_information: NodeManagementUseCaseDataSelectorsUseCaseInformation,
     }
 }
-
-crate::eebus_selectors!(NodeManagementUseCaseDataUseCaseInformation => NodeManagementUseCaseDataSelectors {  } unsupported { use_case_information: "useCaseInformation" });
 
 crate::eebus_struct! {
     /// `NodeManagementUseCaseDataSelectorsUseCaseInformationType`.

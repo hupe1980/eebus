@@ -22,6 +22,9 @@ mod generated;
 
 pub use generated::*;
 
+mod part_selectors;
+pub(crate) use part_selectors::complete_sequences;
+
 mod payload;
 pub use payload::*;
 

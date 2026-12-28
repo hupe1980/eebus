@@ -14,13 +14,14 @@
 //! ```no_run
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! use core::time::Duration;
+//! use std::net::SocketAddr;
 //! use eebus::runtime::{Hub, HubEvent, Node, TrustStore};
 //!
 //! # let node: Node = unimplemented!();
 //! # let engine: eebus::spine::Engine = unimplemented!();
 //! let mut hub = Hub::new(node, engine);
 //! hub.listen("0.0.0.0:4712").await?;                 // the household end listens…
-//! hub.dial("192.0.2.10:4712".parse()?);              // …and a control box is dialled
+//! hub.dial("192.0.2.10:4712".parse::<SocketAddr>()?); // …and a control box is dialled
 //!
 //! loop {
 //!     match hub.next().await? {
@@ -50,15 +51,16 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::model::{AddressDevice, Datagram, MsgCounter};
-use crate::ship::{CURVE_SECP256R1, ConnectionCloseReason, PeerKeys, Resolution, Ski};
+use crate::ship::{AbortReason, CURVE_SECP256R1, ConnectionCloseReason, Resolution, Ski};
 use crate::spine::{Engine, SpineEvent};
 
+use super::Awaiting;
 use super::connection::{ConnectionError, ShipConnection, TrustReporter};
 use super::keepalive::{self, KeepAlive};
-use super::node::Node;
-#[cfg(all(feature = "mdns", feature = "pairing"))]
-use super::node::PairedUnit;
+use super::node::{Endpoint, Node};
 use super::reconnect::reconnect_delay_for;
+#[cfg(all(feature = "mdns", feature = "pairing"))]
+use super::trust::PairedUnit;
 
 /// How long a connection may be idle before a keep-alive ping goes out.
 ///
@@ -111,6 +113,23 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// prolongation. Past four, a peer is answered `hello: aborted` at once (try again later).
 pub const MAX_PENDING_TRUST: usize = 4;
 
+/// How long a connection has to last before the redial backoff starts over.
+///
+/// Reaching data exchange proves little: a peer that opens and closes at once, for want of
+/// a slot or because it is restarting in a loop, would otherwise be dialled as fast as it
+/// hangs up. §13.4.8.1.2 asks that an immediate reconnection "SHOULD be avoided".
+pub const STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// How long the newer of two connections to a peer is given to show that it is in use,
+/// before the older one is closed regardless (§12.2.3).
+///
+/// Shorter than the three seconds after which the peer starts arbitrating by itself.
+const HANDOVER_TIME: Duration = Duration::from_secs(2);
+
+/// How many pairing requests are kept while the paired unit protects its place.
+#[cfg(all(feature = "mdns", feature = "pairing"))]
+const MAX_HELD_REQUESTS: usize = 4;
+
 /// How many untrusted peers seen on the network a hub remembers the address of.
 ///
 /// Enough to hold every device on a large installation between "found" and "approved";
@@ -124,12 +143,17 @@ const MAX_SIGHTINGS: usize = 64;
 pub enum Disconnect {
     /// The peer closed it, or the socket failed.
     Remote,
+    /// The peer closed it with `removedConnection` (SHIP §13.4.8.1.1): it has dropped this
+    /// node from its trusted devices.
+    ///
+    /// The hub stops dialling it. The trust this node has in the peer is untouched, because
+    /// that is this node's user's to withdraw; [`Hub::remember`] dials again, and so does
+    /// the peer connecting by itself, after which it is an ordinary peer once more.
+    Removed,
     /// A keep-alive ping went unanswered, or the peer stopped taking what this node sends:
     /// [`MAX_OUTBOX`](super::MAX_OUTBOX) messages waited for it, or none moved for
     /// [`WRITE_STALL_TIMEOUT`].
     Unresponsive,
-    /// It lost the double-connection arbitration of SHIP §12.2.3.
-    Duplicate,
     /// The peer named a SPINE device address that is not its own to use: it restated a
     /// different one than this connection is bound to, claimed one another connection
     /// holds, or claimed **this node's own**. Routing is by that address, so any of the
@@ -246,6 +270,22 @@ pub enum HubEvent {
         /// Which end dialled, and where the peer is.
         origin: Origin,
     },
+    /// A peer requires **its** PIN before it exchanges data, and this node has none for it.
+    ///
+    /// Ask the user for the PIN on the peer's label and answer with [`Hub::enter_pin`]
+    /// within [`PIN_WAIT`](crate::ship::PIN_WAIT), or later: a PIN entered after the
+    /// connection has timed out goes out on the next one.
+    PinRequested {
+        /// The peer.
+        peer: super::PendingPeer,
+        /// Which end dialled, and where the peer is.
+        origin: Origin,
+    },
+    /// A peer says the PIN it was sent is wrong.
+    PinRejected {
+        /// The peer.
+        ski: Ski,
+    },
     /// A peer proved it holds this node's PIN (SHIP §12.5).
     ///
     /// A second factor, and §12.5 makes the *first* peer to present one since a factory
@@ -273,6 +313,9 @@ pub enum HubEvent {
         level: crate::ship::TrustLevel,
     },
     /// A peer completed the SHIP handshake and is now connected.
+    ///
+    /// Once per peer: a second connection to a peer already connected (§12.2.3) is settled
+    /// without a word, after which [`PeerDiscovered`](Self::PeerDiscovered) comes again.
     Connected {
         /// Its SKI.
         ski: Ski,
@@ -302,6 +345,10 @@ pub enum HubEvent {
     /// This is the event an application waits for: everything addressed in SPINE needs
     /// the device part, and until the peer has said what it is there is nothing to
     /// address.
+    ///
+    /// It comes again when a second connection to the same peer has been settled (§12.2.3),
+    /// and then means the same as the first time: subscriptions and bindings start from
+    /// nothing.
     PeerDiscovered {
         /// Its SKI.
         ski: Ski,
@@ -316,14 +363,14 @@ pub enum HubEvent {
     /// for an application that persists its trust store — which it should, or the next
     /// restart forgets the renewal.
     PeerKeysUpdated {
-        /// The peer whose key material changed.
+        /// The peer whose key material changed, by the SKI it goes by from now on.
         ski: Ski,
         /// SKIs now trusted for it.
         trusted: Vec<Ski>,
         /// SKIs no longer trusted for it.
         untrusted: Vec<Ski>,
     },
-    /// A connection ended.
+    /// The last connection to a peer ended.
     Disconnected {
         /// The peer that was on it.
         ski: Ski,
@@ -401,23 +448,22 @@ pub enum HubEvent {
 enum Inbound {
     /// The listener accepted a socket; the hub decides whether to run it.
     Accepted(TcpStream),
-    /// A handshake in progress found the peer unapproved and told it to wait.
-    TrustRequested {
+    /// A handshake in progress is waiting for a person.
+    PersonNeeded {
+        id: u64,
         peer: super::PendingPeer,
         origin: Origin,
     },
     /// A handshake reached the data phase.
     Established {
+        id: u64,
         connection: Box<ShipConnection>,
         origin: Origin,
-        /// The SKI a redial was looking for.
-        expected: Option<Ski>,
     },
     /// A handshake did not.
     Failed {
+        id: u64,
         origin: Origin,
-        expected: Option<Ski>,
-        ski: Option<Ski>,
         error: ConnectionError,
     },
     #[cfg(feature = "mdns")]
@@ -440,13 +486,16 @@ enum Wake {
 /// One connection, and what the hub has learned over it.
 #[derive(Debug)]
 struct Link {
+    /// The number its handshake got when its socket was opened: a higher one is more recent
+    /// (§12.2.3), whichever finished its handshake first.
+    id: u64,
     ski: Ski,
     connection: ShipConnection,
     /// Which end opened it, which is what SHIP §8.1's reservation counts.
     origin: Origin,
     /// The peer's SPINE device address, once its discovery has answered.
     device: Option<AddressDevice>,
-    /// When the connection was established, for the double-connection rule.
+    /// When the connection was established, for the redial backoff.
     opened: Duration,
     /// The last sign of life — a frame or an answered ping — for the keep-alive.
     last_seen: Duration,
@@ -455,7 +504,7 @@ struct Link {
     /// The discovery requests still outstanding, which have no device address to route
     /// by and so are routed by counter.
     bootstrap: Vec<MsgCounter>,
-    /// Whether the peer has been reported as discovered.
+    /// Whether the peer has answered the opening discovery here.
     announced: bool,
     /// Whether this connection has already asked the peer for its key material.
     asked_for_keys: bool,
@@ -491,32 +540,41 @@ struct Duplicate {
     /// and it has nothing left to do but ping again. §12.2.3 says it closes the older
     /// one itself, and this is what remembers that the round has been run.
     probed: bool,
+    /// When there is next something to decide.
+    next: Duration,
 }
 
 /// A peer this hub is expected to stay connected to.
 #[derive(Clone, Debug)]
 struct Known {
     ski: Ski,
-    address: SocketAddr,
-    /// The mDNS instance it was discovered under, where it was discovered at all.
-    ///
-    /// A withdrawal names the instance and nothing else, so this is what ties one back to
-    /// the SKI it belongs to.
-    instance: Option<String>,
-    /// How many attempts have failed since the last success.
+    /// Where the application said it is. mDNS does not touch it.
+    configured: Option<Endpoint>,
+    /// Where mDNS says it is, and under which instance name. A withdrawal names the
+    /// instance and nothing else.
+    discovered: Option<(String, Endpoint)>,
+    /// How many attempts have failed since the last connection that lasted.
     attempts: u32,
-    /// When to dial next, if it is not connected.
-    next_attempt: Duration,
-    /// Whether a dial is running in the background right now.
-    dialing: bool,
+    /// When to dial next, if it is not connected. [`None`] once the peer has said it
+    /// removed this node.
+    next_attempt: Option<Duration>,
+    /// The handshake dialling it right now.
+    dialing: Option<u64>,
+}
+
+impl Known {
+    fn endpoints(&self) -> Vec<Endpoint> {
+        let discovered = self.discovered.iter().map(|(_, endpoint)| endpoint);
+        self.configured.iter().chain(discovered).cloned().collect()
+    }
 }
 
 /// An untrusted peer seen on the network, kept so an approval can dial it.
 #[derive(Clone, Debug)]
 struct Sighting {
     ski: Ski,
-    address: SocketAddr,
     instance: String,
+    endpoint: Endpoint,
 }
 
 /// `devA`'s end of the SHIP Pairing Service, and the §4.3 policy over it.
@@ -531,20 +589,29 @@ struct Pairing {
     /// reach its unit for fifteen minutes, and a hub that has just started has been
     /// unable to reach it for exactly as long as it has been running.
     last_exchange: Option<Duration>,
+    /// Requests for this node that arrived while the gate was shut, by instance name.
+    ///
+    /// mDNS reports a request when it appears and not again while it stays, so one that is
+    /// passed over is not seen a second time.
+    held: Vec<(String, Vec<(String, String)>)>,
 }
 
 #[cfg(all(feature = "mdns", feature = "pairing"))]
 impl Pairing {
-    /// Whether `addCu` requests are being processed at all (Pairing Service §4.3).
+    /// When `addCu` requests are processed again (Pairing Service §4.3).
     ///
-    /// Off while the pairing is working, which is what stops a captured or malicious
+    /// Not while the pairing is working, which is what stops a captured or malicious
     /// announcement breaking a pairing that is doing its job — the specification is
-    /// explicit that this matters most when the secret is static. On again only once the
-    /// paired unit has been unreachable for [`REPLACEABLE_AFTER`](crate::ship::pairing::REPLACEABLE_AFTER),
+    /// explicit that this matters most when the secret is static. Again once the paired
+    /// unit has been unreachable for [`REPLACEABLE_AFTER`](crate::ship::pairing::REPLACEABLE_AFTER),
     /// which is how a broken control unit gets replaced without a factory reset.
-    fn accepting(&self, paired: bool, now: Duration) -> bool {
+    fn accepts_at(&self, paired: bool) -> Duration {
         use crate::ship::pairing::REPLACEABLE_AFTER;
-        !paired || now >= self.last_exchange.unwrap_or(Duration::ZERO) + REPLACEABLE_AFTER
+        if paired {
+            self.last_exchange.unwrap_or(Duration::ZERO) + REPLACEABLE_AFTER
+        } else {
+            Duration::ZERO
+        }
     }
 }
 
@@ -565,8 +632,6 @@ pub struct Hub {
     known: Vec<Known>,
     /// Untrusted peers the network has announced, waiting on an approval.
     sightings: Vec<Sighting>,
-    /// What is known about each peer's key material (SHIP §12.1.3).
-    peer_keys: Vec<(Ski, PeerKeys)>,
     pending: VecDeque<HubEvent>,
     /// Which connection the loop polls first, rotated so that one busy peer cannot keep
     /// the others waiting behind it.
@@ -582,12 +647,14 @@ pub struct Hub {
     in_flight_accepted: usize,
     /// Handshakes held in the SHIP pending state, waiting on a decision.
     ///
-    /// Keyed by [`Origin`] rather than by SKI, because that is what the outcome comes
-    /// back with: a handshake that fails before reaching the data phase reports where it
-    /// was, and the SKI is remembered here so the failure can still name the peer.
-    /// Bounded by [`MAX_PENDING_TRUST`] — an unapproved peer holds a connection slot on
-    /// nobody's authority, so the number of them is not left to whoever is on the wire.
-    awaiting_trust: Vec<(Origin, Ski)>,
+    /// Keyed by handshake, because that is what the outcome comes back with; the SKI is
+    /// remembered so a failure can still name the peer. Bounded by [`MAX_PENDING_TRUST`]
+    /// peers — an unapproved peer holds a connection slot on nobody's authority, so the
+    /// number of them is not left to whoever is on the wire — with at most
+    /// [`MAX_CONNECTIONS_PER_PEER`] handshakes each.
+    awaiting_trust: Vec<(u64, Ski)>,
+    /// The number the next background handshake gets.
+    next_handshake: u64,
     /// The mDNS instance name this node's own announcement arrived under.
     ///
     /// Kept for one reason: a `Found` that was suppressed must have its `Lost` suppressed
@@ -615,7 +682,6 @@ impl Hub {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             known: Vec::new(),
             sightings: Vec::new(),
-            peer_keys: Vec::new(),
             pending: VecDeque::new(),
             turn: 0,
             inbox,
@@ -623,6 +689,7 @@ impl Hub {
             in_flight_dialed: 0,
             in_flight_accepted: 0,
             awaiting_trust: Vec::new(),
+            next_handshake: 0,
             #[cfg(feature = "mdns")]
             own_instance: None,
             #[cfg(all(feature = "mdns", feature = "pairing"))]
@@ -686,9 +753,14 @@ impl Hub {
         });
     }
 
-    /// The peers currently connected.
+    /// The peers currently connected, each once.
     pub fn peers(&self) -> impl Iterator<Item = Ski> + '_ {
-        self.links.iter().map(|l| l.ski)
+        let links = &self.links;
+        links
+            .iter()
+            .enumerate()
+            .filter(|(index, link)| !links[..*index].iter().any(|l| l.ski == link.ski))
+            .map(|(_, link)| link.ski)
     }
 
     /// The SPINE device address of a connected peer, once discovery has answered.
@@ -737,22 +809,32 @@ impl Hub {
         self.node.trust_store().trust(ski);
         if let Some(index) = self.sightings.iter().position(|s| s.ski == ski) {
             let sighting = self.sightings.remove(index);
-            self.remember(ski, sighting.address);
-            if let Some(known) = self.known.iter_mut().find(|k| k.ski == ski) {
-                known.instance = Some(sighting.instance);
-            }
+            self.note_discovered(ski, sighting.instance, sighting.endpoint);
         }
     }
 
     /// Refuses a peer whose handshake is waiting on a decision.
     ///
-    /// The other answer to [`HubEvent::TrustRequested`]: the peer is told `hello: aborted`
+    /// The other answer to [`HubEvent::TrustRequested`] and [`HubEvent::PinRequested`]: the peer is told `hello: aborted`
     /// and the connection ends, reported as [`HubEvent::HandshakeFailed`]. It says nothing
     /// about the future — the peer may dial again and be asked about again — and it does
     /// not forget a SKI already in the trust store; that is
     /// [`TrustStore::forget`](super::TrustStore::forget).
     pub fn refuse(&self, ski: Ski) {
         self.node.refuse_pairing(ski);
+    }
+
+    /// Supplies a peer's PIN, as a person read it off that peer's label or a QR code.
+    ///
+    /// The answer to [`HubEvent::PinRequested`]. It may be entered before the peer connects
+    /// and while it is connected with restricted data exchange; it goes out when the peer
+    /// asks for it. See [`Node::enter_pin`].
+    pub fn enter_pin(&mut self, ski: Ski, pin: impl Into<String>) {
+        let Some(link) = self.links.iter_mut().rev().find(|link| link.ski == ski) else {
+            return self.node.enter_pin(ski, pin);
+        };
+        // A full queue shows on the link's next write.
+        let _ = link.connection.queue_pin(pin);
     }
 
     // ---- opening connections ---------------------------------------------------
@@ -797,8 +879,8 @@ impl Hub {
     /// [`HubEvent::TrustRequested`] or [`HubEvent::HandshakeFailed`], and nothing on the
     /// hub waits for it. A peer that should be dialled *again* whenever the connection
     /// drops is [`remember`](Self::remember).
-    pub fn dial(&mut self, address: SocketAddr) {
-        self.spawn_dial(address, None);
+    pub fn dial(&mut self, endpoint: impl Into<Endpoint>) {
+        self.spawn_dial(alloc::vec![endpoint.into()], None);
     }
 
     /// Runs the server side of the stack on an accepted socket, in the background.
@@ -825,23 +907,17 @@ impl Hub {
         self.in_flight_accepted += 1;
         let node = self.node.clone();
         let inbox = self.inbox_tx.clone();
-        let report = self.reporter(origin);
+        let id = self.handshake_id();
         tokio::spawn(async move {
+            let report = reporter(&inbox, id, origin);
             let outcome = node.accept_reporting(stream, Some(report)).await;
-            let _ = inbox.send(match outcome {
-                Ok(connection) => Inbound::Established {
-                    connection: Box::new(connection),
-                    origin,
-                    expected: None,
-                },
-                Err(error) => Inbound::Failed {
-                    origin,
-                    expected: None,
-                    ski: None,
-                    error,
-                },
-            });
+            let _ = inbox.send(Inbound::outcome(id, origin, outcome));
         });
+    }
+
+    fn handshake_id(&mut self) -> u64 {
+        self.next_handshake += 1;
+        self.next_handshake
     }
 
     /// Adds a connection the caller established itself.
@@ -859,7 +935,8 @@ impl Hub {
     /// to this peer already exists and is being arbitrated. The caller owns the refused
     /// connection and decides how to end it.
     pub fn adopt(&mut self, connection: ShipConnection) -> Result<Ski, Refused> {
-        self.adopt_from(connection, None)
+        let id = self.handshake_id();
+        self.adopt_from(id, connection, None)
     }
 
     /// [`adopt`](Self::adopt), knowing which end opened the connection.
@@ -869,6 +946,7 @@ impl Hub {
     /// §8.1 — it leaves the accepting slot free.
     fn adopt_from(
         &mut self,
+        id: u64,
         connection: ShipConnection,
         origin: Option<Origin>,
     ) -> Result<Ski, Refused> {
@@ -888,6 +966,11 @@ impl Hub {
             address: SocketAddr::from(([0, 0, 0, 0], 0)),
         });
 
+        // The peer may have changed keys since the tables last heard its name.
+        if let Some(known) = self.node.trust_store().get(&ski) {
+            self.rename(&known.keys.skis().collect::<Vec<_>>(), ski);
+        }
+
         let to_this_peer = self.links.iter().filter(|l| l.ski == ski).count();
         if to_this_peer >= MAX_CONNECTIONS_PER_PEER || !self.has_slot_for(origin) {
             return Err(Refused {
@@ -902,10 +985,12 @@ impl Hub {
                 ski,
                 since: now,
                 probed: false,
+                next: now,
             });
         }
 
         self.links.push(Link {
+            id,
             ski,
             connection,
             origin,
@@ -917,11 +1002,22 @@ impl Hub {
             announced: false,
             asked_for_keys: false,
         });
+        // An update may have begun while this handshake ran.
+        if let (Some(keys), Some(link)) = (self.node.current_key_material(), self.links.last_mut())
+        {
+            // A connection that cannot take it is found broken when it is next read.
+            let _ = link.connection.queue_key_material(&keys);
+        }
         let version = self
             .links
             .last()
             .and_then(|link| link.connection.ship_version());
-        self.pending.push_back(HubEvent::Connected { ski, version });
+        if to_this_peer == 0 {
+            self.pending.push_back(HubEvent::Connected { ski, version });
+        }
+        if let Some(known) = self.known.iter_mut().find(|k| k.ski == ski) {
+            known.next_attempt.get_or_insert(now);
+        }
         self.start_discovery(self.links.len() - 1, now);
         Ok(ski)
     }
@@ -1001,17 +1097,17 @@ impl Hub {
             + self.in_flight_accepted
     }
 
-    /// A callback that turns a handshake's trust request into an event on this hub.
-    fn reporter(&self, origin: Origin) -> TrustReporter {
-        let inbox = self.inbox_tx.clone();
-        Box::new(move |peer| {
-            let _ = inbox.send(Inbound::TrustRequested { peer, origin });
-        })
-    }
-
     /// Starts a dial in the background, looking for `expected` if it is a redial.
-    fn spawn_dial(&mut self, address: SocketAddr, expected: Option<Ski>) {
-        let origin = Origin::Dialed { address };
+    ///
+    /// Only that peer is accepted then. The addresses are tried in turn. The origin of the result names the one that
+    /// answered, or the first where none did.
+    fn spawn_dial(&mut self, endpoints: Vec<Endpoint>, expected: Option<Ski>) {
+        let first = endpoints
+            .iter()
+            .find_map(|endpoint| endpoint.addresses.first())
+            .copied()
+            .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
+        let origin = Origin::Dialed { address: first };
         if !self.has_room_for(origin) {
             self.pending.push_back(HubEvent::HandshakeFailed {
                 origin,
@@ -1019,48 +1115,35 @@ impl Hub {
                 error: Arc::new(ConnectionError::TooManyConnections),
             });
             if let Some(ski) = expected {
-                let now = self.now();
-                self.defer_redial(&ski, now);
+                self.defer_redial(&ski);
             }
             return;
         }
         self.in_flight_dialed += 1;
+        let id = self.handshake_id();
         if let Some(known) = expected.and_then(|ski| self.known.iter_mut().find(|k| k.ski == ski)) {
-            known.dialing = true;
+            known.dialing = Some(id);
         }
         let node = self.node.clone();
         let inbox = self.inbox_tx.clone();
-        let report = self.reporter(origin);
         tokio::spawn(async move {
-            // The timeout covers reaching the peer, not the handshake: a peer that answers
-            // and then holds this node in the pending state for a user to approve is
-            // doing what SHIP asks, and has timers of its own.
-            let stream =
-                match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
-                    Ok(Ok(stream)) => Ok(stream),
-                    Ok(Err(error)) => Err(ConnectionError::Io(error)),
-                    Err(_) => Err(ConnectionError::Timeout),
-                };
-            let outcome = match stream {
-                Ok(stream) => match stream.set_nodelay(true) {
-                    Ok(()) => node.connect_over_reporting(stream, Some(report)).await,
-                    Err(error) => Err(ConnectionError::Io(error)),
-                },
-                Err(error) => Err(error),
-            };
-            let _ = inbox.send(match outcome {
-                Ok(connection) => Inbound::Established {
-                    connection: Box::new(connection),
-                    origin,
-                    expected,
-                },
-                Err(error) => Inbound::Failed {
-                    origin,
-                    expected,
-                    ski: None,
-                    error,
-                },
-            });
+            let mut origin = origin;
+            let mut outcome = Err(ConnectionError::Timeout);
+            for mut endpoint in endpoints {
+                endpoint.ski = expected.or(endpoint.ski);
+                match endpoint.open().await {
+                    Ok((stream, address)) => {
+                        origin = Origin::Dialed { address };
+                        let report = reporter(&inbox, id, origin);
+                        outcome = node
+                            .connect_over_reporting(stream, &endpoint, Some(report))
+                            .await;
+                        break;
+                    }
+                    Err(error) => outcome = Err(error),
+                }
+            }
+            let _ = inbox.send(Inbound::outcome(id, origin, outcome));
         });
     }
 
@@ -1083,27 +1166,65 @@ impl Hub {
     /// application driving its own browse reaches this function with it; dialling it
     /// either fails for ever against a port nothing serves, or succeeds and produces a
     /// connection to itself. Returns whether the peer was taken up.
-    pub fn remember(&mut self, ski: Ski, address: SocketAddr) -> bool {
-        if ski == self.node.ski() {
+    ///
+    /// An endpoint given here is configuration: an mDNS announcement adds to it, and a
+    /// withdrawn one takes nothing from it.
+    pub fn remember(&mut self, ski: Ski, endpoint: impl Into<Endpoint>) -> bool {
+        let Some(known) = self.known_or_new(ski) else {
             return false;
-        }
-        let now = self.now();
-        match self.known.iter_mut().find(|k| k.ski == ski) {
-            Some(known) => {
-                known.address = address;
-                known.attempts = 0;
-                known.next_attempt = now;
-            }
-            None => self.known.push(Known {
-                ski,
-                address,
-                instance: None,
-                attempts: 0,
-                next_attempt: now,
-                dialing: false,
-            }),
-        }
+        };
+        known.configured = Some(endpoint.into());
+        self.redial_now(&ski);
         true
+    }
+
+    /// The schedule entry for a peer, created on first sight. [`None`] for this node itself.
+    fn known_or_new(&mut self, ski: Ski) -> Option<&mut Known> {
+        if ski == self.node.ski() {
+            return None;
+        }
+        let index = match self.known.iter().position(|k| k.ski == ski) {
+            Some(index) => index,
+            None => {
+                let now = self.now();
+                self.known.push(Known {
+                    ski,
+                    configured: None,
+                    discovered: None,
+                    attempts: 0,
+                    next_attempt: Some(now),
+                    dialing: None,
+                });
+                self.known.len() - 1
+            }
+        };
+        self.known.get_mut(index)
+    }
+
+    /// Starts a peer's backoff over: there is a new reason to think it can be reached.
+    fn redial_now(&mut self, ski: &Ski) {
+        let now = self.now();
+        if let Some(known) = self.known.iter_mut().find(|k| &k.ski == ski) {
+            known.attempts = 0;
+            known.next_attempt = Some(now);
+        }
+    }
+
+    /// Takes up what mDNS says about a trusted peer.
+    ///
+    /// Only news shortens the backoff. A responder repeats itself, and a repetition is not
+    /// a reason to dial, nor to bother a peer that has removed this node.
+    fn note_discovered(&mut self, ski: Ski, instance: String, endpoint: Endpoint) {
+        let Some(known) = self.known_or_new(ski) else {
+            return;
+        };
+        let discovered = Some((instance, endpoint));
+        if known.discovered != discovered {
+            known.discovered = discovered;
+            if known.next_attempt.is_some() {
+                self.redial_now(&ski);
+            }
+        }
     }
 
     /// Remembers a peer mDNS found, if it is one this node trusts.
@@ -1128,40 +1249,47 @@ impl Hub {
         if found.ski == self.node.ski() {
             return false;
         }
-        let Some(address) = found.socket_address() else {
+        if found.addresses.is_empty() {
             return false;
-        };
-        if !self.node.trust_store().is_trusted(&found.ski) {
+        }
+        let endpoint = Endpoint::from(found);
+        // By the record, because a renewal may have given the peer a second SKI.
+        let Some(peer) = self.node.trust_store().get(&found.ski) else {
             self.sightings.retain(|s| s.ski != found.ski);
             if self.sightings.len() >= MAX_SIGHTINGS {
                 self.sightings.remove(0);
             }
             self.sightings.push(Sighting {
                 ski: found.ski,
-                address,
                 instance: found.instance.clone(),
+                endpoint,
             });
             return false;
-        }
-        self.remember(found.ski, address);
-        if let Some(known) = self.known.iter_mut().find(|k| k.ski == found.ski) {
-            known.instance = Some(found.instance.clone());
-        }
+        };
+        self.note_discovered(peer.ski(), found.instance.clone(), endpoint);
         true
     }
 
-    /// Forgets the peer discovered under an mDNS instance name.
+    /// Forgets where mDNS said a peer was, once the announcement is withdrawn.
     ///
     /// What [`crate::mdns::BrowseEvent::Lost`] carries is the instance, so this is how a
-    /// withdrawal reaches the redial schedule. Returns the SKI that was forgotten, or
-    /// [`None`] if no remembered peer was discovered under that name.
+    /// withdrawal reaches the redial schedule. A peer known only from its announcement
+    /// leaves the schedule; one the application [remembered](Self::remember) stays, at the
+    /// address it was given. Returns the SKI that had been discovered under that name.
+    #[cfg(feature = "mdns")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "mdns")))]
     pub fn forget_discovered(&mut self, instance: &str) -> Option<Ski> {
         self.sightings.retain(|s| s.instance != instance);
-        let index = self
-            .known
-            .iter()
-            .position(|k| k.instance.as_deref() == Some(instance))?;
-        Some(self.known.remove(index).ski)
+        let known = self.known.iter_mut().find(|k| {
+            k.discovered
+                .as_ref()
+                .is_some_and(|(name, _)| name == instance)
+        })?;
+        known.discovered = None;
+        let ski = known.ski;
+        self.known
+            .retain(|k| k.configured.is_some() || k.discovered.is_some());
+        Some(ski)
     }
 
     /// Closes every connection to a peer, with a `connectionClose` rather than a dropped
@@ -1174,24 +1302,34 @@ impl Hub {
     ///
     /// **A closed peer comes back.** Closing says nothing about the future, so a remembered
     /// peer is redialled on the usual backoff — which is what a wedged session needs.
-    /// §2.6.3's *block the peer* is two calls, in this order, because between them the
-    /// redial schedule is still live:
+    /// §2.6.3's *block the peer* is this and [`forget_peer`](Self::forget_peer), which stops
+    /// the redials:
     ///
     /// ```no_run
     /// # fn example(hub: &mut eebus::runtime::Hub, ski: &eebus::ship::Ski) {
     /// use eebus::ship::ConnectionCloseReason;
     ///
-    /// hub.forget_peer(ski);                                    // stop dialling it back
-    /// hub.close(ski, ConnectionCloseReason::RemovedConnection); // and end what is up
+    /// hub.forget_peer(ski);
+    /// hub.close(ski, ConnectionCloseReason::RemovedConnection);
     /// # }
     /// ```
     ///
     /// Neither touches trust: a closed peer that dials back in is still approved, and
     /// [`TrustStore::forget`](super::TrustStore::forget) is the other decision. The close
-    /// runs off the loop, and each connection is reported as [`HubEvent::Disconnected`]
-    /// with [`Disconnect::Local`].
+    /// handshakes run off the loop, and the peer is reported as
+    /// [`HubEvent::Disconnected`] with [`Disconnect::Local`].
     pub fn close(&mut self, ski: &Ski, reason: ConnectionCloseReason) -> usize {
-        self.close_links_with(ski, reason)
+        let (closing, kept): (Vec<Link>, Vec<Link>) = core::mem::take(&mut self.links)
+            .into_iter()
+            .partition(|link| &link.ski == ski);
+        self.links = kept;
+        let closed = closing.len();
+        for link in closing {
+            self.after_link(*ski, link.device, link.opened, Disconnect::Local);
+            let connection = link.connection;
+            tokio::spawn(async move { connection.close(reason, CLOSE_MAX_TIME).await });
+        }
+        closed
     }
 
     /// Stops dialling a peer. Any connection to it stays up — [`close`](Self::close) is
@@ -1201,8 +1339,8 @@ impl Hub {
     }
 
     /// The peers the hub will dial, connected or not.
-    pub fn remembered(&self) -> impl Iterator<Item = (Ski, SocketAddr)> + '_ {
-        self.known.iter().map(|k| (k.ski, k.address))
+    pub fn remembered(&self) -> impl Iterator<Item = Ski> + '_ {
+        self.known.iter().map(|k| k.ski)
     }
 
     /// Turns on `devA`'s end of the SHIP Pairing Service.
@@ -1234,6 +1372,7 @@ impl Hub {
         self.pairing = Some(Pairing {
             receiver,
             last_exchange: None,
+            held: Vec::new(),
         });
     }
 
@@ -1292,18 +1431,30 @@ impl Hub {
         use crate::mdns::PairingEvent;
         use crate::ship::pairing::PairingError;
 
-        // A withdrawal is `devZ` saying the request is finished with. Nothing to undo:
-        // the trust it established is trust, and §4.2 has the request disappear as soon
-        // as the connection it asked for is working.
-        let PairingEvent::Announced { instance, pairs } = event else {
-            return;
-        };
         let now = self.now();
         let paired = self.node.trust_store().unit().is_some();
         let Some(pairing) = self.pairing.as_mut() else {
             return;
         };
-        if !pairing.accepting(paired, now) {
+        // A withdrawal is `devZ` saying the request is finished with. Nothing to undo: the
+        // trust it established is trust, and §4.2 has the request disappear as soon as the
+        // connection it asked for is working.
+        let (PairingEvent::Announced { instance, .. } | PairingEvent::Withdrawn { instance }) =
+            &event;
+        pairing.held.retain(|(held, _)| held != instance);
+        let PairingEvent::Announced { instance, pairs } = event else {
+            return;
+        };
+        if now < pairing.accepts_at(paired) {
+            let for_this_node = pairs
+                .iter()
+                .any(|(key, value)| key == "forId" && value == self.node.ship_id());
+            if for_this_node {
+                if pairing.held.len() >= MAX_HELD_REQUESTS {
+                    pairing.held.remove(0);
+                }
+                pairing.held.push((instance, pairs));
+            }
             return;
         }
         let request = match pairing.receiver.evaluate(&pairs) {
@@ -1323,11 +1474,12 @@ impl Hub {
             return;
         }
         let unit = PairedUnit::from_request(&request);
+        // Every name the present unit's connection may go by, read before it is replaced.
+        let store = self.node.trust_store();
+        let former = store.unit().and_then(|unit| store.get(&unit.ski?));
         // A unit that re-pairs — a reboot, a fresh nonce — displaces "itself", which is
         // not a revocation and must not close its connection or be reported as one.
-        let displaced = self
-            .node
-            .trust_store()
+        let displaced = store
             .trust_unit(unit.clone())
             .filter(|previous| previous.fingerprint != unit.fingerprint);
         // §4.3: the pairing is now the one being protected, so it is what the fifteen
@@ -1335,61 +1487,53 @@ impl Hub {
         if let Some(pairing) = self.pairing.as_mut() {
             pairing.last_exchange = Some(now);
         }
+        let former = former.filter(|_| displaced.is_some());
+        // Before the disconnection it causes.
+        self.pending.push_back(HubEvent::Paired { unit, displaced });
         // A unit that has been displaced is gone: its connection is not authorised any
         // more, and leaving it up would let the old control unit keep writing limits.
-        if let Some(ski) = displaced.as_ref().and_then(|unit| unit.ski) {
-            self.close_links_to(&ski);
+        if let Some(former) = former {
+            for ski in former.keys.skis() {
+                self.close(&ski, ConnectionCloseReason::RemovedConnection);
+            }
         }
-        self.pending.push_back(HubEvent::Paired { unit, displaced });
+    }
+
+    /// Evaluates the requests held back, once the gate is open. Returns whether there were
+    /// any.
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    fn evaluate_held_requests(&mut self) -> bool {
+        let now = self.now();
+        let paired = self.node.trust_store().unit().is_some();
+        let Some(pairing) = self.pairing.as_mut() else {
+            return false;
+        };
+        if pairing.held.is_empty() || now < pairing.accepts_at(paired) {
+            return false;
+        }
+        // One that is honoured shuts the gate again, and the rest go back to waiting.
+        for (instance, pairs) in core::mem::take(&mut pairing.held) {
+            self.evaluate_pairing(crate::mdns::PairingEvent::Announced { instance, pairs });
+        }
+        true
     }
 
     /// Notes that the paired control unit is reachable (Pairing Service §4.3, rule 1.b.ii).
-    #[cfg(all(feature = "mdns", feature = "pairing"))]
-    fn note_unit_exchange(&mut self, fingerprint: crate::ship::Fingerprint, now: Duration) {
-        if self.pairing.is_none() {
-            return;
-        }
-        if self
-            .node
-            .trust_store()
-            .unit()
-            .is_some_and(|unit| unit.fingerprint == fingerprint)
-            && let Some(pairing) = self.pairing.as_mut()
-        {
-            pairing.last_exchange = Some(now);
-        }
-    }
-
-    /// Closes every connection to a peer, off the loop.
     ///
-    /// The same shape as the double-connection close: `connectionClose{announce}` goes
-    /// out and the peer is given `maxTime` to confirm, but nothing here waits for it —
-    /// this is called from the event path, where an await would hold up every other
-    /// connection. The Pairing Service uses it for §10.3's displaced control unit; [`disconnect`](Self::disconnect) is the public equivalent for a
-    /// caller that can wait.
+    /// By SKI, not by the certificate it paired with: a unit that renews its certificate is
+    /// the same unit.
     #[cfg(all(feature = "mdns", feature = "pairing"))]
-    fn close_links_to(&mut self, ski: &Ski) {
-        self.close_links_with(ski, ConnectionCloseReason::Unspecific);
-    }
-
-    fn close_links_with(&mut self, ski: &Ski, reason: ConnectionCloseReason) -> usize {
-        let doomed: Vec<usize> = self
-            .links
-            .iter()
-            .enumerate()
-            .filter(|(_, link)| &link.ski == ski)
-            .map(|(index, _)| index)
-            .collect();
-        let closed = doomed.len();
-        for index in doomed.into_iter().rev() {
-            let link = self.links.remove(index);
-            let device = link.device.clone();
-            tokio::spawn(async move {
-                let _ = link.connection.close(reason, CLOSE_MAX_TIME).await;
-            });
-            self.forget_peer_state(*ski, device, Disconnect::Local);
+    fn note_unit_exchange(&mut self, ski: &Ski, now: Duration) {
+        if let Some(pairing) = self.pairing.as_mut() {
+            let store = self.node.trust_store();
+            let is_unit = store
+                .unit()
+                .and_then(|unit| unit.ski)
+                .is_some_and(|unit| store.get(&unit).is_some_and(|peer| peer.keys.contains(ski)));
+            if is_unit {
+                pairing.last_exchange = Some(now);
+            }
         }
-        closed
     }
 
     /// Browses for `_ship._tcp` on `mdns` for as long as the hub lives.
@@ -1459,41 +1603,23 @@ impl Hub {
 
     // ---- key material -----------------------------------------------------------
 
-    /// What this node has stored about a peer's key material.
+    /// Announces `keys` to every connected peer (SHIP §12.1.3.2), and to every later one.
     ///
-    /// Persist it alongside the trust store: the counter is what tells a returning node
-    /// whether it has missed a certificate update, and a node that forgets it will ask
-    /// for the whole state again on every connection.
-    pub fn peer_keys(&self, ski: &Ski) -> Option<&PeerKeys> {
-        self.peer_keys
-            .iter()
-            .find(|(s, _)| s == ski)
-            .map(|(_, k)| k)
-    }
-
-    /// Restores what was stored about a peer's key material.
-    pub fn restore_peer_keys(&mut self, ski: Ski, keys: PeerKeys) {
-        match self.peer_keys.iter_mut().find(|(s, _)| *s == ski) {
-            Some((_, existing)) => *existing = keys,
-            None => self.peer_keys.push((ski, keys)),
-        }
-    }
-
-    /// Announces this node's key material to every connected peer (SHIP §12.1.3.2).
-    ///
-    /// Call it when a certificate renewal begins. Peers not currently connected are
-    /// reached the next time they are, because the `updateCounter` in the `hello` tells
-    /// them to ask.
+    /// Call it when a certificate renewal begins, with the
+    /// [`OwnKeys`](crate::ship::OwnKeys) that name the successor. Peers not currently
+    /// connected are reached the next time they are, because the `updateCounter` in the
+    /// `hello` tells them to ask.
     ///
     /// Queued: it goes out as the hub runs, or on [`flush`](Self::flush).
-    pub fn announce_key_material(&mut self) {
+    pub fn announce_key_material(&mut self, keys: &crate::ship::OwnKeys) {
+        self.node.set_key_material(keys.clone());
         let failed: Vec<(usize, Disconnect)> = self
             .links
             .iter_mut()
             .enumerate()
             .filter_map(|(index, link)| {
                 link.connection
-                    .queue_key_material()
+                    .queue_key_material(keys)
                     .err()
                     .map(|error| (index, disconnect_for(&error)))
             })
@@ -1504,30 +1630,6 @@ impl Hub {
     }
 
     // ---- closing -----------------------------------------------------------------
-
-    /// Closes one peer's connections, telling it why.
-    ///
-    /// Cancelling it cuts the close handshakes short: the peer's connections have already left the hub and [`HubEvent::Disconnected`] is already queued.
-    pub async fn disconnect(&mut self, ski: &Ski, reason: ConnectionCloseReason) {
-        // Out of the hub, forgotten and reported before anything awaits, so a cancelled
-        // call leaves no half-closed state behind — only a close handshake cut short.
-        let mut closing = Vec::new();
-        while let Some(index) = self.links.iter().position(|l| &l.ski == ski) {
-            let link = self.links.remove(index);
-            if let Some(device) = &link.device {
-                self.engine.remove_peer(device);
-            }
-            closing.push(link);
-        }
-        self.forget(ski);
-        self.pending.push_back(HubEvent::Disconnected {
-            ski: *ski,
-            reason: Disconnect::Local,
-        });
-        for link in closing {
-            let _ = link.connection.close(reason, CLOSE_MAX_TIME).await;
-        }
-    }
 
     /// Sends everything the engine has queued, without waiting for anything to arrive.
     ///
@@ -1600,15 +1702,23 @@ impl Hub {
     /// unacknowledged write would leave the peer waiting for an answer that was already
     /// decided. The listener and browse tasks end with it.
     ///
-    /// Cancelling it part-way leaves the hub partly shut down — listener and browse stopped, connections perhaps still open. Calling it again finishes the job.
+    /// Every peer is told at the same time, so this takes no longer than the slowest of them:
+    /// a few multiples of [`CLOSE_MAX_TIME`] at worst.
+    ///
+    /// Cancelling it leaves the listener and browse stopped; the close handshakes already
+    /// started finish by themselves, and calling it again closes what is left.
     pub async fn shutdown(&mut self, reason: ConnectionCloseReason) {
         for task in self.tasks.drain(..) {
             task.abort();
         }
         self.dispatch();
         self.drain_all().await;
-        for link in core::mem::take(&mut self.links) {
-            let _ = link.connection.close(reason, CLOSE_MAX_TIME).await;
+        let closing: Vec<_> = core::mem::take(&mut self.links)
+            .into_iter()
+            .map(|link| tokio::spawn(link.connection.close(reason, CLOSE_MAX_TIME)))
+            .collect();
+        for close in closing {
+            let _ = close.await;
         }
         self.duplicates.clear();
     }
@@ -1696,6 +1806,10 @@ impl Hub {
             if self.arbitrate() {
                 continue;
             }
+            #[cfg(all(feature = "mdns", feature = "pairing"))]
+            if self.evaluate_held_requests() {
+                continue;
+            }
 
             let now = self.now();
             self.redial(now);
@@ -1746,8 +1860,8 @@ impl Hub {
                     // and so keeps the node from entertaining a request to replace it.
                     #[cfg(all(feature = "mdns", feature = "pairing"))]
                     {
-                        let fingerprint = self.links[index].connection.peer_fingerprint();
-                        self.note_unit_exchange(fingerprint, now);
+                        let ski = self.links[index].ski;
+                        self.note_unit_exchange(&ski, now);
                     }
                     let link = &mut self.links[index];
                     if link.connection.handle_message(&message).is_err() {
@@ -1759,39 +1873,30 @@ impl Hub {
                         continue;
                     }
 
-                    match message {
-                        crate::ship::ShipMessage::Data(data) => {
-                            // A payload this node cannot parse is dropped, not fatal: one
-                            // peer sending nonsense must not take down the connections to
-                            // every other peer. Its request expires on its own side.
-                            if let Ok(Some(datagram)) = crate::ship::spine_datagram(&data)
-                                && let Some(reason) = self.receive(index, &datagram, now)
-                            {
-                                self.drop_link(index, reason);
-                                continue;
-                            }
-                        }
-                        crate::ship::ShipMessage::End(_) => {
-                            self.drop_link(index, Disconnect::Remote);
-                        }
-                        _ => {}
+                    if self.drop_if_ended(index) {
+                        continue;
+                    }
+                    // A payload this node cannot parse is dropped, not fatal: one peer
+                    // sending nonsense must not take down the connections to every other
+                    // peer. Its request expires on its own side.
+                    if let crate::ship::ShipMessage::Data(data) = message
+                        && let Ok(Some(datagram)) = crate::ship::spine_datagram(&data)
+                        && let Some(reason) = self.receive(index, datagram, now)
+                    {
+                        self.drop_link(index, reason);
                     }
                 }
-                Wake::Frame((index, Err(error))) => {
-                    let link = self.links.remove(index);
-                    let Link {
-                        ski,
-                        connection,
-                        device,
-                        ..
-                    } = link;
-                    if matches!(error, ConnectionError::NotBinary) {
-                        // §10.3: tell the peer which rule it broke — off the loop, so a
-                        // peer that also stopped reading holds up nobody.
-                        tokio::spawn(connection.reject(1003, "SHIP carries binary frames only"));
-                    }
-                    self.forget_peer_state(ski, device, Disconnect::Remote);
+                Wake::Frame((index, Err(ConnectionError::NotBinary))) => {
+                    // §10.3: tell the peer which rule it broke — off the loop, so a peer
+                    // that also stopped reading holds up nobody.
+                    let link = self.take_link(index);
+                    let refusal = link
+                        .connection
+                        .reject(1003, "SHIP carries binary frames only");
+                    tokio::spawn(refusal);
+                    self.after_link(link.ski, link.device, link.opened, Disconnect::Remote);
                 }
+                Wake::Frame((index, Err(_))) => self.drop_link(index, Disconnect::Remote),
                 Wake::WriteFailed(index, error) => {
                     self.drop_link(index, disconnect_for(&error));
                 }
@@ -1810,133 +1915,33 @@ impl Hub {
     fn handle_inbound(&mut self, inbound: Inbound) {
         match inbound {
             Inbound::Accepted(stream) => self.accept(stream),
-            Inbound::TrustRequested { peer, origin } => {
-                let ski = peer.ski;
-                if self.awaiting_trust.iter().any(|(held, _)| held == &origin) {
-                    // The same handshake reporting twice, which it does not, but a
-                    // duplicate must not consume a second slot.
-                    return;
-                }
-                // **One slot per SKI.** One peer is one decision — answering it releases
-                // every handshake that SKI is holding, because the trust store is what
-                // they all watch — so a second pending handshake from the same peer buys
-                // nothing and spends a slot. Without this, a single device dialling four
-                // times fills the table on its own and no other peer can ask to be paired.
-                //
-                // Keying on the SKI rather than on the source address is what makes this
-                // safe to enforce: the SKI came out of a completed TLS handshake, so the
-                // peer proved it holds the key. An address proves nothing.
-                let already_waiting = self.awaiting_trust.iter().any(|(_, held)| held == &ski);
-                if !already_waiting && self.awaiting_trust.len() >= MAX_PENDING_TRUST {
-                    // Refused rather than queued: the peer is told `hello: aborted` and
-                    // its slot comes back at once, where leaving it pending would hold a
-                    // connection for minutes on nobody's authority. It may ask again.
-                    self.node.refuse_pairing(ski);
-                    self.pending.push_back(HubEvent::HandshakeFailed {
-                        origin,
-                        ski: Some(ski),
-                        error: Arc::new(ConnectionError::TooManyPendingPairings),
-                    });
-                    return;
-                }
-                if already_waiting {
-                    // The same peer on a second connection. It keeps the slot it has and
-                    // the one decision already outstanding; this handshake waits on the
-                    // same answer, so there is nothing to ask and nothing to record.
-                    return;
-                }
-                self.awaiting_trust.push((origin, ski));
-                self.pending
-                    .push_back(HubEvent::TrustRequested { peer, origin });
-            }
+            Inbound::PersonNeeded { id, peer, origin } => match peer.awaiting {
+                Awaiting::Pin => self
+                    .pending
+                    .push_back(HubEvent::PinRequested { peer, origin }),
+                Awaiting::Trust => self.on_trust_requested(id, peer, origin),
+            },
             #[cfg(all(feature = "mdns", feature = "pairing"))]
             Inbound::Pairing(event) => self.evaluate_pairing(event),
             Inbound::Established {
+                id,
                 connection,
                 origin,
-                expected,
-            } => {
+            } => self.on_established(id, *connection, origin),
+            Inbound::Failed { id, origin, error } => {
                 self.release_in_flight(origin);
-                let now = self.now();
-                let ski = connection.peer();
-                self.awaiting_trust.retain(|(held, _)| held != &origin);
-                #[cfg(all(feature = "mdns", feature = "pairing"))]
-                self.note_unit_exchange(connection.peer_fingerprint(), now);
-                if let Some(expected) = expected
-                    && let Some(known) = self.known.iter_mut().find(|k| k.ski == expected)
-                {
-                    known.dialing = false;
+                let waiting = self.awaiting_trust.iter().position(|(held, _)| *held == id);
+                // The peer, which a handshake that reached the pending state proved.
+                let mut proved = waiting.map(|index| self.awaiting_trust.remove(index).1);
+                if let ConnectionError::UnexpectedPeer { found, .. } = error {
+                    proved = Some(found);
                 }
-                match self.adopt_from(*connection, Some(origin)) {
-                    Ok(_) => match expected {
-                        Some(expected) if expected == ski => {
-                            if let Some(known) = self.known.iter_mut().find(|k| k.ski == ski) {
-                                known.attempts = 0;
-                                known.next_attempt = now;
-                            }
-                        }
-                        // Somebody else answered at that address. Adopting it is still
-                        // right — the peer proved an identity and the trust store decided
-                        // about it — but the peer we were looking for is not there.
-                        Some(expected) => self.defer_redial(&expected, now),
-                        None => {}
-                    },
-                    Err(refused) => {
-                        // Ourselves, no room, or a third connection to one peer. Closed
-                        // politely, off the loop: the peer is given `maxTime` to confirm
-                        // and nothing here waits for it.
-                        let reason = refused.reason;
-                        let connection = refused.connection;
-                        tokio::spawn(async move {
-                            let _ = connection
-                                .close(ConnectionCloseReason::Unspecific, CLOSE_MAX_TIME)
-                                .await;
-                        });
-                        // Having refused *itself*, do not redial: the address is our own,
-                        // so retrying loops. Forgotten outright, so a trust store that
-                        // holds this node's own SKI cannot keep the schedule alive.
-                        if matches!(reason, ConnectionError::SelfConnection) {
-                            self.known.retain(|k| k.ski != ski);
-                            self.sightings.retain(|s| s.ski != ski);
-                        } else if let Some(expected) = expected {
-                            self.defer_redial(&expected, now);
-                        }
-                        self.pending.push_back(HubEvent::HandshakeFailed {
-                            origin,
-                            ski: Some(ski),
-                            error: Arc::new(reason),
-                        });
-                    }
-                }
-            }
-            Inbound::Failed {
-                origin,
-                expected,
-                ski,
-                error,
-            } => {
-                self.release_in_flight(origin);
-                // One lookup, two jobs: name the peer, which a handshake that reached
-                // the pending state proved, and give its slot back — whatever the
-                // failure, or a refused peer's slot never returns to the pool.
-                let index = self
-                    .awaiting_trust
-                    .iter()
-                    .position(|(held, _)| held == &origin);
-                let ski = match index.map(|index| self.awaiting_trust.remove(index)) {
-                    Some((_, waiting)) => Some(waiting),
-                    None => ski,
-                };
-                if let Some(expected) = expected {
-                    let now = self.now();
-                    if let Some(known) = self.known.iter_mut().find(|k| k.ski == expected) {
-                        known.dialing = false;
-                    }
-                    self.defer_redial(&expected, now);
+                if let Some(expected) = self.end_dial(id) {
+                    self.defer_redial(&expected);
                 }
                 self.pending.push_back(HubEvent::HandshakeFailed {
                     origin,
-                    ski,
+                    ski: proved,
                     error: Arc::new(error),
                 });
             }
@@ -1970,6 +1975,108 @@ impl Hub {
         }
     }
 
+    /// A handshake is holding a peer this node has not approved.
+    fn on_trust_requested(&mut self, id: u64, peer: super::PendingPeer, origin: Origin) {
+        // **One slot per SKI.** One peer is one decision — answering it releases every
+        // handshake that SKI is holding — so a peer that dials twice is asked about once.
+        // The SKI came out of a completed TLS handshake, so the peer proved it holds the
+        // key; an address proves nothing.
+        let ski = peer.ski;
+        let mut waiting: Vec<Ski> = self.awaiting_trust.iter().map(|(_, held)| *held).collect();
+        waiting.sort_unstable();
+        waiting.dedup();
+        let known = waiting.contains(&ski);
+        if !known && waiting.len() >= MAX_PENDING_TRUST {
+            // Refused rather than queued: the peer is told `hello: aborted` and its slot
+            // comes back at once, where leaving it pending would hold a connection for
+            // minutes on nobody's authority. It may ask again.
+            self.node.refuse_pairing(ski);
+            self.pending.push_back(HubEvent::HandshakeFailed {
+                origin,
+                ski: Some(ski),
+                error: Arc::new(ConnectionError::TooManyPendingPairings),
+            });
+            return;
+        }
+        self.awaiting_trust.push((id, ski));
+        if !known {
+            self.pending
+                .push_back(HubEvent::TrustRequested { peer, origin });
+        }
+    }
+
+    /// A handshake in the background reached the data phase.
+    fn on_established(&mut self, id: u64, connection: ShipConnection, origin: Origin) {
+        self.release_in_flight(origin);
+        self.awaiting_trust.retain(|(held, _)| *held != id);
+        let ski = connection.peer();
+        #[cfg(all(feature = "mdns", feature = "pairing"))]
+        {
+            let now = self.now();
+            self.note_unit_exchange(&ski, now);
+        }
+
+        self.end_dial(id);
+        let Refused {
+            reason, connection, ..
+        } = match self.adopt_from(id, connection, Some(origin)) {
+            Ok(_) => return,
+            Err(refused) => refused,
+        };
+        // Having refused *itself*, do not redial: the address is our own, so retrying
+        // loops. Forgotten outright, so a trust store that holds this node's own SKI
+        // cannot keep the schedule alive.
+        if matches!(reason, ConnectionError::SelfConnection) {
+            self.known.retain(|k| k.ski != ski);
+            self.sightings.retain(|s| s.ski != ski);
+        } else {
+            self.defer_redial(&ski);
+        }
+        // Closed politely, off the loop: the peer is given `maxTime` to confirm and nothing
+        // here waits for it.
+        tokio::spawn(connection.close(ConnectionCloseReason::Unspecific, CLOSE_MAX_TIME));
+        self.pending.push_back(HubEvent::HandshakeFailed {
+            origin,
+            ski: Some(ski),
+            error: Arc::new(reason),
+        });
+    }
+
+    /// Notes that a dial has finished, and says whom it was looking for.
+    fn end_dial(&mut self, id: u64) -> Option<Ski> {
+        let known = self.known.iter_mut().find(|k| k.dialing == Some(id))?;
+        known.dialing = None;
+        Some(known.ski)
+    }
+
+    /// Calls a peer by its new SKI in every table: a renewal does not make it another peer.
+    fn rename(&mut self, from: &[Ski], to: Ski) {
+        for link in &mut self.links {
+            if from.contains(&link.ski) {
+                link.ski = to;
+            }
+        }
+        for duplicate in &mut self.duplicates {
+            if from.contains(&duplicate.ski) {
+                duplicate.ski = to;
+            }
+        }
+        let (same, mut known): (Vec<Known>, Vec<Known>) = core::mem::take(&mut self.known)
+            .into_iter()
+            .partition(|k| k.ski == to || from.contains(&k.ski));
+        // Two entries become one, holding what either knew.
+        if let Some(merged) = same.into_iter().reduce(|a, b| Known {
+            configured: a.configured.or(b.configured),
+            discovered: b.discovered.or(a.discovered),
+            dialing: a.dialing.or(b.dialing),
+            next_attempt: a.next_attempt.or(b.next_attempt),
+            ..a
+        }) {
+            known.push(Known { ski: to, ..merged });
+        }
+        self.known = known;
+    }
+
     /// Queues everything the engine has produced on whichever connection each datagram
     /// names. Nothing waits here; the loop writes as the sockets take it.
     fn dispatch(&mut self) {
@@ -1998,15 +2105,24 @@ impl Hub {
             .as_ref()
             .and_then(|d| d.device.as_ref())
         {
-            return self
-                .links
-                .iter()
-                .position(|l| l.device.as_ref() == Some(device));
+            return self.link_of(device);
         }
+        // A retry has a counter of its own and belongs where its request went.
         let counter = header.msg_counter?;
+        let counter = self.engine.request_for(counter).unwrap_or(counter);
         self.links
             .iter()
             .position(|l| l.bootstrap.contains(&counter))
+    }
+
+    /// The connection to send to a device on: the most recent one bound to it.
+    fn link_of(&self, device: &AddressDevice) -> Option<usize> {
+        self.links
+            .iter()
+            .enumerate()
+            .filter(|(_, link)| link.device.as_ref() == Some(device))
+            .max_by_key(|(_, link)| link.id)
+            .map(|(index, _)| index)
     }
 
     /// Reads the peer's identity and use cases as soon as the connection opens.
@@ -2014,6 +2130,7 @@ impl Hub {
     /// Both are addressed without a device part, which §2.7 permits for exactly this
     /// message: the peer's address is what the answer contains.
     fn start_discovery(&mut self, index: usize, now: Duration) {
+        self.links[index].announced = false;
         self.links[index].bootstrap = self.engine.start_discovery(now).to_vec();
     }
 
@@ -2023,36 +2140,46 @@ impl Hub {
     /// routing is *by* that address ([`route`](Self::route)), and SHIP authenticates a SKI,
     /// not anything a datagram says about who sent it.
     ///
+    /// A datagram that leaves the source device out is read as coming from the device the
+    /// connection is bound to, which is what the omission means.
+    ///
     /// Returns the reason to close the connection when the peer contradicts that binding.
-    fn receive(&mut self, index: usize, datagram: &Datagram, now: Duration) -> Option<Disconnect> {
-        let peer_device = datagram
+    fn receive(
+        &mut self,
+        index: usize,
+        mut datagram: Datagram,
+        now: Duration,
+    ) -> Option<Disconnect> {
+        let source = datagram
             .header
-            .as_ref()
-            .and_then(|h| h.address_source.as_ref())
-            .and_then(|a| a.device.clone());
-
-        // The same rule the engine applies, one layer earlier: this is the value the
-        // connection is *bound* to, so an address that cannot be keyed on must not reach
-        // the table at all.
-        let peer_device =
-            peer_device.filter(|device| crate::spine::is_usable_device_address(device.as_str()));
-
-        if let Some(device) = peer_device {
-            let held_elsewhere = self
-                .links
-                .iter()
-                .enumerate()
-                .any(|(other, link)| other != index && link.device.as_ref() == Some(&device));
-            match bind_device(
-                self.links[index].device.as_ref(),
-                &device,
-                self.engine.device().address(),
-                held_elsewhere,
-            ) {
-                Binding::Bound => {}
-                Binding::Bind => self.links[index].device = Some(device),
-                Binding::Conflict => return Some(Disconnect::AddressConflict),
+            .as_mut()
+            .and_then(|h| h.address_source.as_mut());
+        let bound = self.links[index].device.clone();
+        let claimed = source.as_ref().and_then(|source| source.device.clone());
+        match (bound, claimed) {
+            (Some(bound), None) => {
+                if let Some(source) = source {
+                    source.device = Some(bound);
+                }
             }
+            // The value the connection is *bound* to must be one that can be keyed on.
+            (None, Some(claimed)) if !crate::spine::is_usable_device_address(claimed.as_str()) => {}
+            (bound, Some(claimed)) => {
+                let ski = self.links[index].ski;
+                let holder = self.link_of(&claimed);
+                let held_by_another = holder.is_some_and(|holder| self.links[holder].ski != ski);
+                match bind_device(
+                    bound.as_ref(),
+                    &claimed,
+                    self.engine.device().address(),
+                    held_by_another,
+                ) {
+                    Binding::Bound => {}
+                    Binding::Bind => self.links[index].device = Some(claimed),
+                    Binding::Conflict => return Some(Disconnect::AddressConflict),
+                }
+            }
+            (None, None) => {}
         }
 
         if let Some(reference) = datagram
@@ -2060,10 +2187,11 @@ impl Hub {
             .as_ref()
             .and_then(|h| h.msg_counter_reference)
         {
+            let reference = self.engine.request_for(reference).unwrap_or(reference);
             self.links[index].bootstrap.retain(|c| *c != reference);
         }
 
-        self.engine.handle_datagram(datagram, now);
+        self.engine.handle_datagram(&datagram, now);
 
         // The peer is "discovered" once both opening reads have been answered, not on
         // the first datagram to carry its address: an application told about it earlier
@@ -2075,6 +2203,24 @@ impl Hub {
         {
             link.announced = true;
             let ski = link.ski;
+            // A double connection may be waiting for this to be settled.
+            if let Some(duplicate) = self
+                .duplicates
+                .iter_mut()
+                .find(|d| d.ski == ski && !d.probed)
+            {
+                duplicate.next = now;
+            }
+            // The second connection to a peer brings no news of it.
+            if self
+                .links
+                .iter()
+                .filter(|l| l.ski == ski && l.announced)
+                .count()
+                > 1
+            {
+                return None;
+            }
             // §7.5.4: "a device that uses use case discovery should always subscribe to
             // use case discovery", and §7.1.5 makes the same subscription the only way to
             // hear that one of the peer's entities has *gone*. One subscription covers
@@ -2105,6 +2251,7 @@ impl Hub {
                 self.pending.push_back(match outcome {
                     super::PinOutcome::Verified { level } => HubEvent::PinVerified { ski, level },
                     super::PinOutcome::Withheld { level } => HubEvent::PinWithheld { ski, level },
+                    super::PinOutcome::Rejected => HubEvent::PinRejected { ski },
                 });
             }
 
@@ -2114,25 +2261,26 @@ impl Hub {
                 // secp256r1 alone (SHIP §9.3 makes it the SHALL), so that is what a
                 // peer's certificates are taken up for; §12.1.3.3 asks a node not to
                 // trust key material for curves it has not verified.
-                let keys = self.keys_for(ski);
-                let Some(update) = keys.apply(&state, CURVE_SECP256R1) else {
+                let store = self.node.trust_store();
+                let ski = self.links[index].ski;
+                let Some(before) = store.get(&ski) else {
+                    continue;
+                };
+                let Some(update) = store.update_keys(&ski, &state, CURVE_SECP256R1) else {
                     continue;
                 };
                 if update.trust.is_empty() && update.untrust.is_empty() {
                     continue;
                 }
-                let store = self.node.trust_store();
-                for new in &update.trust {
-                    store.trust(*new);
-                }
-                for gone in &update.untrust {
-                    // Never the SKI this connection is running on: the peer is still
-                    // using it, and forgetting it mid-connection would refuse the next
-                    // reconnection for no reason.
-                    if gone != &ski {
-                        store.forget(gone);
-                    }
-                }
+                // The key this connection runs on may be one of those just retired. The
+                // connection stays up, under the name the peer goes by now.
+                let held: Vec<Ski> = before.keys.skis().collect();
+                let ski = held
+                    .iter()
+                    .chain(&update.trust)
+                    .find_map(|ski| store.get(ski))
+                    .map_or(ski, |peer| peer.ski());
+                self.rename(&held, ski);
                 self.pending.push_back(HubEvent::PeerKeysUpdated {
                     ski,
                     trusted: update.trust,
@@ -2146,7 +2294,11 @@ impl Hub {
             if let Some(announced) = self.links[index].connection.peer_key_counter()
                 && !self.links[index].asked_for_keys
             {
-                let known = self.keys_for(ski).update_counter();
+                let known = self
+                    .node
+                    .trust_store()
+                    .get(&self.links[index].ski)
+                    .map_or(0, |peer| peer.keys.update_counter());
                 if announced > known {
                     self.links[index].asked_for_keys = true;
                     // A full queue drops the link on its next write, where the loop
@@ -2159,45 +2311,51 @@ impl Hub {
         moved
     }
 
-    /// The key-material record for a peer, created empty on first sight.
-    fn keys_for(&mut self, ski: Ski) -> &mut PeerKeys {
-        if let Some(index) = self.peer_keys.iter().position(|(s, _)| *s == ski) {
-            return &mut self.peer_keys[index].1;
-        }
-        self.peer_keys.push((ski, PeerKeys::new()));
-        &mut self.peer_keys.last_mut().expect("just pushed").1
-    }
-
-    /// SHIP §12.2.3: settles a peer holding more than one connection.
+    /// SHIP §12.2.3: settles every peer holding more than one connection.
     ///
     /// Returns `true` when something changed, so the caller re-runs the loop rather than
     /// going to sleep on a decision it has just taken.
     fn arbitrate(&mut self) -> bool {
         let now = self.now();
-        let Some(duplicate) = self.duplicates.first().copied() else {
-            return false;
-        };
-        let Duplicate { ski, since, probed } = duplicate;
+        let mut moved = false;
+        for duplicate in self.duplicates.clone() {
+            if now >= duplicate.next {
+                moved |= self.arbitrate_one(duplicate, now);
+            }
+        }
+        moved
+    }
 
-        let opened: Vec<Duration> = self
-            .links
-            .iter()
-            .filter(|l| l.ski == ski)
-            .map(|l| l.opened)
-            .collect();
+    fn arbitrate_one(&mut self, duplicate: Duplicate, now: Duration) -> bool {
+        let Duplicate {
+            ski, since, probed, ..
+        } = duplicate;
+
+        let connections = self.links.iter().filter(|l| l.ski == ski).count();
         let local = self.node.ski();
 
-        match crate::ship::resolve(&local, &ski, &opened, since, probed, now) {
+        match crate::ship::resolve(&local, &ski, connections, since, probed, now) {
             Resolution::Settled => {
                 self.duplicates.retain(|d| d.ski != ski);
                 false
             }
             Resolution::KeepNewest => {
+                // The peer learns of the newer connection from its own handshake, and a close
+                // that overtakes that would look like losing this node altogether. An answer
+                // on the newer one shows it is in use.
+                let same = self.links.iter().filter(|l| l.ski == ski);
+                let newest = same.max_by_key(|link| link.id);
+                let in_use = newest.is_some_and(|link| link.announced);
+                let until = since + HANDOVER_TIME;
+                if !in_use && now < until {
+                    self.arbitrate_next(&ski, until);
+                    return false;
+                }
                 self.close_duplicates(&ski);
                 true
             }
             Resolution::Wait { until } => {
-                self.wake_at(until);
+                self.arbitrate_next(&ski, until);
                 false
             }
             Resolution::Probe => {
@@ -2223,7 +2381,7 @@ impl Hub {
                 for (index, reason) in failed.into_iter().rev() {
                     self.drop_link(index, reason);
                 }
-                self.wake_at(now + PONG_TIMEOUT);
+                self.arbitrate_next(&ski, now + PONG_TIMEOUT);
                 dropped
             }
             Resolution::CloseAfterProbe => {
@@ -2245,6 +2403,12 @@ impl Hub {
         }
     }
 
+    fn arbitrate_next(&mut self, ski: &Ski, at: Duration) {
+        if let Some(duplicate) = self.duplicates.iter_mut().find(|d| &d.ski == ski) {
+            duplicate.next = at;
+        }
+    }
+
     /// Keeps the most recent connection to `ski` and closes the rest.
     fn close_duplicates(&mut self, ski: &Ski) {
         let keep = self
@@ -2252,7 +2416,7 @@ impl Hub {
             .iter()
             .enumerate()
             .filter(|(_, l)| &l.ski == ski)
-            .max_by_key(|(index, l)| (l.opened, *index))
+            .max_by_key(|(_, l)| l.id)
             .map(|(index, _)| index);
         let Some(keep) = keep else {
             self.duplicates.retain(|d| &d.ski != ski);
@@ -2267,21 +2431,21 @@ impl Hub {
             .map(|(index, _)| index)
             .collect();
         for index in doomed.into_iter().rev() {
-            let link = self.links.remove(index);
+            let link = self.take_link(index);
             // §12.2.3: a connection already exchanging data is closed by the handshake
             // of §13.4.8, not by pulling the socket out from under the peer — and off
             // the loop, because the peer is given two seconds to confirm and nothing
             // else should wait for it.
-            tokio::spawn(async move {
-                let _ = link
-                    .connection
-                    .close(ConnectionCloseReason::Unspecific, CLOSE_MAX_TIME)
-                    .await;
-            });
+            let Link {
+                connection,
+                device,
+                opened,
+                ..
+            } = link;
+            tokio::spawn(connection.close(ConnectionCloseReason::Unspecific, CLOSE_MAX_TIME));
+            self.after_link(*ski, device, opened, Disconnect::Local);
         }
         self.duplicates.retain(|d| &d.ski != ski);
-        self.pending
-            .retain(|e| !matches!(e, HubEvent::Disconnected { ski: s, .. } if s == ski));
     }
 
     /// The earliest instant anything wants attention.
@@ -2295,9 +2459,21 @@ impl Hub {
             consider(at);
         }
         for known in &self.known {
-            if !known.dialing && !self.links.iter().any(|l| l.ski == known.ski) {
-                consider(known.next_attempt);
+            if known.dialing.is_none()
+                && !self.links.iter().any(|l| l.ski == known.ski)
+                && let Some(at) = known.next_attempt
+            {
+                consider(at);
             }
+        }
+        for duplicate in &self.duplicates {
+            consider(duplicate.next);
+        }
+        #[cfg(all(feature = "mdns", feature = "pairing"))]
+        if let Some(pairing) = &self.pairing
+            && !pairing.held.is_empty()
+        {
+            consider(pairing.accepts_at(self.node.trust_store().unit().is_some()));
         }
         for link in &self.links {
             // SHIP timers are on the connection's clock; convert to the hub's.
@@ -2318,8 +2494,17 @@ impl Hub {
     /// Runs every timer that is due, and queues what they produced.
     fn fire_timers(&mut self, now: Duration) {
         self.engine.handle_timeout(now);
-        for link in &mut self.links {
-            let _ = link.connection.handle_timeout();
+        for index in (0..self.links.len()).rev() {
+            let connection = &mut self.links[index].connection;
+            let queued = connection
+                .handle_timeout()
+                .and_then(|()| connection.queue_control());
+            match queued {
+                Ok(()) => {
+                    self.drop_if_ended(index);
+                }
+                Err(error) => self.drop_link(index, disconnect_for(&error)),
+            }
         }
 
         // Connections whose keep-alive ping went unanswered.
@@ -2353,58 +2538,103 @@ impl Hub {
         }
     }
 
+    /// Removes a connection the SHIP layer has ended: a `connectionClose`, or an abort
+    /// after a timer ran out. Returns whether it had.
+    fn drop_if_ended(&mut self, index: usize) -> bool {
+        let reason = match self.links[index].connection.end_reason() {
+            None => return false,
+            Some(AbortReason::PeerClosed(ConnectionCloseReason::RemovedConnection)) => {
+                Disconnect::Removed
+            }
+            Some(AbortReason::Timeout(_)) => Disconnect::Unresponsive,
+            Some(_) => Disconnect::Remote,
+        };
+        self.drop_link(index, reason);
+        true
+    }
+
+    /// Takes a connection out of the table, with the opening reads it has not answered: they
+    /// name no device, so nothing else could say whose they were.
+    fn take_link(&mut self, index: usize) -> Link {
+        let link = self.links.remove(index);
+        for request in &link.bootstrap {
+            self.engine.cancel_request(*request);
+        }
+        link
+    }
+
     /// Removes a connection and everything the engine held for it.
     fn drop_link(&mut self, index: usize, reason: Disconnect) {
-        let link = self.links.remove(index);
-        self.forget_link(link, reason);
+        let link = self.take_link(index);
+        if link.connection.end_reason().is_some() {
+            // The last word is still queued: a `connectionClose` is owed its confirmation.
+            tokio::spawn(link.connection.finish());
+        }
+        self.after_link(link.ski, link.device, link.opened, reason);
     }
 
-    /// Forgets a connection that has already been taken out of the table.
-    fn forget_link(&mut self, link: Link, reason: Disconnect) {
-        self.forget_peer_state(link.ski, link.device, reason);
-    }
-
-    /// Drops what the engine held for a connection that has gone.
-    fn forget_peer_state(&mut self, ski: Ski, device: Option<AddressDevice>, reason: Disconnect) {
-        // The LPC implementation guide §2.17 draws the line here: the session artefacts
-        // go, the use case's own state does not.
+    /// Settles what a connection that has left the table leaves behind.
+    fn after_link(
+        &mut self,
+        ski: Ski,
+        device: Option<AddressDevice>,
+        opened: Duration,
+        reason: Disconnect,
+    ) {
+        let now = self.now();
         if let Some(device) = &device {
+            // The LPC implementation guide §2.17 draws the line here: the session artefacts
+            // go, the use case's own state does not.
             self.engine.remove_peer(device);
         }
-        if !self.links.iter().any(|l| l.ski == ski) {
-            self.forget(&ski);
+        // Of two connections to one peer (§12.2.3), either may have carried a subscription,
+        // and which one each end thought current is not something they need agree on. That
+        // one of them has closed is, so the session starts over on the other then.
+        if let Some(heir) = self.links.iter().position(|l| l.ski == ski) {
+            self.start_discovery(heir, now);
+            return;
         }
+        self.duplicates.retain(|d| d.ski != ski);
+        if let Some(known) = self.known.iter_mut().find(|k| k.ski == ski) {
+            if now.saturating_sub(opened) >= STABLE_AFTER {
+                known.attempts = 0;
+            }
+            if reason == Disconnect::Removed {
+                known.next_attempt = None;
+            }
+        }
+        self.defer_redial(&ski);
         self.pending
             .push_back(HubEvent::Disconnected { ski, reason });
     }
 
-    fn forget(&mut self, ski: &Ski) {
-        self.duplicates.retain(|d| &d.ski != ski);
-    }
-
-    /// Counts a failed attempt against a remembered peer and schedules the next one.
-    fn defer_redial(&mut self, ski: &Ski, now: Duration) {
-        if let Some(known) = self.known.iter_mut().find(|k| &k.ski == ski) {
+    /// Counts a failed attempt against a remembered peer and schedules the next one, unless
+    /// the peer is not to be dialled at all.
+    fn defer_redial(&mut self, ski: &Ski) {
+        let now = self.now();
+        if let Some(known) = self.known.iter_mut().find(|k| &k.ski == ski)
+            && known.next_attempt.is_some()
+        {
+            known.next_attempt = Some(now + reconnect_delay_for(&known.ski, known.attempts));
             known.attempts = known.attempts.saturating_add(1);
-            known.next_attempt = now + reconnect_delay_for(&known.ski, known.attempts);
         }
     }
 
     /// Starts a dial for every remembered peer that is not connected, not already being
     /// dialled, and whose backoff has expired.
     fn redial(&mut self, now: Duration) {
-        let due: Vec<(Ski, SocketAddr)> = self
+        let due: Vec<(Ski, Vec<Endpoint>)> = self
             .known
             .iter()
             .filter(|known| {
-                !known.dialing
-                    && now >= known.next_attempt
+                known.dialing.is_none()
+                    && known.next_attempt.is_some_and(|at| now >= at)
                     && !self.links.iter().any(|l| l.ski == known.ski)
             })
-            .map(|known| (known.ski, known.address))
+            .map(|known| (known.ski, known.endpoints()))
             .collect();
-        for (ski, address) in due {
-            self.spawn_dial(address, Some(ski));
+        for (ski, endpoints) in due {
+            self.spawn_dial(endpoints, Some(ski));
         }
     }
 
@@ -2428,6 +2658,27 @@ impl Hub {
     }
 }
 
+impl Inbound {
+    fn outcome(id: u64, origin: Origin, outcome: Result<ShipConnection, ConnectionError>) -> Self {
+        match outcome {
+            Ok(connection) => Self::Established {
+                id,
+                connection: Box::new(connection),
+                origin,
+            },
+            Err(error) => Self::Failed { id, origin, error },
+        }
+    }
+}
+
+/// A callback that turns a handshake's need of a person into an event on the hub.
+fn reporter(inbox: &mpsc::UnboundedSender<Inbound>, id: u64, origin: Origin) -> TrustReporter {
+    let inbox = inbox.clone();
+    Box::new(move |peer| {
+        let _ = inbox.send(Inbound::PersonNeeded { id, peer, origin });
+    })
+}
+
 /// What a SPINE source address does to the connection it arrived on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Binding {
@@ -2443,7 +2694,7 @@ enum Binding {
 ///
 /// An address is bound to a connection once and never re-bound: routing is *by* it, and
 /// SHIP authenticates a SKI, not anything a datagram says about who sent it. It cannot be
-/// one another connection holds — or **this node's own**, which is not in the link table:
+/// one another *peer's* connection holds — or **this node's own**, which is not in the link table:
 /// two devices shipped with the same vendor and serial, one of them ours, is the innocent
 /// way to arrive there, and an address this node answers to cannot also name somewhere to
 /// send.
@@ -2451,12 +2702,12 @@ fn bind_device(
     bound: Option<&AddressDevice>,
     claimed: &AddressDevice,
     own: &AddressDevice,
-    held_elsewhere: bool,
+    held_by_another: bool,
 ) -> Binding {
     match bound {
         Some(bound) if bound == claimed => Binding::Bound,
         Some(_) => Binding::Conflict,
-        None if claimed == own || held_elsewhere => Binding::Conflict,
+        None if claimed == own || held_by_another => Binding::Conflict,
         None => Binding::Bind,
     }
 }
@@ -2512,7 +2763,7 @@ impl core::fmt::Display for Disconnect {
         f.write_str(match self {
             Disconnect::Remote => "closed by the peer",
             Disconnect::Unresponsive => "unresponsive",
-            Disconnect::Duplicate => "duplicate connection",
+            Disconnect::Removed => "closed by the peer, which has removed this node",
             Disconnect::AddressConflict => "claimed another peer's device address",
             Disconnect::Local => "closed locally",
         })
@@ -2546,5 +2797,204 @@ mod tests {
         let peer = device("d:_i:1_Peer");
         assert_eq!(bind_device(None, &peer, &own, true), Binding::Conflict);
         assert_eq!(bind_device(None, &own, &own, false), Binding::Conflict);
+    }
+
+    /// A hub with nobody on it.
+    #[cfg(feature = "mdns")]
+    fn a_hub(trust: super::super::TrustStore) -> Hub {
+        named_hub("i:46925_u:HeatPump-1", trust)
+    }
+
+    #[cfg(feature = "mdns")]
+    fn named_hub(ship_id: &str, trust: super::super::TrustStore) -> Hub {
+        use crate::cert::{self, CertParams};
+        use crate::model::DeviceType;
+
+        let identity = cert::self_signed(CertParams::new(ship_id)).unwrap();
+        let node = Node::new(ship_id, crate::tls::ShipTls::new(identity), trust);
+        let device =
+            crate::spine::LocalDevice::new("i:46925", ship_id, DeviceType::HeatGenerationSystem);
+        Hub::new(node, Engine::new(device.unwrap()))
+    }
+
+    #[cfg(feature = "mdns")]
+    fn announced(ski: Ski, address: &str) -> crate::mdns::Discovered {
+        crate::mdns::Discovered {
+            ski,
+            record: crate::ship::ShipTxtRecord::new(crate::ship::ShipId::new("1", "x"), ski),
+            addresses: alloc::vec![address.parse().unwrap()],
+            host: "x.local".into(),
+            instance: "x".into(),
+        }
+    }
+
+    /// What the application configured outlives an announcement, and a peer known only from
+    /// one does not.
+    #[cfg(feature = "mdns")]
+    #[tokio::test]
+    async fn a_withdrawn_announcement_leaves_a_configured_peer_alone() {
+        let ski = Ski::from_bytes([7; 20]);
+        let mut hub = a_hub(super::super::TrustStore::with([ski]));
+        let configured: SocketAddr = "192.0.2.1:4712".parse().unwrap();
+
+        assert!(hub.remember_discovered(&announced(ski, "192.0.2.2:4712")));
+        assert_eq!(hub.forget_discovered("x"), Some(ski));
+        assert_eq!(hub.remembered().count(), 0);
+
+        hub.remember(ski, configured);
+        assert!(hub.remember_discovered(&announced(ski, "192.0.2.2:4712")));
+        assert_eq!(hub.known[0].endpoints().len(), 2, "both are tried");
+        assert_eq!(hub.forget_discovered("x"), Some(ski));
+        let left = hub.known[0].endpoints();
+        assert_eq!(left, [Endpoint::from(configured)]);
+    }
+
+    /// A responder repeats itself, and a repetition is no reason to dial sooner.
+    #[cfg(feature = "mdns")]
+    #[tokio::test]
+    async fn a_repeated_announcement_does_not_restart_the_backoff() {
+        let ski = Ski::from_bytes([7; 20]);
+        let mut hub = a_hub(super::super::TrustStore::with([ski]));
+        hub.remember_discovered(&announced(ski, "192.0.2.2:4712"));
+        for _ in 0..4 {
+            hub.defer_redial(&ski);
+        }
+        let due = hub.known[0].next_attempt;
+        hub.remember_discovered(&announced(ski, "192.0.2.2:4712"));
+        assert_eq!((hub.known[0].attempts, hub.known[0].next_attempt), (4, due));
+
+        hub.remember_discovered(&announced(ski, "192.0.2.3:4712"));
+        assert_eq!(hub.known[0].attempts, 0, "a new address is news");
+    }
+
+    /// Pairing Service §4.3: while a pairing works, a request to replace it waits. mDNS
+    /// announces it once, so it is evaluated when the fifteen minutes are over, by itself.
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_came_too_early_is_evaluated_when_its_time_comes() {
+        use crate::mdns::PairingEvent;
+        use crate::ship::Fingerprint;
+        use crate::ship::pairing::{PairingRequest, PairingSecret, REPLACEABLE_AFTER, Receiver};
+
+        for withdrawn in [false, true] {
+            let trust = super::super::TrustStore::new();
+            let old = PairedUnit::new("i:1_u:Old", Fingerprint::from_bytes([1; 32]), "secp256r1");
+            trust.trust_unit(old.clone());
+            let mut hub = a_hub(trust.clone());
+            let secret = || PairingSecret::from_hex("7A37DCF81BDB50F8E92CFA4160CCB3DE").unwrap();
+            let request = PairingRequest::new(
+                hub.ship_id(),
+                hub.fingerprint(),
+                "i:1_u:New",
+                Fingerprint::from_bytes([2; 32]),
+                "BDCEE427FA7208DF3C1F2A749BA6F4D4".parse().unwrap(),
+            );
+            let receiver = Receiver::new(hub.ship_id(), hub.fingerprint(), secret());
+            hub.accept_pairing_requests(receiver);
+            let instance = String::from("New#1");
+            hub.evaluate_pairing(PairingEvent::Announced {
+                instance: instance.clone(),
+                pairs: request.sign(&secret()).unwrap().to_pairs(),
+            });
+            assert!(hub.pending.is_empty(), "not yet");
+            assert_eq!(trust.unit(), Some(old.clone()));
+            if withdrawn {
+                hub.evaluate_pairing(PairingEvent::Withdrawn { instance });
+            }
+
+            hub.wake_at(REPLACEABLE_AFTER + Duration::from_secs(1));
+            match hub.next().await.unwrap() {
+                HubEvent::Paired { unit, displaced } => {
+                    assert!(!withdrawn);
+                    assert_eq!(unit.ship_id, "i:1_u:New");
+                    assert_eq!(displaced, Some(old));
+                    assert!(hub.now() >= REPLACEABLE_AFTER);
+                }
+                HubEvent::Tick => assert!(withdrawn, "the request was never looked at"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Pairing Service §4.3 and §10.3: a unit that is connected is not replaced, and one
+    /// that is replaced loses its connection. A request under a wrong secret is reported,
+    /// and one for another node is not.
+    #[cfg(all(feature = "mdns", feature = "pairing"))]
+    #[tokio::test]
+    async fn a_connected_unit_is_kept_and_a_replaced_one_is_disconnected() {
+        use crate::mdns::PairingEvent;
+        use crate::ship::Fingerprint;
+        use crate::ship::pairing::{PairingRequest, PairingSecret, Receiver};
+
+        let secret = || PairingSecret::from_hex("7A37DCF81BDB50F8E92CFA4160CCB3DE").unwrap();
+        let wrong = PairingSecret::from_hex("00000000000000000000000000000001").unwrap();
+        let hour = Duration::from_secs(3_600);
+
+        let trust = super::super::TrustStore::new();
+        let mut hub = a_hub(trust.clone());
+        hub.clock = hub.clock.checked_sub(hour).expect("an hour of uptime");
+        let mut unit = named_hub(
+            "i:1_u:Old",
+            super::super::TrustStore::with([hub.node().ski()]),
+        );
+        let old = PairedUnit::new("i:1_u:Old", unit.fingerprint(), "secp256r1");
+        trust.trust_unit(old);
+        hub.accept_pairing_requests(Receiver::new(hub.ship_id(), hub.fingerprint(), secret()));
+
+        let address = hub.listen("127.0.0.1:0").await.unwrap();
+        unit.dial(address);
+        let unit_ski = unit.node().ski();
+        tokio::spawn(async move { while unit.next().await.is_ok() {} });
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, async {
+            while !matches!(hub.next().await.unwrap(), HubEvent::Connected { ski, .. } if ski == unit_ski)
+            {}
+        })
+        .await
+        .expect("the unit connects");
+
+        let request = |to: &str, secret: &PairingSecret, instance: &str| {
+            let request = PairingRequest::new(
+                to,
+                hub.fingerprint(),
+                "i:1_u:New",
+                Fingerprint::from_bytes([2; 32]),
+                "BDCEE427FA7208DF3C1F2A749BA6F4D4".parse().unwrap(),
+            );
+            PairingEvent::Announced {
+                instance: instance.into(),
+                pairs: request.sign(secret).unwrap().to_pairs(),
+            }
+        };
+        let own = hub.ship_id().to_string();
+        let good = request(&own, &secret(), "New#1");
+        let forged = request(&own, &wrong, "New#2");
+        let elsewhere = request("i:1_u:SomebodyElse", &secret(), "New#3");
+
+        hub.evaluate_pairing(good.clone());
+        assert_eq!(trust.unit().unwrap().ship_id, "i:1_u:Old");
+
+        // Its last sign of life is an hour old.
+        hub.pairing.as_mut().unwrap().last_exchange = Some(Duration::ZERO);
+        hub.evaluate_pairing(elsewhere);
+        hub.evaluate_pairing(forged);
+        hub.evaluate_pairing(good);
+        assert_eq!(trust.unit().unwrap().ship_id, "i:1_u:New");
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(limit, async {
+            loop {
+                match hub.next().await.unwrap() {
+                    HubEvent::PairingRefused { instance, .. } => seen.push(instance),
+                    HubEvent::Paired { displaced, .. } => seen.push(displaced.unwrap().ship_id),
+                    HubEvent::Disconnected { ski, .. } if ski == unit_ski => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the replaced unit is disconnected");
+        assert_eq!(seen, ["New#2", "i:1_u:Old"]);
+        assert!(hub.links.is_empty());
     }
 }

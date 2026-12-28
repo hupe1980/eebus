@@ -55,6 +55,7 @@ use crate::model::{
 };
 use crate::spine::{Engine, SpineEvent};
 use crate::usecases::UnitId;
+use crate::usecases::exchange::{Presence, write_entries};
 
 use super::peer::{Following, HvacPeer};
 use super::setpoint::{SetpointEffect, Setpoints, WriteRefused};
@@ -132,6 +133,15 @@ pub enum HvacEvent {
         /// What it is now, in the unit the appliance published for it.
         degrees: f64,
     },
+    /// A unit went away: its device disconnected, or removed the entity.
+    ///
+    /// What was known about it is cleared, and it stays attached. When it returns at the
+    /// same address, however soon, the actor reads and subscribes again and reports
+    /// [`FunctionDescribed`](Self::FunctionDescribed).
+    UnitLost {
+        /// The unit.
+        unit: UnitId,
+    },
 }
 
 /// One system function of one unit, and what has already been reported about it.
@@ -165,6 +175,10 @@ struct TrackedSetpoints {
 #[derive(Debug)]
 struct TrackedUnit {
     id: UnitId,
+    /// What was attached, one per use case.
+    peers: Vec<HvacPeer>,
+    /// Whether the peer serves the unit's features at present.
+    live: bool,
     /// The `HVAC` feature every use case on this entity shares.
     hvac: FeatureAddress,
     /// Its `Setpoint` feature, once a temperature use case has been attached.
@@ -196,9 +210,66 @@ impl TrackedUnit {
         if feature.device.as_ref() != Some(&self.id.device) {
             return false;
         }
-        core::iter::once(&self.hvac)
-            .chain(self.setpoint.as_ref())
+        self.features()
             .any(|known| crate::spine::same_feature(known, feature))
+    }
+
+    fn features(&self) -> impl Iterator<Item = &FeatureAddress> {
+        core::iter::once(&self.hvac).chain(self.setpoint.as_ref())
+    }
+
+    /// Forgets everything learned from the unit, and keeps what was attached to it.
+    fn clear(&mut self) {
+        self.functions.clear();
+        self.setpoints.clear();
+        for peer in core::mem::take(&mut self.peers) {
+            self.track(peer);
+        }
+    }
+
+    /// Adds the reader one use case needs, where it is not there yet.
+    fn track(&mut self, peer: HvacPeer) {
+        self.hvac = peer.hvac.clone();
+        if let Some(feature) = peer.setpoint.clone() {
+            self.setpoint = Some(feature);
+        }
+
+        match peer.subject.scope.clone() {
+            // A temperature use case: a setpoint reader for its scope, and no system
+            // function of its own — the relations it reads are keyed by one the *mode* use
+            // case identifies.
+            Some(scope) => {
+                let function = peer.subject.function.clone();
+                match self.setpoints.iter_mut().find(|s| s.scope == scope) {
+                    Some(tracked) => {
+                        if !tracked.functions.contains(&function) {
+                            tracked.functions.push(function);
+                        }
+                    }
+                    None => self.setpoints.push(TrackedSetpoints {
+                        reader: Setpoints::of(scope.clone()),
+                        scope,
+                        functions: alloc::vec![function],
+                        seen: Vec::new(),
+                    }),
+                }
+            }
+            // A system-function use case: a reader for its kind. An entity may have
+            // several — a room heats and cools from one feature — and each is its own.
+            None => {
+                if self.function(&peer.subject.function).is_none() {
+                    self.functions.push(TrackedFunction {
+                        kind: peer.subject.function.clone(),
+                        reader: peer.subject.system_function(),
+                        described: false,
+                        mode: None,
+                        overrun: None,
+                    });
+                }
+            }
+        }
+        self.peers.retain(|known| known.subject != peer.subject);
+        self.peers.push(peer);
     }
 }
 
@@ -251,11 +322,9 @@ impl HvacApplianceActor {
     /// other setpoint. [xDT-005] makes the mode use case mandatory for a server that serves
     /// the temperature one for exactly this reason.
     ///
-    /// Attaching the same use case again restarts the exchange, which is what a
-    /// reconnection needs: the subscription did not survive it, and the appliance may have
-    /// changed its mind while the connection was down. What it has already learned is
-    /// **kept** — the replies will replace it, and a manager reading the actor in between
-    /// gets the last known state rather than nothing.
+    /// Attaching the same use case again restarts the exchange and keeps what has been
+    /// learned until the replies replace it. After a reconnection the actor does that
+    /// itself, see [`HvacEvent::UnitLost`].
     pub fn attach(&mut self, engine: &mut Engine, peer: HvacPeer, now: Duration) -> Following {
         let following = peer.follow(engine, &self.client, now);
         let id = peer.id();
@@ -265,6 +334,8 @@ impl HvacApplianceActor {
             None => {
                 self.units.push(TrackedUnit {
                     id,
+                    peers: Vec::new(),
+                    live: true,
                     hvac: peer.hvac.clone(),
                     setpoint: None,
                     functions: Vec::new(),
@@ -273,46 +344,8 @@ impl HvacApplianceActor {
                 self.units.len() - 1
             }
         };
-        let unit = &mut self.units[index];
-        unit.hvac = peer.hvac.clone();
-        if let Some(feature) = peer.setpoint.clone() {
-            unit.setpoint = Some(feature);
-        }
-
-        match peer.subject.scope.clone() {
-            // A temperature use case: a setpoint reader for its scope, and no system
-            // function of its own — the relations it reads are keyed by one the *mode* use
-            // case identifies.
-            Some(scope) => {
-                let function = peer.subject.function.clone();
-                match unit.setpoints.iter_mut().find(|s| s.scope == scope) {
-                    Some(tracked) => {
-                        if !tracked.functions.contains(&function) {
-                            tracked.functions.push(function);
-                        }
-                    }
-                    None => unit.setpoints.push(TrackedSetpoints {
-                        reader: Setpoints::of(scope.clone()),
-                        scope,
-                        functions: alloc::vec![function],
-                        seen: Vec::new(),
-                    }),
-                }
-            }
-            // A system-function use case: a reader for its kind. An entity may have
-            // several — a room heats and cools from one feature — and each is its own.
-            None => {
-                if unit.function(&peer.subject.function).is_none() {
-                    unit.functions.push(TrackedFunction {
-                        kind: peer.subject.function.clone(),
-                        reader: peer.subject.system_function(),
-                        described: false,
-                        mode: None,
-                        overrun: None,
-                    });
-                }
-            }
-        }
+        self.units[index].live = true;
+        self.units[index].track(peer);
         following
     }
 
@@ -321,10 +354,10 @@ impl HvacApplianceActor {
         self.units.retain(|u| &u.id != unit);
     }
 
-    /// Stops following every unit of a device — what a lost connection removes.
+    /// Stops following every unit of a device.
     ///
-    /// A device that goes away takes all of its entities with it, and an appliance holding
-    /// one room of a gateway and not the other three is worse than one holding none.
+    /// For a device that is no longer wanted. One that merely disconnected is taken up
+    /// again when it returns.
     pub fn detach_device(&mut self, device: &crate::model::AddressDevice) {
         self.units.retain(|u| &u.id.device != device);
     }
@@ -577,11 +610,8 @@ impl HvacApplianceActor {
         Ok(self.send(engine, &feature, write, now))
     }
 
-    /// Every write in this family is partial and unbound.
-    ///
-    /// Partial because these are *list* functions carrying every system function and every
-    /// setpoint the appliance has: a full write would replace the list, and a manager
-    /// setting the hot water mode would silently clear the living room's.
+    /// Writes one entry of a list that carries every system function or setpoint the
+    /// appliance has, leaving the others. Unbound, like every write in this family.
     fn send(
         &self,
         engine: &mut Engine,
@@ -589,22 +619,25 @@ impl HvacApplianceActor {
         write: CmdData,
         now: Duration,
     ) -> MsgCounter {
-        engine.write(feature, &self.client, write, true, now)
+        write_entries(engine, &self.client, feature, write, now)
     }
 
     // ---- what arrives -------------------------------------------------------------------
 
     /// Feeds one engine event to the actor, and reports what changed.
     ///
-    /// **A list, not an option**, which is where this actor differs from the others here
-    /// and for a reason the payloads force: one `hvacSystemFunctionListData` carries every
-    /// system function the appliance has, so a single notification legitimately moves a
-    /// room's heating *and* its cooling. Reporting one and dropping the other would be
-    /// worse than the extra allocation.
+    /// A list: one `hvacSystemFunctionListData` carries every system function the appliance
+    /// has, so a single notification can move a room's heating *and* its cooling.
     ///
     /// Empty for an event this actor has nothing to do with — every event from a feature it
     /// does not follow, and every payload that changed nothing it is watching.
-    pub fn handle_event(&mut self, event: &SpineEvent) -> Vec<HvacEvent> {
+    pub fn handle_event(
+        &mut self,
+        engine: &mut Engine,
+        event: &SpineEvent,
+        now: Duration,
+    ) -> Vec<HvacEvent> {
+        let mut events = self.follow_presence(engine, event, now);
         // `resolved`, not `data`. A notification may be partial, and an omitted element
         // then means *unchanged* (SPINE IG §3.3): a `hvacSystemFunctionListData` that
         // carries only the function whose mode moved leaves every other function's mode
@@ -617,15 +650,48 @@ impl HvacApplianceActor {
             | SpineEvent::DataNotified {
                 feature, resolved, ..
             } => (feature, resolved),
-            _ => return Vec::new(),
+            _ => return events,
         };
         // By feature, not by device. Two `HVACRoom` entities of one gateway are two units
         // with two `HVAC` features, and a device-wide lookup would resolve both rooms'
         // notifications against whichever was attached first.
-        let Some(index) = self.units.iter().position(|u| u.serves(feature)) else {
-            return Vec::new();
-        };
-        self.units[index].apply(data)
+        if let Some(unit) = self
+            .units
+            .iter_mut()
+            .find(|unit| unit.live && unit.serves(feature))
+        {
+            events.extend(unit.apply(data));
+        }
+        events
+    }
+
+    /// Clears what is known about a unit that went, and starts over with one that is back.
+    fn follow_presence(
+        &mut self,
+        engine: &mut Engine,
+        event: &SpineEvent,
+        now: Duration,
+    ) -> Vec<HvacEvent> {
+        let mut events = Vec::new();
+        for unit in &mut self.units {
+            let Some(presence) = Presence::of(engine, event, &unit.id, unit.features(), unit.live)
+            else {
+                continue;
+            };
+            if unit.live {
+                unit.clear();
+                events.push(HvacEvent::UnitLost {
+                    unit: unit.id.clone(),
+                });
+            }
+            unit.live = presence == Presence::Back;
+            if unit.live {
+                for peer in &unit.peers {
+                    peer.follow(engine, &self.client, now);
+                }
+            }
+        }
+        events
     }
 }
 
@@ -819,7 +885,7 @@ mod tests {
                 crhsf::operation_mode_relations(&modes()).expect("two modes"),
                 crhsf::system_function_state(auto(), false, Some(true)),
             ] {
-                actor.handle_event(&notified(feature, payload));
+                actor.handle_event(&mut engine, &notified(feature, payload), Duration::ZERO);
             }
         }
         (actor, engine, units, features)
@@ -832,7 +898,7 @@ mod tests {
     /// out of place.
     #[test]
     fn two_rooms_of_one_gateway_are_two_units() {
-        let (mut actor, _engine, units, features) = two_rooms();
+        let (mut actor, mut engine, units, features) = two_rooms();
 
         assert_eq!(actor.units().count(), 2);
         assert_ne!(units[0], units[1]);
@@ -844,10 +910,14 @@ mod tests {
         }
 
         // Only the second room's heating is turned off.
-        let events = actor.handle_event(&notified(
-            &features[1],
-            crhsf::system_function_state(off(), false, Some(true)),
-        ));
+        let events = actor.handle_event(
+            &mut engine,
+            &notified(
+                &features[1],
+                crhsf::system_function_state(off(), false, Some(true)),
+            ),
+            Duration::ZERO,
+        );
         assert_eq!(
             events,
             [HvacEvent::ModeChanged {
@@ -870,18 +940,26 @@ mod tests {
     /// arrives every time anything else on that feature moves.
     #[test]
     fn an_unchanged_mode_is_not_reported_again() {
-        let (mut actor, _engine, units, features) = two_rooms();
+        let (mut actor, mut engine, units, features) = two_rooms();
 
-        let again = actor.handle_event(&notified(
-            &features[0],
-            crhsf::system_function_state(auto(), false, Some(true)),
-        ));
+        let again = actor.handle_event(
+            &mut engine,
+            &notified(
+                &features[0],
+                crhsf::system_function_state(auto(), false, Some(true)),
+            ),
+            Duration::ZERO,
+        );
         assert_eq!(again, [], "nothing moved");
 
-        let moved = actor.handle_event(&notified(
-            &features[0],
-            crhsf::system_function_state(off(), false, Some(true)),
-        ));
+        let moved = actor.handle_event(
+            &mut engine,
+            &notified(
+                &features[0],
+                crhsf::system_function_state(off(), false, Some(true)),
+            ),
+            Duration::ZERO,
+        );
         assert_eq!(moved.len(), 1);
         assert!(matches!(
             moved[0],
@@ -892,16 +970,20 @@ mod tests {
     /// An event from a feature this actor does not follow is not its business.
     #[test]
     fn a_feature_that_is_not_followed_is_ignored() {
-        let (mut actor, _engine, _units, _features) = two_rooms();
+        let (mut actor, mut engine, _units, _features) = two_rooms();
 
         let stranger = LocalDevice::new("i:99999", "Other-1", DeviceType::HeatGenerationSystem)
             .unwrap()
             .address_of(&[1], 2);
         assert_eq!(
-            actor.handle_event(&notified(
-                &stranger,
-                crhsf::system_function_state(off(), false, Some(true))
-            )),
+            actor.handle_event(
+                &mut engine,
+                &notified(
+                    &stranger,
+                    crhsf::system_function_state(off(), false, Some(true))
+                ),
+                Duration::ZERO
+            ),
             [],
             "another device may well number an entity and a feature the same way"
         );
@@ -938,13 +1020,17 @@ mod tests {
             ]),
             setpoint::constraints_of(&[(day, 16.0, 26.0, None), (night, 16.0, 26.0, None)]),
             setpoint::values(&[(day, 21.0), (night, 18.0)]),
-            setpoint::relations(
+            setpoint::relations_of(&[(
                 heating,
                 &[(auto(), HvacOperationModeType::Auto, vec![day, night])],
-            )
+            )])
             .expect("well formed"),
         ] {
-            actor.handle_event(&notified(&features[0], payload));
+            actor.handle_event(
+                &mut engine,
+                &notified(&features[0], payload),
+                Duration::ZERO,
+            );
         }
 
         assert_eq!(

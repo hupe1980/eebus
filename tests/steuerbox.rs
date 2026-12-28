@@ -154,13 +154,11 @@ impl Home {
             let electrical = at(4);
             // Factory defaults the box is expected to overwrite.
             let config = CsConfig::new(9_000.0, TWO_HOURS).with_nominal_max(nominal);
-            ControllableSystemActor::builder(
-                ControllableSystem::new(config, now),
-                direction,
-                features,
-            )
-            .with_electrical_connection(electrical)
-            .install(&mut home_engine, now)
+            ControllableSystemActor::builder(features)
+                .serving(direction, ControllableSystem::new(config, now).unwrap())
+                .with_electrical_connection(electrical)
+                .install(&mut home_engine, now)
+                .unwrap()
         };
         let pump = install(1, lpc::DIRECTION, 11_000.0);
         let inverter = install(2, lpp::DIRECTION, 10_000.0);
@@ -234,9 +232,13 @@ impl Home {
                     (lpc::DIRECTION, &mut self.pump),
                     (lpp::DIRECTION, &mut self.inverter),
                 ] {
-                    if let Some(decision) =
-                        actor.handle_event_with(&mut self.home_engine, event, self.now, self.policy)
-                    {
+                    let policy = self.policy;
+                    for decision in actor.handle_event_with(
+                        &mut self.home_engine,
+                        event,
+                        self.now,
+                        |_, write| policy(write),
+                    ) {
                         self.decisions.push((direction, decision));
                         moved = true;
                     }
@@ -273,7 +275,7 @@ impl Home {
             (lpc::DIRECTION, &mut self.pump),
             (lpp::DIRECTION, &mut self.inverter),
         ] {
-            if let Some(decision) = actor.handle_timeout(&mut self.home_engine, self.now) {
+            for decision in actor.handle_timeout(&mut self.home_engine, self.now) {
                 self.decisions.push((direction, decision));
             }
         }
@@ -441,7 +443,7 @@ fn a_box_serves_only_the_directions_it_has_failsafe_values_for() {
         Err(InvalidFailsafe::NotServed(Direction::Production))
     );
     assert_eq!(
-        home.inverter.system().state(),
+        home.inverter.system(Direction::Production).unwrap().state(),
         LimitationState::Init,
         "nobody controls it"
     );
@@ -452,7 +454,7 @@ fn a_box_serves_only_the_directions_it_has_failsafe_values_for() {
 /// Every device the box commissions receives the box's failsafe values for its direction —
 /// without the application naming the device — once its opening limit has been
 /// acknowledged (IG §2.11). `ATC_LPC_COM_PT_EGMessages_004`,
-/// `ATC_LPP_COM_PT_EGMessages_004`; FNN Hinweis §4.1.2.5. steuerbox/SR-046
+/// `ATC_LPP_COM_PT_EGMessages_004`; FNN Hinweis §4.1.2.5. steuerbox/SR-046 [LPC-002/2], [LPP-002/2]
 #[test]
 fn commissioning_writes_both_directions_failsafe_values() {
     let mut home = Home::new();
@@ -464,7 +466,7 @@ fn commissioning_writes_both_directions_failsafe_values() {
         (Direction::Consumption, 4_200),
         (Direction::Production, 1_500),
     ] {
-        let config = home.actor(direction).system().config();
+        let config = home.actor(direction).system(direction).unwrap().config();
         assert_eq!(config.failsafe_watts(), watts as f64, "{direction}");
         assert_eq!(config.failsafe_duration, THREE_HOURS, "{direction}");
         assert_eq!(
@@ -552,7 +554,7 @@ fn one_heartbeat_for_both_use_cases() {
     );
     for direction in Direction::ALL {
         assert_ne!(
-            home.actor(direction).system().state(),
+            home.actor(direction).system(direction).unwrap().state(),
             LimitationState::FailsafeState,
             "{direction}: the household never lost the box"
         );
@@ -593,11 +595,17 @@ fn each_limit_goes_to_its_own_use_case() {
         [LimitWrite::active(0)]
     );
     assert_eq!(
-        home.pump.system().effective_limit(),
+        home.pump
+            .system(Direction::Consumption)
+            .unwrap()
+            .effective_limit(),
         EffectiveLimit::active(4_200.0)
     );
     assert_eq!(
-        home.inverter.system().effective_limit(),
+        home.inverter
+            .system(Direction::Production)
+            .unwrap()
+            .effective_limit(),
         EffectiveLimit::active(0.0)
     );
     for direction in Direction::ALL {
@@ -605,7 +613,7 @@ fn each_limit_goes_to_its_own_use_case() {
             home.guard
                 .audit()
                 .records()
-                .any(|r| r.direction == direction && r.outcome.is_accepted()),
+                .any(|r| r.direction == Some(direction) && r.outcome.is_accepted()),
             "the § 14a record names {direction}"
         );
     }
@@ -640,7 +648,7 @@ fn a_refused_limit_is_written_again_within_two_minutes() {
             home.guard
                 .audit()
                 .records()
-                .any(|r| r.direction == direction && !r.outcome.is_accepted())
+                .any(|r| r.direction == Some(direction) && !r.outcome.is_accepted())
         );
     }
 
@@ -686,7 +694,7 @@ fn timed_limits_cycle_and_a_deactivation_releases_them() {
                 "cycle {cycle}, {direction}"
             );
             assert_eq!(
-                home.actor(direction).system().state(),
+                home.actor(direction).system(direction).unwrap().state(),
                 LimitationState::UnlimitedControlled,
                 "cycle {cycle}, {direction}: the minute ran out"
             );
@@ -706,7 +714,7 @@ fn timed_limits_cycle_and_a_deactivation_releases_them() {
     home.run(limitation::MIN_WRITE_INTERVAL);
     for direction in Direction::ALL {
         assert_eq!(
-            home.actor(direction).system().state(),
+            home.actor(direction).system(direction).unwrap().state(),
             LimitationState::UnlimitedControlled
         );
         assert_eq!(
@@ -858,7 +866,7 @@ fn a_silent_box_leaves_both_devices_on_its_failsafe_values() {
         (Direction::Consumption, 4_200.0),
         (Direction::Production, 1_500.0),
     ] {
-        let system = home.actor(direction).system();
+        let system = home.actor(direction).system(direction).unwrap();
         assert_eq!(
             system.state(),
             LimitationState::FailsafeState,
@@ -905,7 +913,7 @@ fn a_silent_household_is_reported_for_both_directions() {
             home.guard
                 .audit()
                 .records()
-                .any(|r| r.direction == direction && !r.outcome.is_accepted()),
+                .any(|r| r.direction == Some(direction) && !r.outcome.is_accepted()),
             "{direction}: the record shows a limit never acknowledged"
         );
     }

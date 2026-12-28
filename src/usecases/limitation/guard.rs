@@ -6,16 +6,23 @@
 //! Controllable System that never receives failsafe values may lift the limit (VDE FNN
 //! Hinweis *Schnittstellen der Steuerungseinrichtung* §4.1.2.5 requires them for consumption and production alike).
 //!
-//! The application states requirements; the guard decides when each write goes out.
-//! [`EnergyGuardActor::require`] states the limit of one device in one [`Direction`], and
-//! [`EnergyGuardActor::require_failsafe`] overrides the failsafe values of one device. After
-//! the peer subscribes,
-//! the guard sends a heartbeat before its opening limit (§2.11), and writes the failsafe
-//! values only once a limit has been acknowledged. Reconnection reapplies both, including a
-//! release when the grid permits unlimited operation (§2.13). Ordinary writes are spaced five
-//! minutes apart (§2.10), and each refusal adds a minute to the retry delay (§2.5).
-//! [`EnergyGuardActor::next_limit_write`] says when the required limit goes out and what is
-//! holding it.
+//! The application states what the grid requires; the guard decides when each write goes
+//! out. [`EnergyGuardActor::require_all`] states it for a direction,
+//! [`EnergyGuardActor::require`] for one device, and [`EnergyGuardActor::require_failsafe`]
+//! overrides the failsafe values of one device.
+//!
+//! **State the grid situation before the first connection.** As soon as a device is
+//! commissioned the guard owes it an opening limit write (§2.11), and with nothing stated
+//! that write is a deactivation: a restarted box would release a device the grid still needs
+//! limited, which §2.13 forbids. [`GuardEvent::RequirementMissing`] reports it before
+//! anything is written.
+//!
+//! After the peer subscribes, the guard sends a heartbeat and the opening limit, and the
+//! failsafe values once a limit has been acknowledged. Reconnection repeats both. Writes are
+//! spaced five minutes apart (§2.10), except after a refusal, after silence, and when the
+//! application calls [`EnergyGuardActor::expedite`]; each refusal adds a minute to the retry
+//! delay (§2.5). [`EnergyGuardActor::next_limit_write`] says when the limit goes out and what
+//! is holding it.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -26,20 +33,21 @@ use crate::model::{
     AddressDevice, CmdData, DeviceConfigurationKeyId, DeviceConfigurationKeyValueData,
     DeviceConfigurationKeyValueListData, DeviceConfigurationKeyValueValue, FeatureAddress,
     FeatureType, Filter, FilterElements, FilterSelectors, Function, IntoScaled,
-    LoadControlLimitDataElements, LoadControlLimitId, LoadControlLimitListData,
-    LoadControlLimitListDataSelectors, MsgCounter, Role, ScaledNumber, TimePeriodElements,
+    LoadControlLimitData, LoadControlLimitDataElements, LoadControlLimitId,
+    LoadControlLimitListData, LoadControlLimitListDataSelectors, MsgCounter, Role, ScaledNumber,
+    TimePeriodElements,
 };
 use crate::spine::{
-    Engine, ErrorNumber, HeartbeatMonitor, HeartbeatProducer, LocalFeature, RemoteDevice,
-    SpineEvent,
+    DEFAULT_MAX_RESPONSE_DELAY, Engine, ErrorNumber, HeartbeatMonitor, HeartbeatProducer,
+    LocalFeature, RemoteDevice, RemoteFeature, SpineEvent,
 };
+
+use crate::usecases::exchange::accepts_partial_write;
 
 use super::Direction;
 use super::actor::{LimitResolutionError, NominalMax, PeerIds, resolve_writable_limit};
-use super::audit::{AuditLog, LimitRecord};
-use super::state::{
-    FAILSAFE_DURATION_RANGE, InvalidLimit, LimitWrite, NackReason, WriteOutcome, check_value,
-};
+use super::audit::{AuditLog, LimitAnswer, LimitRecord};
+use super::state::{FAILSAFE_DURATION_RANGE, InvalidLimit, LimitWrite, NackReason, check_value};
 
 /// The first retry after a refusal, and the step each further retry adds (§2.5).
 pub const RETRY_BACKOFF_STEP: Duration = Duration::from_secs(60);
@@ -137,6 +145,20 @@ pub fn locate(remote: &RemoteDevice, direction: Direction) -> Option<Controllabl
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum GuardEvent {
+    /// A device was taken up and nothing has been stated for this direction, neither with
+    /// [`require`](EnergyGuardActor::require) nor with
+    /// [`require_all`](EnergyGuardActor::require_all).
+    ///
+    /// The opening write of §2.11 follows as soon as the peer has answered the bindings and
+    /// reads, and it is a deactivation, which §2.13 permits only when the grid does. Stating
+    /// the requirement at once, before the next event is handled, is in time; stating it
+    /// before the first connection is the way not to depend on that.
+    RequirementMissing {
+        /// The peer.
+        device: AddressDevice,
+        /// Which of its limits: LPC or LPP.
+        direction: Direction,
+    },
     /// The pre-scenario communication finished: both bindings are held, the peer's own
     /// `limitId` has been read, and the limit can be written.
     Ready {
@@ -211,6 +233,23 @@ pub enum GuardEvent {
         /// Which commissioning check failed.
         reason: LimitResolutionError,
     },
+    /// The peer refused a binding, so it accepts no write from this guard.
+    ///
+    /// The usual reason is another energy manager that holds it: a Controllable System
+    /// grants one binding partner per feature (§3.5). The request is repeated, a minute
+    /// later each time.
+    BindingRefused {
+        /// The peer.
+        device: AddressDevice,
+        /// Which of its limits: LPC or LPP.
+        direction: Direction,
+        /// The peer's feature: its `LoadControl` or its `DeviceConfiguration`.
+        feature: FeatureAddress,
+        /// What it reported.
+        error: ErrorNumber,
+        /// When the guard asks again.
+        retry_at: Duration,
+    },
     /// A request to this peer went unanswered through the whole of the SPINE
     /// implementation guide §2.6.2 escalation path.
     ///
@@ -272,7 +311,9 @@ impl GuardEvent {
     /// The device the event is about.
     pub fn device(&self) -> &AddressDevice {
         match self {
-            Self::Ready { device, .. }
+            Self::RequirementMissing { device, .. }
+            | Self::BindingRefused { device, .. }
+            | Self::Ready { device, .. }
             | Self::LimitAccepted { device, .. }
             | Self::LimitRefused { device, .. }
             | Self::ConstraintsLearned { device, .. }
@@ -288,7 +329,9 @@ impl GuardEvent {
     /// Which of the device's limits the event is about: LPC or LPP.
     pub fn direction(&self) -> Direction {
         match self {
-            Self::Ready { direction, .. }
+            Self::RequirementMissing { direction, .. }
+            | Self::BindingRefused { direction, .. }
+            | Self::Ready { direction, .. }
             | Self::LimitAccepted { direction, .. }
             | Self::LimitRefused { direction, .. }
             | Self::ConstraintsLearned { direction, .. }
@@ -307,7 +350,7 @@ impl GuardEvent {
 /// They are not equally bad, which is what an installer's one line has to say: a lost
 /// limit is a grid instruction that went nowhere, a lost description is an installation
 /// that never started, a lost failsafe write leaves the device's fallback unconfirmed, and
-/// a lost binding is retried on the next attach.
+/// without a binding the device accepts nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unanswered {
@@ -315,7 +358,7 @@ pub enum Unanswered {
     Limit,
     /// A description read. Until one arrives, no limit can be addressed at all.
     Description,
-    /// A binding request. Without it the peer will accept no write.
+    /// A binding request. Without it the peer accepts no write; it is requested again.
     Binding,
     /// A failsafe value write. It is written again.
     Failsafe,
@@ -570,8 +613,9 @@ pub enum NextWrite {
     /// (implementation guide §2.11: until then the peer may refuse any other data point).
     /// Ends by itself once the opening limit write is answered; never a limit's answer.
     AwaitingLimit,
-    /// A write is in flight, this one or another to the same feature of the peer; its
-    /// answer comes first, even if the requirement changed.
+    /// A write is in flight, this one or another to the same feature of the peer, and its
+    /// answer comes first. A changed value does not wait longer than the peer's response
+    /// time (ten seconds unless it announces another): the old write is then withdrawn.
     AwaitingAnswer,
     /// The write goes out at the next [`handle_timeout`](EnergyGuardActor::handle_timeout).
     Due,
@@ -611,7 +655,8 @@ pub enum Hold {
     /// a refused failsafe value is [`NextWrite::Refused`].
     RefusalBackoff,
     /// No more than one write every five minutes (§2.10), per data point: the limit and
-    /// each failsafe value keep their own five minutes.
+    /// each failsafe value keep their own five minutes. [`EnergyGuardActor::expedite`]
+    /// lifts it for a limit.
     RateLimit,
 }
 
@@ -639,7 +684,11 @@ enum Schedule {
     NotReady,
     /// A failsafe value, waiting for this session's acknowledged limit (§2.11).
     AwaitingLimit,
-    AwaitingAnswer,
+    /// A write to the same feature is unanswered. With `until`, this one leaves then
+    /// regardless: the peer's time to answer is over.
+    AwaitingAnswer {
+        until: Option<Duration>,
+    },
     /// A failsafe value the peer refused, not written again until something changes.
     Refused,
     /// Wanted, and allowed from `at` (zero when nothing holds it).
@@ -650,12 +699,13 @@ enum Schedule {
 }
 
 impl Schedule {
-    /// The instant the write leaves, for a write that is wanted and unblocked. Only these
+    /// The instant the write leaves, for a write that waits for nothing else. Only these
     /// enter [`EnergyGuardActor::poll_timeout`]: every other state ends with an event, not
     /// an instant, so none of them can leave a deadline that never advances.
     fn due_at(self) -> Option<Duration> {
         match self {
             Self::At { at, .. } => Some(at),
+            Self::AwaitingAnswer { until } => until,
             _ => None,
         }
     }
@@ -666,7 +716,8 @@ impl Schedule {
             Self::Idle => NextWrite::Idle,
             Self::NotReady => NextWrite::NotReady,
             Self::AwaitingLimit => NextWrite::AwaitingLimit,
-            Self::AwaitingAnswer => NextWrite::AwaitingAnswer,
+            Self::AwaitingAnswer { until: Some(at) } if at <= now => NextWrite::Due,
+            Self::AwaitingAnswer { .. } => NextWrite::AwaitingAnswer,
             Self::Refused => NextWrite::Refused,
             Self::At { at, by: Some(by) } if at > now => NextWrite::Held { until: at, by },
             Self::At { .. } => NextWrite::Due,
@@ -674,12 +725,136 @@ impl Schedule {
     }
 }
 
-/// `schedule`, held back while another write to the same feature is unanswered.
-fn one_in_flight(schedule: Schedule, busy: bool) -> Schedule {
-    match schedule {
-        Schedule::At { .. } if busy => Schedule::AwaitingAnswer,
-        other => other,
+/// `schedule`, held back while the peer may still answer another write to the feature.
+fn one_in_flight(schedule: Schedule, busy_until: Option<Duration>) -> Schedule {
+    match (schedule, busy_until) {
+        (Schedule::At { at, .. }, Some(until)) if at < until => {
+            Schedule::AwaitingAnswer { until: Some(until) }
+        }
+        _ => schedule,
     }
+}
+
+/// What the grid requires of one device in one direction.
+///
+/// A limit's duration is anchored to an instant once it runs. Every later write carries what
+/// is left of it, and when it is over the requirement is a release ([LPC/LPP-004],
+/// [LPC/LPP-007]).
+#[derive(Clone, Copy, Debug)]
+struct Requirement {
+    limit: LimitWrite,
+    ends_at: Option<Duration>,
+}
+
+impl Requirement {
+    /// `None` is a release.
+    fn new(limit: Option<LimitWrite>) -> Self {
+        Self {
+            limit: limit.map_or_else(LimitWrite::deactivated, normalise),
+            ends_at: None,
+        }
+    }
+
+    /// Starts a duration that is not running yet.
+    fn running_from(mut self, start: Duration) -> Self {
+        if self.ends_at.is_none() && self.limit.is_active {
+            self.ends_at = self.limit.duration.map(|d| start.saturating_add(d));
+        }
+        self
+    }
+
+    /// The limit to write at `now`.
+    fn at(&self, now: Duration) -> LimitWrite {
+        match self.ends_at {
+            None => self.limit,
+            Some(end) if end <= now => LimitWrite::deactivated(),
+            Some(end) => {
+                let left = end - now;
+                // Whole seconds, rounded up: nothing is gained by a peer parsing nanoseconds.
+                let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+                LimitWrite {
+                    duration: Some(Duration::from_secs(seconds)),
+                    ..self.limit
+                }
+            }
+        }
+    }
+
+    /// How far a peer's countdown may be off: whole-second reports, latency, two clocks.
+    fn slack(&self) -> Duration {
+        Duration::from_secs(2) + self.limit.duration.unwrap_or_default() / 1_000
+    }
+
+    /// Whether a peer that reports `reported` holds what is required.
+    fn is_met_by(&self, reported: &LimitWrite, now: Duration) -> bool {
+        let wanted = self.at(now);
+        if !wanted.is_active || !reported.is_active {
+            return wanted.is_active == reported.is_active;
+        }
+        wanted.value == reported.value
+            && match (self.ends_at, wanted.duration, reported.duration) {
+                (_, None, None) => true,
+                // A peer may count down or repeat what it was sent.
+                (Some(_), Some(left), Some(reported)) => {
+                    Some(reported) <= self.limit.duration
+                        && reported.saturating_add(self.slack()) >= left
+                }
+                _ => false,
+            }
+    }
+}
+
+/// A limit write waiting for its answer.
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    request: MsgCounter,
+    limit: LimitWrite,
+    at: Duration,
+    /// When the peer's time to answer is over.
+    answer_by: Duration,
+    /// The requirement changed since.
+    superseded: bool,
+}
+
+/// One of the two bindings a limitation needs.
+#[derive(Clone, Debug)]
+struct Binding {
+    feature: FeatureAddress,
+    bound: bool,
+    pending: Option<MsgCounter>,
+    refusals: u32,
+    retry_at: Option<Duration>,
+}
+
+impl Binding {
+    fn new(feature: FeatureAddress) -> Self {
+        Self {
+            feature,
+            bound: false,
+            pending: None,
+            refusals: 0,
+            retry_at: None,
+        }
+    }
+
+    fn request(&mut self, engine: &mut Engine, client: &FeatureAddress, now: Duration) {
+        self.pending = Some(engine.request_binding(client, &self.feature, now));
+        self.retry_at = None;
+    }
+
+    /// Not granted: ask again, a minute later than last time.
+    fn failed(&mut self, now: Duration) -> Duration {
+        self.pending = None;
+        let at = back_off(&mut self.refusals, now);
+        self.retry_at = Some(at);
+        at
+    }
+}
+
+/// Counts a refusal, and says when to try again: a minute later each time (§2.5).
+fn back_off(refusals: &mut u32, now: Duration) -> Duration {
+    *refusals = refusals.saturating_add(1);
+    now + RETRY_BACKOFF_STEP.saturating_mul(*refusals)
 }
 
 /// Where one failsafe value stands with a peer, for the current session.
@@ -689,6 +864,8 @@ struct Slot<T> {
     held: Option<T>,
     /// The write in flight.
     outstanding: Option<(MsgCounter, T)>,
+    /// When the peer's time to answer it is over.
+    answer_by: Duration,
     /// The value the peer last refused; not written again until the stated value changes.
     refused: Option<T>,
     /// When this value was last written, for §2.10.
@@ -710,8 +887,10 @@ impl<T: Copy + PartialEq> Slot<T> {
         let Some(stated) = stated else {
             return Schedule::Idle;
         };
-        if self.outstanding.is_some() {
-            return Schedule::AwaitingAnswer;
+        if let Some((_, sent)) = self.outstanding {
+            return Schedule::AwaitingAnswer {
+                until: (sent != stated).then_some(self.answer_by),
+            };
         }
         if self.held == Some(stated) {
             return Schedule::Idle;
@@ -741,8 +920,9 @@ impl<T: Copy + PartialEq> Slot<T> {
         self.outstanding.is_some_and(|(c, _)| c == request)
     }
 
-    fn sent(&mut self, request: MsgCounter, value: T, now: Duration) {
+    fn sent(&mut self, request: MsgCounter, value: T, now: Duration, answer_by: Duration) {
         self.outstanding = Some((request, value));
+        self.answer_by = answer_by;
         self.last_write = Some(now);
         self.retry = false;
     }
@@ -788,8 +968,8 @@ struct Tracked {
     /// same `DeviceConfiguration` feature, consumption writes it and production reads it, so
     /// the key gets one write per session rather than two.
     owns_duration: bool,
-    bound_load_control: bool,
-    bound_configuration: bool,
+    /// `LoadControl`, then `DeviceConfiguration`.
+    bindings: [Binding; 2],
     /// Whether [`GuardEvent::Ready`] has been reported for this attach.
     ready_reported: bool,
     /// The identifiers this peer chose for the limit and the two failsafe keys.
@@ -803,27 +983,35 @@ struct Tracked {
     saw_current_limits: bool,
     limit_error: Option<LimitResolutionError>,
     /// The limit the grid situation requires of this peer.
-    required: Option<LimitWrite>,
-    /// The limit whose acknowledgement is outstanding.
-    outstanding: Option<(MsgCounter, LimitWrite)>,
-    /// The limit this peer has acknowledged.
+    required: Requirement,
+    /// Whether the application stated it, rather than nothing.
+    stated: bool,
+    /// Whether the peer is known to hold what is required. Never before this session's first
+    /// answer, so every session owes an opening write (§2.11); not after silence, because the
+    /// peer may or may not have applied what it did not answer.
+    settled: bool,
+    sent: Option<Sent>,
+    /// The limit this peer acknowledged or reported.
     applied: Option<LimitWrite>,
-    /// When the last write went out.
+    /// When the last write went out, for §2.10. The opening write does not count: a
+    /// requirement that follows it must not wait five minutes behind a deactivation.
     last_write: Option<Duration>,
+    /// The next write is exempt from §2.10: it follows a refusal or silence ("except for
+    /// retries due to errors or timing problems"), or the application called it urgent.
+    unspaced: bool,
     /// When to try again after a refusal, and how many refusals there have been.
     retry_at: Option<Duration>,
     refusals: u32,
     monitor: HeartbeatMonitor,
-    /// The binding requests still outstanding, by counter.
-    pending_bindings: Vec<(MsgCounter, FeatureAddress)>,
     /// The description reads still outstanding, by counter.
     ///
     /// These gate every write — without the peer's `limitId` and `keyId`s there is no
     /// address to write to — so an unanswered one is an installation that never starts.
     /// Tracked so a give-up can be told from a read still in flight.
     pending_reads: Vec<(MsgCounter, Function)>,
-    /// When this peer was attached, for the subscription grace period.
-    attached_at: Duration,
+    /// When the subscription grace period started: the last binding granted, because a
+    /// Controllable System looks for the heartbeat of the guard that holds both (§3.8).
+    grace_from: Duration,
     /// Whether the peer has subscribed to this guard's heartbeat (scenario 3).
     watches_heartbeat: bool,
     /// What scenario 4 reported, once the read comes back.
@@ -837,18 +1025,12 @@ struct Tracked {
     /// what the Energy Guard sent. Tracking it per peer is what stops the guard writing a
     /// limit that the peer must then refuse for want of a heartbeat it never got.
     beat_seen_at: Option<Duration>,
-    /// Whether the opening limit write of implementation guide §2.11 has gone out.
-    ///
-    /// Reset by [`EnergyGuardActor::attach`], because a reconnection starts the sequence
-    /// again — the Controllable System on the other end has been through `init` or the
-    /// failsafe state and is waiting for it.
-    opening_write_sent: bool,
     /// Whether a limit write has been acknowledged in this session.
     ///
     /// §2.11: in `init` or the failsafe state a Controllable System evaluates a write to any
     /// other data point only after the heartbeat-then-limit sequence, and the acknowledgement
     /// is the only observable sign that the limit was evaluated. The failsafe values wait for
-    /// it. Reset with [`Self::opening_write_sent`].
+    /// it.
     limit_acknowledged: bool,
     /// The failsafe values this peer falls back to: the guard's, or the device's override.
     failsafe: Failsafe,
@@ -856,6 +1038,9 @@ struct Tracked {
     failsafe_duration: Slot<Duration>,
     /// Whether the last complete key description lacked a failsafe key, as reported.
     failsafe_keys_missing: bool,
+    /// Whether a failsafe value can be written: always to a peer that takes a partial write,
+    /// and otherwise once its complete list is known, because the write has to repeat it.
+    failsafe_writable: bool,
 }
 
 impl Tracked {
@@ -867,35 +1052,38 @@ impl Tracked {
         if peer.device_diagnosis.is_some() {
             monitor.observe(now);
         }
+        let bindings = [&peer.load_control, &peer.device_configuration]
+            .map(|feature| Binding::new(feature.clone()));
         Self {
             peer,
             owns_duration: true,
-            bound_load_control: false,
-            bound_configuration: false,
+            bindings,
             ready_reported: false,
             ids: PeerIds::new(),
             saw_limit_descriptions: false,
             saw_current_limits: false,
             limit_error: None,
-            required: None,
-            outstanding: None,
+            required: Requirement::new(None),
+            stated: false,
+            settled: false,
+            sent: None,
             applied: None,
             last_write: None,
+            unspaced: false,
             retry_at: None,
             refusals: 0,
             monitor,
-            pending_bindings: Vec::new(),
             pending_reads: Vec::new(),
-            attached_at: now,
+            grace_from: now,
             watches_heartbeat: false,
             nominal_max: None,
             beat_seen_at: None,
-            opening_write_sent: false,
             limit_acknowledged: false,
             failsafe,
             failsafe_limit: Slot::default(),
             failsafe_duration: Slot::default(),
             failsafe_keys_missing: false,
+            failsafe_writable: true,
         }
     }
 
@@ -906,7 +1094,7 @@ impl Tracked {
     /// address nothing: the alternative to waiting is writing to whatever the peer keeps
     /// under a number this crate chose for itself.
     fn is_ready(&self) -> bool {
-        self.bound_load_control && self.bound_configuration && self.ids.can_write_limit()
+        self.bindings.iter().all(|b| b.bound) && self.ids.can_write_limit()
     }
 
     /// The next limit write: the one decision the write path, `poll_timeout` and
@@ -918,10 +1106,12 @@ impl Tracked {
             // could never be reached again.
             return Schedule::NotReady;
         }
-        if self.outstanding.is_some() {
-            return Schedule::AwaitingAnswer;
+        if let Some(sent) = self.sent {
+            return Schedule::AwaitingAnswer {
+                until: sent.superseded.then_some(sent.answer_by),
+            };
         }
-        if !EnergyGuardActor::wants_write(self) {
+        if self.settled {
             return Schedule::Idle;
         }
         let holds = [
@@ -929,7 +1119,7 @@ impl Tracked {
             // only hear one once it is subscribed.
             (!self.watches_heartbeat).then(|| {
                 (
-                    self.attached_at + SUBSCRIPTION_GRACE,
+                    self.grace_from + SUBSCRIPTION_GRACE,
                     Hold::SubscriptionGrace,
                 )
             }),
@@ -937,7 +1127,7 @@ impl Tracked {
             self.retry_at.map(|at| (at, Hold::RefusalBackoff)),
             // §2.10: no more than one write every five minutes, retries excepted.
             self.last_write
-                .filter(|_| self.retry_at.is_none())
+                .filter(|_| !self.unspaced)
                 .map(|last| (last + MIN_WRITE_INTERVAL, Hold::RateLimit)),
         ];
         let (mut at, mut by) = (Duration::ZERO, None);
@@ -951,7 +1141,7 @@ impl Tracked {
 
     /// The next write of each failsafe value, limit first.
     fn failsafe_schedules(&self) -> [Schedule; 2] {
-        let bound = self.bound_configuration;
+        let bound = self.bindings[1].bound && self.failsafe_writable;
         [
             self.failsafe_limit.schedule(
                 Some(self.failsafe.limit),
@@ -966,15 +1156,71 @@ impl Tracked {
         ]
     }
 
-    /// Forgets the failsafe exchange: a new session writes the stated values again.
     fn direction(&self) -> Direction {
         self.peer.direction
+    }
+
+    /// Records what the grid now requires, and schedules the write.
+    fn require(&mut self, limit: Option<LimitWrite>, now: Duration) {
+        let required = Requirement::new(limit);
+        self.stated = true;
+        // The same limit again changes nothing, least of all when it is retried. A duration
+        // that is already running starts afresh.
+        if required.limit == self.required.limit && self.required.ends_at.is_none() {
+            return;
+        }
+        self.required = required;
+        self.retry_at = None;
+        self.refusals = 0;
+        if let Some(sent) = &mut self.sent {
+            sent.superseded = true;
+        }
+        self.settle(
+            self.applied
+                .is_some_and(|applied| required.is_met_by(&applied, now)),
+        );
+    }
+
+    /// Decides whether the peer holds what is required, given that it `met` it by its last
+    /// answer or report.
+    fn settle(&mut self, met: bool) {
+        self.settled = met && self.sent.is_none() && self.limit_acknowledged;
+        self.unspaced &= !self.settled;
+    }
+
+    /// Lets a duration that ran out end the requirement. The peer deactivates the limit
+    /// itself ([LPC/LPP-007]), so nothing is written unless it reports otherwise.
+    fn end_if_over(&mut self, now: Duration) {
+        if self.required.ends_at.is_none_or(|end| end > now) {
+            return;
+        }
+        self.required = Requirement::new(None);
+        self.retry_at = None;
+        self.refusals = 0;
+        if let Some(sent) = &mut self.sent {
+            sent.superseded = true;
+        }
+        if self.settled {
+            self.applied = Some(LimitWrite::deactivated());
+        } else {
+            self.settle(self.applied.is_some_and(|applied| !applied.is_active));
+        }
     }
 
     fn is(&self, device: &AddressDevice, direction: Direction) -> bool {
         &self.peer.device == device && self.peer.direction == direction
     }
 
+    /// A complete list arrived. A notification can satisfy a read before its reply: stop
+    /// asking.
+    fn read_answered(&mut self, engine: &mut Engine, function: &Function) {
+        if let Some(index) = self.pending_reads.iter().position(|(_, f)| f == function) {
+            let (request, _) = self.pending_reads.swap_remove(index);
+            engine.cancel_request(request);
+        }
+    }
+
+    /// Forgets the failsafe exchange: a new session writes the stated values again.
     fn restart_failsafe(&mut self, engine: &mut Engine) {
         for request in [
             self.failsafe_limit.outstanding.map(|(c, _)| c),
@@ -1001,13 +1247,12 @@ pub struct EnergyGuardActor {
     heartbeat: HeartbeatProducer,
 
     peers: Vec<Tracked>,
-    /// What the grid requires of a device this guard has not attached to yet.
-    ///
-    /// A requirement is a fact about the installation, not about how far the pre-scenario
-    /// exchange has got. Dropping one because the bindings had not settled would discard a
-    /// grid operator's instruction silently — which under §14a EnWG is the worst failure
-    /// this crate could have.
-    deferred: Vec<(AddressDevice, Direction, Option<LimitWrite>)>,
+    /// What the grid requires of every device in a direction, consumption first: the last
+    /// [`require_all`](EnergyGuardActor::require_all).
+    standing: [Option<Requirement>; 2],
+    /// What the grid requires of a device that is not attached: one never seen, or one that
+    /// is away. A requirement is a fact about the installation, not about a connection.
+    held: Vec<(AddressDevice, Direction, Requirement)>,
     /// Failsafe values stated for one device, in place of the guard's, until
     /// [`detach`](EnergyGuardActor::detach).
     overrides: Vec<(AddressDevice, FailsafeValues)>,
@@ -1073,7 +1318,8 @@ impl EnergyGuardActor {
             // the first one goes out immediately rather than a minute from now.
             heartbeat: HeartbeatProducer::new(now).due_at(now),
             peers: Vec::new(),
-            deferred: Vec::new(),
+            standing: [None; 2],
+            held: Vec::new(),
             overrides: Vec::new(),
             audit: AuditLog::new(),
             clock: now,
@@ -1172,22 +1418,27 @@ impl EnergyGuardActor {
 
         let failsafe = self.failsafe_for(&device, direction);
         let mut tracked = Tracked::new(peer, failsafe, now);
-        // Anything the grid asked for before this peer was reachable applies now.
-        if let Some(index) = self
-            .deferred
-            .iter()
-            .position(|(d, dir, _)| d == &device && *dir == direction)
+        if let Some(required) = self
+            .take_held(&device, direction)
+            .or(self.standing[direction as usize])
         {
-            let (_, _, limit) = self.deferred.remove(index);
-            set_required(&mut tracked, limit);
+            tracked.required = required;
+            tracked.stated = true;
         }
-        for feature in [
-            tracked.peer.load_control.clone(),
-            tracked.peer.device_configuration.clone(),
-        ] {
-            let counter = engine.request_binding(&self.client, &feature, now);
-            tracked.pending_bindings.push((counter, feature));
+        for binding in &mut tracked.bindings {
+            binding.request(engine, &self.client, now);
         }
+        tracked.failsafe_writable = accepts_partial_write(
+            engine,
+            &tracked.peer.device_configuration,
+            &Function::DeviceConfigurationKeyValueListData,
+        );
+        let failsafe_values = (!tracked.failsafe_writable).then(|| {
+            (
+                tracked.peer.device_configuration.clone(),
+                Function::DeviceConfigurationKeyValueListData,
+            )
+        });
         // How this peer numbers its data. Reads, not writes, so they need no binding and
         // go out with the binding requests rather than behind them. Their counters are
         // kept: nothing is written until they come back, so an unanswered one has to be
@@ -1205,7 +1456,10 @@ impl EnergyGuardActor {
                 tracked.peer.device_configuration.clone(),
                 Function::DeviceConfigurationKeyValueDescriptionListData,
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(failsafe_values)
+        {
             let counter = engine.read(&feature, &self.client, function.clone(), now);
             tracked.pending_reads.push((counter, function));
         }
@@ -1304,7 +1558,7 @@ impl EnergyGuardActor {
         })
     }
 
-    /// Whether a write to `feature` is waiting for its answer.
+    /// Until when a write to `feature` may still be answered.
     ///
     /// The guard keeps one write in flight per feature of the peer. A device that plays
     /// both directions on one entity serves both limits from one `LoadControl` and every
@@ -1312,26 +1566,45 @@ impl EnergyGuardActor {
     /// case can be lost if another one arrives before it is answered: `spine-go` before
     /// the fix in its PR #115, which upstream `eebus-go` 0.8 ships, times the first one out.
     /// The second write waits one round trip instead.
-    fn feature_busy(&self, feature: &FeatureAddress) -> bool {
-        self.peers.iter().any(|t| {
-            (t.outstanding.is_some() && &t.peer.load_control == feature)
-                || ((t.failsafe_limit.outstanding.is_some()
-                    || t.failsafe_duration.outstanding.is_some())
-                    && &t.peer.device_configuration == feature)
-        })
+    ///
+    /// Not longer than the peer's time to answer: a write it let pass blocks nothing.
+    fn feature_busy_until(&self, feature: &FeatureAddress) -> Option<Duration> {
+        self.peers
+            .iter()
+            .flat_map(|t| {
+                let limit = t.sent.map(|s| s.answer_by);
+                let failsafe = [
+                    t.failsafe_limit
+                        .outstanding
+                        .map(|_| t.failsafe_limit.answer_by),
+                    t.failsafe_duration
+                        .outstanding
+                        .map(|_| t.failsafe_duration.answer_by),
+                ];
+                [
+                    limit.filter(|_| &t.peer.load_control == feature),
+                    failsafe
+                        .into_iter()
+                        .flatten()
+                        .max()
+                        .filter(|_| &t.peer.device_configuration == feature),
+                ]
+            })
+            .flatten()
+            .max()
     }
 
     /// [`Tracked::limit_schedule`], one write in flight per feature.
     fn limit_schedule(&self, tracked: &Tracked) -> Schedule {
         one_in_flight(
             tracked.limit_schedule(),
-            self.feature_busy(&tracked.peer.load_control),
+            self.feature_busy_until(&tracked.peer.load_control),
         )
     }
 
     /// [`Tracked::failsafe_schedules`], one write in flight per feature.
     fn failsafe_schedules(&self, tracked: &Tracked) -> [Schedule; 2] {
-        let busy = self.feature_busy(&tracked.peer.device_configuration);
+        let busy = self.feature_busy_until(&tracked.peer.device_configuration);
         tracked
             .failsafe_schedules()
             .map(|schedule| one_in_flight(schedule, busy))
@@ -1363,35 +1636,82 @@ impl EnergyGuardActor {
     }
 
     /// Stops controlling the device in every direction and forgets the grid's requirements
-    /// for it: the limits and its failsafe override. A transport disconnect instead
-    /// suspends the peer until fresh commissioning, and keeps both.
+    /// for it: the limits and its failsafe override. What
+    /// [`require_all`](Self::require_all) stated still applies if the device comes back. A
+    /// transport disconnect instead suspends the peer until fresh commissioning, and keeps
+    /// everything.
     pub fn detach(&mut self, engine: &mut Engine, device: &AddressDevice) {
         for direction in Direction::ALL {
             self.suspend(engine, device, direction);
         }
-        self.deferred.retain(|(d, _, _)| d != device);
+        self.held.retain(|(d, _, _)| d != device);
         self.overrides.retain(|(d, _)| d != device);
     }
 
     // Keep the grid's instruction while discovery or a reconnection replaces a target.
     fn suspend(&mut self, engine: &mut Engine, device: &AddressDevice, direction: Direction) {
-        if let Some(index) = self.peers.iter().position(|t| t.is(device, direction)) {
-            let mut tracked = self.peers.remove(index);
-            tracked.restart_failsafe(engine);
-            if let Some((request, _)) = tracked.outstanding {
-                engine.cancel_request(request);
-            }
-            for (request, _) in tracked.pending_bindings {
-                engine.cancel_request(request);
-            }
-            for (request, _) in tracked.pending_reads {
-                engine.cancel_request(request);
-            }
-            if let Some(limit) = tracked.required {
-                self.deferred.push((device.clone(), direction, Some(limit)));
-            }
-            self.assign_duration_owners();
+        let Some(index) = self.peers.iter().position(|t| t.is(device, direction)) else {
+            return;
+        };
+        self.abandon_write(engine, index, "the connection ended before an answer");
+        let mut tracked = self.peers.remove(index);
+        tracked.restart_failsafe(engine);
+        for request in tracked
+            .bindings
+            .iter()
+            .filter_map(|b| b.pending)
+            .chain(tracked.pending_reads.iter().map(|(request, _)| *request))
+        {
+            engine.cancel_request(request);
         }
+        if tracked.stated {
+            let required = tracked.required.running_from(self.clock);
+            self.held.push((device.clone(), direction, required));
+        }
+        self.assign_duration_owners();
+    }
+
+    /// Lets go of a limit write that got no answer, and records that.
+    ///
+    /// Whether the peer applied it is unknown, so nothing it was known to hold still counts,
+    /// and a duration may be running.
+    fn abandon_write(&mut self, engine: &mut Engine, index: usize, basis: &str) {
+        let tracked = &mut self.peers[index];
+        let Some(sent) = tracked.sent.take() else {
+            return;
+        };
+        engine.cancel_request(sent.request);
+        if !sent.superseded {
+            tracked.required = tracked.required.running_from(sent.at);
+        }
+        tracked.applied = None;
+        tracked.settled = false;
+        tracked.unspaced = true;
+        self.record(index, sent, LimitAnswer::Unanswered, Some(basis.into()));
+    }
+
+    /// Files what became of a limit write (§4.1.5). Every write ends here, once.
+    fn record(
+        &mut self,
+        index: usize,
+        sent: Sent,
+        answer: LimitAnswer,
+        basis: Option<alloc::string::String>,
+    ) {
+        let peer = &self.peers[index].peer;
+        let mut record =
+            LimitRecord::new(self.clock, peer.direction, sent.request, sent.limit, answer)
+                .with_peer(peer.device.clone());
+        record.basis = basis;
+        self.audit.record(record);
+    }
+
+    fn take_held(&mut self, device: &AddressDevice, direction: Direction) -> Option<Requirement> {
+        let index = self
+            .held
+            .iter()
+            .position(|(d, dir, _)| d == device && *dir == direction)?;
+        Some(self.held.remove(index).2)
     }
 
     /// Sets the limit the grid situation requires of a peer in one direction.
@@ -1403,8 +1723,14 @@ impl EnergyGuardActor {
     /// and what holds it.
     ///
     /// [`None`] releases the limit with an explicit deactivation; per §2.13, pass it only
-    /// when the grid permits unlimited operation. A requirement for a device not attached
-    /// yet is held and applied when it attaches.
+    /// when the grid permits unlimited operation. A requirement for a device that is not
+    /// attached is held and applied when it attaches.
+    ///
+    /// A duration runs from the first write to the device, or from now for a device that is
+    /// not attached. A write repeated later, after a refusal or a reconnection, carries
+    /// what is left, and once the duration is over nothing is required any more. Stating the
+    /// limit again while its duration runs starts the duration afresh; stating an open-ended
+    /// limit again changes nothing.
     ///
     /// # Errors
     ///
@@ -1419,20 +1745,38 @@ impl EnergyGuardActor {
     ) -> Result<(), RequireError> {
         self.check_requirement(direction, limit.as_ref())?;
         if let Some(tracked) = self.peers.iter_mut().find(|t| t.is(device, direction)) {
-            set_required(tracked, limit);
+            tracked.require(limit, self.clock);
             return Ok(());
         }
-        self.deferred
-            .retain(|(d, dir, _)| !(d == device && *dir == direction));
-        self.deferred.push((device.clone(), direction, limit));
+        let _ = self.take_held(device, direction);
+        let required = Requirement::new(limit).running_from(self.clock);
+        self.held.push((device.clone(), direction, required));
         Ok(())
     }
 
-    /// Sets the same limit for every peer in one direction, which is what a grid-wide
-    /// curtailment is.
+    /// States what the grid requires of every device in one direction: those attached, those
+    /// that are away, and those that appear later.
     ///
-    /// Unlike [`require`](Self::require) this names no device, so there is nothing to hold
-    /// for a peer that has not appeared: it applies to the peers attached now.
+    /// Call it once per direction before the first connection, with [`None`] when the grid
+    /// permits unlimited operation, and again whenever the situation changes. It replaces
+    /// what [`require`](Self::require) stated for single devices; a later
+    /// [`require`](Self::require) is the exception for one device. A duration runs from now
+    /// for a device that is not attached.
+    ///
+    /// ```
+    /// # use core::time::Duration;
+    /// # use eebus::model::FeatureAddress;
+    /// use eebus::usecases::limitation::{Direction, EnergyGuardActor, FailsafeValues, LimitWrite};
+    ///
+    /// # fn build(client: FeatureAddress, diagnosis: FeatureAddress, now: Duration)
+    /// #     -> Result<EnergyGuardActor, Box<dyn std::error::Error>> {
+    /// let failsafe = FailsafeValues::new(Duration::from_secs(2 * 3_600)).consumption(4_200);
+    /// let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, now)?;
+    /// // The limit in force when the box restarted, from the application's own storage.
+    /// guard.require_all(Direction::Consumption, Some(LimitWrite::active(4_200)))?;
+    /// # Ok(guard)
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
@@ -1444,9 +1788,28 @@ impl EnergyGuardActor {
     ) -> Result<(), RequireError> {
         self.check_requirement(direction, limit.as_ref())?;
         for tracked in self.peers.iter_mut().filter(|t| t.direction() == direction) {
-            set_required(tracked, limit);
+            tracked.require(limit, self.clock);
         }
+        self.held.retain(|(_, dir, _)| *dir != direction);
+        self.standing[direction as usize] = Some(Requirement::new(limit).running_from(self.clock));
         Ok(())
+    }
+
+    /// Exempts the next limit write to a peer from the five minutes of §2.10, for a
+    /// tightening that cannot wait. Returns whether a write is owed at all.
+    ///
+    /// Call it after [`require`](Self::require). §2.10 is a recommendation ("it is strongly
+    /// recommended that an Energy Guard SHOULD NOT write \[…\] more often than once every 5
+    /// minutes"), and the use case lets a guard "send a new limit at any time" (UC TS
+    /// §2.6.1.1). It covers one write, and shortens neither the wait for an answer nor the
+    /// wait after a refusal.
+    pub fn expedite(&mut self, device: &AddressDevice, direction: Direction) -> bool {
+        let Some(tracked) = self.peers.iter_mut().find(|t| t.is(device, direction)) else {
+            return false;
+        };
+        let owed = !tracked.settled && tracked.sent.is_none_or(|sent| sent.superseded);
+        tracked.unspaced |= owed;
+        owed
     }
 
     fn check_requirement(
@@ -1463,15 +1826,28 @@ impl EnergyGuardActor {
         Ok(())
     }
 
-    /// What the grid requires of devices this guard has not attached to yet.
+    /// What the grid requires of single devices that are not attached: never seen, or away.
+    /// [`None`] is a release.
     ///
-    /// Empty in a healthy installation. A device that stays here is one that was asked
-    /// for something and has never announced the Controllable System — worth surfacing,
-    /// because under §14a the operator is owed an answer either way.
+    /// Empty in a healthy installation. A device that stays here was asked for something and
+    /// does not answer discovery as a Controllable System — worth surfacing, because under
+    /// §14a the operator is owed an answer either way.
     pub fn deferred_requirements(
         &self,
     ) -> impl Iterator<Item = (&AddressDevice, Direction, Option<LimitWrite>)> {
-        self.deferred.iter().map(|(d, dir, l)| (d, *dir, *l))
+        self.held.iter().map(|(device, direction, required)| {
+            let limit = required.at(self.clock);
+            (device, *direction, limit.is_active.then_some(limit))
+        })
+    }
+
+    /// Whether something is required of a device that is not attached.
+    fn is_awaited(&self, device: &AddressDevice, direction: Direction) -> bool {
+        self.standing[direction as usize].is_some()
+            || self
+                .held
+                .iter()
+                .any(|(d, dir, _)| d == device && *dir == direction)
     }
 
     /// Replaces the guard's failsafe values for one device.
@@ -1559,11 +1935,7 @@ impl EnergyGuardActor {
         now: Duration,
     ) -> NextWrite {
         let Some(tracked) = self.tracked(device, direction) else {
-            return if self
-                .deferred
-                .iter()
-                .any(|(d, dir, _)| d == device && *dir == direction)
-            {
+            return if self.is_awaited(device, direction) {
                 NextWrite::NotReady
             } else {
                 NextWrite::Idle
@@ -1604,10 +1976,7 @@ impl EnergyGuardActor {
         let Some(tracked) = self.tracked(device, direction) else {
             // Named but not attached: the values are owed and wait for the device.
             let held = self.serves(direction)
-                && (self
-                    .deferred
-                    .iter()
-                    .any(|(d, dir, _)| d == device && *dir == direction)
+                && (self.is_awaited(device, direction)
                     || self.overrides.iter().any(|(d, _)| d == device));
             let answer = if held {
                 NextWrite::NotReady
@@ -1648,6 +2017,9 @@ impl EnergyGuardActor {
             {
                 next = next.min(at);
             }
+            for at in tracked.bindings.iter().filter_map(|b| b.retry_at) {
+                next = next.min(at);
+            }
         }
         next.max(self.clock)
     }
@@ -1673,6 +2045,11 @@ impl EnergyGuardActor {
                     device: device.clone(),
                     direction: self.peers[index].direction(),
                 });
+            }
+            for binding in &mut self.peers[index].bindings {
+                if binding.retry_at.is_some_and(|at| at <= now) {
+                    binding.request(engine, &self.client, now);
+                }
             }
             self.write_limit_if_due(engine, index, now);
             self.write_failsafe_if_due(engine, index, now);
@@ -1709,6 +2086,12 @@ impl EnergyGuardActor {
                             Some(peer) => {
                                 // Served by construction: the loop runs over `directions`.
                                 let _ = self.attach(engine, peer, now);
+                                if self.tracked(device, direction).is_some_and(|t| !t.stated) {
+                                    events.push(GuardEvent::RequirementMissing {
+                                        device: device.clone(),
+                                        direction,
+                                    });
+                                }
                             }
                             None => self.suspend(engine, device, direction),
                         }
@@ -1771,7 +2154,7 @@ impl EnergyGuardActor {
                 self.write_due(engine, now);
             }
             SpineEvent::RequestTimedOut { request, .. } => {
-                events.extend(self.give_up(*request, now));
+                events.extend(self.give_up(engine, *request, now));
                 self.write_due(engine, now);
             }
             _ => {}
@@ -1821,7 +2204,7 @@ impl EnergyGuardActor {
         } else if feature == &self.peers[index].peer.device_configuration
             && matches!(data, CmdData::DeviceConfigurationKeyValueListData(_))
         {
-            self.observe_failsafe(engine, index);
+            self.observe_failsafe(engine, index, is_partial);
         }
         None
     }
@@ -1832,69 +2215,51 @@ impl EnergyGuardActor {
     /// the peer is absent rather than slow and holding the slot buys nothing. The limit
     /// write is the one that matters: an outstanding one blocks every later write to that
     /// peer.
-    fn give_up(&mut self, request: MsgCounter, now: Duration) -> Option<GuardEvent> {
-        let index = self.peers.iter().position(|t| {
-            t.outstanding.is_some_and(|(c, _)| c == request)
-                || t.pending_bindings.iter().any(|(c, _)| *c == request)
-                || t.pending_reads.iter().any(|(c, _)| *c == request)
-                || t.failsafe_limit.is_request(request)
-                || t.failsafe_duration.is_request(request)
-        })?;
-        let tracked = &mut self.peers[index];
-        let device = tracked.peer.device.clone();
-        let direction = tracked.direction();
-
-        // A failsafe write said nothing: written again, exempt from §2.10 as a retry.
-        if tracked.failsafe_limit.silent(request) || tracked.failsafe_duration.silent(request) {
+    fn give_up(
+        &mut self,
+        engine: &mut Engine,
+        request: MsgCounter,
+        now: Duration,
+    ) -> Option<GuardEvent> {
+        for index in 0..self.peers.len() {
+            let tracked = &mut self.peers[index];
+            let outstanding = if tracked.sent.is_some_and(|sent| sent.request == request) {
+                // Still required, so still owed: written again at once (§2.10 exempts it).
+                self.abandon_write(
+                    engine,
+                    index,
+                    "unanswered through the whole of SPINE IG §2.6.2",
+                );
+                Unanswered::Limit
+            } else if tracked.failsafe_limit.silent(request)
+                || tracked.failsafe_duration.silent(request)
+            {
+                Unanswered::Failsafe
+            } else if let Some(binding) = tracked
+                .bindings
+                .iter_mut()
+                .find(|b| b.pending == Some(request))
+            {
+                binding.failed(now);
+                Unanswered::Binding
+            } else if let Some(read) = tracked
+                .pending_reads
+                .iter()
+                .position(|(counter, _)| *counter == request)
+            {
+                tracked.pending_reads.swap_remove(read);
+                Unanswered::Description
+            } else {
+                continue;
+            };
+            let peer = &self.peers[index].peer;
             return Some(GuardEvent::PeerUnresponsive {
-                device,
-                direction,
-                outstanding: Unanswered::Failsafe,
+                device: peer.device.clone(),
+                direction: peer.direction,
+                outstanding,
             });
         }
-
-        if let Some((counter, limit)) = tracked.outstanding
-            && counter == request
-        {
-            tracked.outstanding = None;
-            // The limit is still required, so it is still owed. §2.5's backoff is for a
-            // peer that *refused*; this one said nothing, and the retry is due as soon as
-            // the rate limit allows.
-            // §4.1.5: the record has to show a limit that was never acknowledged, because
-            // an unacknowledged limit is one the operator cannot claim was applied.
-            self.audit.record(
-                LimitRecord::new(
-                    now,
-                    direction,
-                    request,
-                    limit,
-                    WriteOutcome::Rejected(NackReason::Unstated),
-                )
-                .with_peer(device.clone())
-                .on_basis("unanswered through the whole of SPINE IG §2.6.2"),
-            );
-            return Some(GuardEvent::PeerUnresponsive {
-                device,
-                direction,
-                outstanding: Unanswered::Limit,
-            });
-        }
-
-        if tracked.pending_reads.iter().any(|(c, _)| *c == request) {
-            tracked.pending_reads.retain(|(c, _)| *c != request);
-            return Some(GuardEvent::PeerUnresponsive {
-                device,
-                direction,
-                outstanding: Unanswered::Description,
-            });
-        }
-
-        tracked.pending_bindings.retain(|(c, _)| *c != request);
-        Some(GuardEvent::PeerUnresponsive {
-            device,
-            direction,
-            outstanding: Unanswered::Binding,
-        })
+        None
     }
 
     /// Refresh commissioning from complete, merged snapshots of the bound features.
@@ -1928,15 +2293,8 @@ impl EnergyGuardActor {
             }
             _ => return None,
         };
-        if !is_partial
-            && let Some(index) = tracked
-                .pending_reads
-                .iter()
-                .position(|(_, pending)| *pending == function)
-        {
-            let (request, _) = tracked.pending_reads.swap_remove(index);
-            // A notification can satisfy the read before its reply. Stop retries.
-            engine.cancel_request(request);
+        if !is_partial {
+            tracked.read_answered(engine, &function);
         }
         if !tracked.saw_limit_descriptions || !tracked.saw_current_limits {
             return None;
@@ -1981,17 +2339,21 @@ impl EnergyGuardActor {
         };
         let id = resolution.ok();
         if tracked.ids.limit != id {
-            if let Some((request, _)) = tracked.outstanding.take() {
-                engine.cancel_request(request);
-            }
+            self.abandon_write(
+                engine,
+                index,
+                "the peer renumbered its limit before an answer",
+            );
+            let tracked = &mut self.peers[index];
             tracked.applied = None;
+            tracked.settled = false;
             tracked.ready_reported = false;
-            tracked.opening_write_sent = false;
             tracked.restart_failsafe(engine);
             tracked.retry_at = None;
             tracked.refusals = 0;
             tracked.ids.limit = id;
         }
+        let tracked = &mut self.peers[index];
         let previous_error = tracked.limit_error;
         tracked.limit_error = resolution.err();
         if let Some(reason) = tracked.limit_error {
@@ -2017,14 +2379,8 @@ impl EnergyGuardActor {
     ) -> Option<GuardEvent> {
         let function = Function::DeviceConfigurationKeyValueDescriptionListData;
         let tracked = &mut self.peers[index];
-        if !is_partial
-            && let Some(position) = tracked
-                .pending_reads
-                .iter()
-                .position(|(_, pending)| *pending == function)
-        {
-            let (request, _) = tracked.pending_reads.swap_remove(position);
-            engine.cancel_request(request);
+        if !is_partial {
+            tracked.read_answered(engine, &function);
         }
         let snapshot =
             engine.complete_remote_data(&tracked.peer.device_configuration, &function)?;
@@ -2051,14 +2407,18 @@ impl EnergyGuardActor {
     }
 
     /// Takes what a peer reports about its failsafe values as what is in force.
-    fn observe_failsafe(&mut self, engine: &Engine, index: usize) {
+    fn observe_failsafe(&mut self, engine: &mut Engine, index: usize, is_partial: bool) {
         let tracked = &mut self.peers[index];
-        let Some(CmdData::DeviceConfigurationKeyValueListData(list)) = engine.complete_remote_data(
-            &tracked.peer.device_configuration,
-            &Function::DeviceConfigurationKeyValueListData,
-        ) else {
+        let function = Function::DeviceConfigurationKeyValueListData;
+        if !is_partial {
+            tracked.read_answered(engine, &function);
+        }
+        let Some(CmdData::DeviceConfigurationKeyValueListData(list)) =
+            engine.complete_remote_data(&tracked.peer.device_configuration, &function)
+        else {
             return;
         };
+        tracked.failsafe_writable = true;
         let value_of = |key: Option<DeviceConfigurationKeyId>| {
             let key = key?;
             list.device_configuration_key_value_data
@@ -2079,40 +2439,155 @@ impl EnergyGuardActor {
         }
     }
 
-    /// Writes each failsafe value that is due, each in its own write so that its answer is
-    /// its own (implementation guide §2.16).
+    /// Writes the failsafe value that is due, each in its own write so that its answer is its
+    /// own (implementation guide §2.16), and one in flight per feature.
     fn write_failsafe_if_due(&mut self, engine: &mut Engine, index: usize, now: Duration) {
         let tracked = &self.peers[index];
-        let failsafe = tracked.failsafe;
         let [limit, duration] = self
             .failsafe_schedules(tracked)
             .map(|s| s.due_at().is_some_and(|at| at <= now));
+        let failsafe = tracked.failsafe;
+        let (key, value) = match (tracked.ids.failsafe_limit, tracked.ids.failsafe_duration) {
+            (Some(key), _) if limit => (key, limit_value(failsafe.limit)),
+            (_, Some(key)) if duration => (key, duration_value(failsafe.duration_minimum)),
+            _ => return,
+        };
         let target = tracked.peer.device_configuration.clone();
-        let ids = tracked.ids;
-        if limit && let Some(key) = ids.failsafe_limit {
-            let value = DeviceConfigurationKeyValueValue {
-                scaled_number: Some(failsafe.limit),
-                ..Default::default()
-            };
-            let request = engine.write(&target, &self.client, key_value(key, value), true, now);
-            self.peers[index]
-                .failsafe_limit
-                .sent(request, failsafe.limit, now);
-            // One write in flight per feature: the duration follows the limit's answer.
+        let function = Function::DeviceConfigurationKeyValueListData;
+        let partial = accepts_partial_write(engine, &target, &function);
+        let entries = if partial {
+            vec![key_value(key, value)]
+        } else if let Some(entries) = self.all_keys(engine, &target, key, value) {
+            entries
+        } else {
+            // The list this write has to repeat is not known: read it first.
+            self.peers[index].failsafe_writable = false;
+            self.read(engine, index, target, function, now);
             return;
-        }
-        if duration && let Some(key) = ids.failsafe_duration {
-            let value = DeviceConfigurationKeyValueValue {
-                duration: Some(crate::model::format_iso8601_duration(
-                    failsafe.duration_minimum,
-                )),
-                ..Default::default()
-            };
-            let request = engine.write(&target, &self.client, key_value(key, value), true, now);
+        };
+        let superseded = if limit {
+            self.peers[index].failsafe_limit.outstanding.map(|(c, _)| c)
+        } else {
             self.peers[index]
                 .failsafe_duration
-                .sent(request, failsafe.duration_minimum, now);
+                .outstanding
+                .map(|(c, _)| c)
+        };
+        if let Some(request) = superseded {
+            engine.cancel_request(request);
         }
+        let data =
+            CmdData::DeviceConfigurationKeyValueListData(DeviceConfigurationKeyValueListData {
+                device_configuration_key_value_data: Some(entries),
+            });
+        let answer_by = now + response_time(engine, &target);
+        let request = engine.write(&target, &self.client, data, partial, now);
+        let tracked = &mut self.peers[index];
+        if limit {
+            tracked
+                .failsafe_limit
+                .sent(request, failsafe.limit, now, answer_by);
+        } else {
+            tracked
+                .failsafe_duration
+                .sent(request, failsafe.duration_minimum, now, answer_by);
+        }
+    }
+
+    /// Every key of a peer that takes no partial write, with `key` changed: a full write
+    /// replaces the list, so leaving a key out would delete it.
+    ///
+    /// A value this guard knows to be in force overrides the cached one, which is only as new
+    /// as the peer's last notification.
+    fn all_keys(
+        &self,
+        engine: &Engine,
+        target: &FeatureAddress,
+        key: DeviceConfigurationKeyId,
+        value: DeviceConfigurationKeyValueValue,
+    ) -> Option<Vec<DeviceConfigurationKeyValueData>> {
+        let CmdData::DeviceConfigurationKeyValueListData(list) =
+            engine.complete_remote_data(target, &Function::DeviceConfigurationKeyValueListData)?
+        else {
+            return None;
+        };
+        let mut entries = list
+            .device_configuration_key_value_data
+            .clone()
+            .unwrap_or_default();
+        let in_force = self
+            .peers
+            .iter()
+            .filter(|t| &t.peer.device_configuration == target)
+            .flat_map(|t| {
+                [
+                    t.ids
+                        .failsafe_limit
+                        .zip(t.failsafe_limit.held.map(limit_value)),
+                    t.ids
+                        .failsafe_duration
+                        .zip(t.failsafe_duration.held.map(duration_value)),
+                ]
+            })
+            .flatten();
+        for (key, value) in in_force.chain([(key, value)]) {
+            match entries.iter_mut().find(|e| e.key_id == Some(key)) {
+                Some(entry) => entry.value = Some(value),
+                None => entries.push(key_value(key, value)),
+            }
+        }
+        Some(entries)
+    }
+
+    /// Every limit of a peer that takes no partial write, with this guard's own as they are
+    /// required; see [`all_keys`](Self::all_keys).
+    fn all_limits(
+        &self,
+        engine: &Engine,
+        index: usize,
+        now: Duration,
+    ) -> Option<Vec<LoadControlLimitData>> {
+        let target = &self.peers[index].peer.load_control;
+        let CmdData::LoadControlLimitListData(list) =
+            engine.complete_remote_data(target, &Function::LoadControlLimitListData)?
+        else {
+            return None;
+        };
+        let mut entries = list.load_control_limit_data.clone().unwrap_or_default();
+        for (other, tracked) in self.peers.iter().enumerate() {
+            // The other direction's limit goes along as it is in force, with what is left of
+            // its duration: repeating the cached duration would start it again.
+            if &tracked.peer.load_control != target || !(other == index || tracked.settled) {
+                continue;
+            }
+            let Some(id) = tracked.ids.limit else {
+                continue;
+            };
+            let limit =
+                super::actor::limit_entry(&tracked.required.at(now), id, tracked.direction());
+            match entries.iter_mut().find(|e| e.limit_id == Some(id)) {
+                Some(entry) => {
+                    entry.is_limit_active = limit.is_limit_active;
+                    entry.value = limit.value;
+                    entry.time_period = limit.time_period;
+                }
+                None => entries.push(limit),
+            }
+        }
+        Some(entries)
+    }
+
+    /// Reads a list this guard needs before it can write, and keeps the counter.
+    fn read(
+        &mut self,
+        engine: &mut Engine,
+        index: usize,
+        target: FeatureAddress,
+        function: Function,
+        now: Duration,
+    ) {
+        let request = engine.read(&target, &self.client, function.clone(), now);
+        self.peers[index].pending_reads.push((request, function));
     }
 
     /// Reports [`GuardEvent::Ready`] the first time everything a write needs is in place.
@@ -2155,33 +2630,26 @@ impl EnergyGuardActor {
             return;
         };
         let tracked = &mut self.peers[index];
-        if tracked.outstanding.is_some() {
+        if tracked.sent.is_some() {
             // A write is in flight; its acknowledgement is the authority, not a notify
             // that may have crossed it.
             return;
         }
-        // A peer may report the time remaining on a timed limit. A normal
-        // countdown is evidence of the acknowledged instruction still running.
-        let elapsed = now.saturating_sub(tracked.last_write.unwrap_or(tracked.attached_at));
-        if tracked.applied.is_some_and(|applied| {
-            let mut expected = applied;
-            if let Some(initial) = applied.duration {
-                let remaining = reported.duration.unwrap_or_default();
-                let timer_observed = reported.duration.is_some() || !reported.is_active;
-                if timer_observed
-                    && (initial.saturating_sub(elapsed)..=initial).contains(&remaining)
-                {
-                    expected.duration = reported.duration;
-                }
-            }
-            same_limit(&expected, &reported)
-        }) {
-            return;
+        // The peer's clock may reach the end of a duration a little before this one.
+        if !reported.is_active {
+            tracked.end_if_over(now + tracked.required.slack());
         }
-        tracked.applied = Some(reported);
-        if Self::wants_write(tracked) {
-            self.write_limit_if_due(engine, index, now);
+        let met = tracked.required.is_met_by(&reported, now);
+        // What was acknowledged stays as it was written while the peer counts it down.
+        if !met
+            || !tracked
+                .applied
+                .is_some_and(|applied| tracked.required.is_met_by(&applied, now))
+        {
+            tracked.applied = Some(reported);
         }
+        tracked.settle(met);
+        self.write_limit_if_due(engine, index, now);
     }
 
     fn resolve(
@@ -2192,25 +2660,30 @@ impl EnergyGuardActor {
         now: Duration,
     ) -> Option<GuardEvent> {
         // A binding request coming back.
-        if let Some(index) = self
-            .peers
-            .iter()
-            .position(|t| t.pending_bindings.iter().any(|(c, _)| *c == request))
-        {
+        for index in 0..self.peers.len() {
             let tracked = &mut self.peers[index];
-            let position = tracked
-                .pending_bindings
-                .iter()
-                .position(|(c, _)| *c == request)?;
-            let (_, feature) = tracked.pending_bindings.remove(position);
+            let Some(binding) = tracked
+                .bindings
+                .iter_mut()
+                .find(|b| b.pending == Some(request))
+            else {
+                continue;
+            };
             if error.is_success() {
-                if feature == tracked.peer.load_control {
-                    tracked.bound_load_control = true;
-                } else if feature == tracked.peer.device_configuration {
-                    tracked.bound_configuration = true;
-                }
+                binding.bound = true;
+                binding.pending = None;
+                // A Controllable System subscribes to the guard both bindings name.
+                tracked.grace_from = now;
+                return self.become_ready(engine, index, now);
             }
-            return self.become_ready(engine, index, now);
+            let retry_at = binding.failed(now);
+            return Some(GuardEvent::BindingRefused {
+                feature: binding.feature.clone(),
+                device: tracked.peer.device.clone(),
+                direction: tracked.peer.direction,
+                error,
+                retry_at,
+            });
         }
 
         // A failsafe write coming back ([LPC/LPP-002/2], [LPC/LPP-003/2]).
@@ -2247,27 +2720,29 @@ impl EnergyGuardActor {
         let index = self
             .peers
             .iter()
-            .position(|t| t.outstanding.is_some_and(|(c, _)| c == request))?;
+            .position(|t| t.sent.is_some_and(|sent| sent.request == request))?;
         let tracked = &mut self.peers[index];
-        let (_, limit) = tracked.outstanding.take()?;
+        let sent = tracked.sent.take()?;
+        let limit = sent.limit;
         let device = tracked.peer.device.clone();
         let direction = tracked.direction();
 
         if error.is_success() {
+            if !sent.superseded {
+                // The peer's countdown started when it received the write: just now.
+                tracked.required = tracked.required.running_from(now);
+            }
             tracked.applied = Some(limit);
             tracked.refusals = 0;
-            tracked.retry_at = None;
             tracked.limit_acknowledged = true;
+            tracked.settle(tracked.required.is_met_by(&limit, now));
             // A completed sequence: a failsafe value refused before it may have been refused
             // for want of one (a device that fell into its failsafe state re-arms §2.11), and
             // `errorNumber` cannot say which. It is tried again — at most once per limit
             // write, which §2.10 already spaces.
             tracked.failsafe_limit.refused = None;
             tracked.failsafe_duration.refused = None;
-            self.audit.record(
-                LimitRecord::new(now, direction, request, limit, WriteOutcome::Accepted)
-                    .with_peer(device.clone()),
-            );
+            self.record(index, sent, LimitAnswer::Accepted, None);
             // §2.11's sequence is complete; the failsafe values may follow at once.
             self.write_failsafe_if_due(engine, index, now);
             return Some(GuardEvent::LimitAccepted {
@@ -2278,23 +2753,24 @@ impl EnergyGuardActor {
             });
         }
 
-        // §2.5: keep the device, and try again a minute later than last time.
-        tracked.refusals = tracked.refusals.saturating_add(1);
-        let backoff = RETRY_BACKOFF_STEP.saturating_mul(tracked.refusals);
-        let retry_at = now + backoff;
-        tracked.retry_at = Some(retry_at);
+        // §2.5: keep the device, and try again a minute later than last time — or at once
+        // with the requirement that replaced the refused one.
+        tracked.unspaced = true;
+        let retry_at = if sent.superseded {
+            now
+        } else {
+            tracked.required = tracked.required.running_from(sent.at);
+            let at = back_off(&mut tracked.refusals, now);
+            tracked.retry_at = Some(at);
+            at
+        };
         // §4.1.5: what came back is the evidence, refusals included — a NACK is what the
         // operator has to be able to show when a limitation was *not* honoured.
-        self.audit.record(
-            LimitRecord::new(
-                now,
-                direction,
-                request,
-                limit,
-                WriteOutcome::Rejected(NackReason::Unstated),
-            )
-            .with_peer(device.clone())
-            .on_basis(alloc::format!("errorNumber {} ({error})", error.number())),
+        self.record(
+            index,
+            sent,
+            LimitAnswer::Refused(NackReason::Unstated),
+            Some(alloc::format!("errorNumber {} ({error})", error.number())),
         );
         Some(GuardEvent::LimitRefused {
             device,
@@ -2305,25 +2781,8 @@ impl EnergyGuardActor {
         })
     }
 
-    /// Whether this peer's required limit differs from what it has acknowledged.
-    fn wants_write(tracked: &Tracked) -> bool {
-        // §2.11 requires an opening write even when the grid permits unlimited operation.
-        if !tracked.opening_write_sent {
-            return true;
-        }
-        let required = tracked.required.or_else(|| {
-            // Nothing required and nothing applied means nothing to say; something
-            // applied means an explicit deactivation is owed.
-            tracked.applied.map(|_| LimitWrite::deactivated())
-        });
-        match (required, tracked.applied) {
-            (None, _) => false,
-            (Some(required), Some(applied)) => !same_limit(&required, &applied),
-            (Some(_), None) => true,
-        }
-    }
-
     fn write_limit_if_due(&mut self, engine: &mut Engine, index: usize, now: Duration) {
+        self.peers[index].end_if_over(now);
         if self
             .limit_schedule(&self.peers[index])
             .due_at()
@@ -2350,35 +2809,47 @@ impl EnergyGuardActor {
             self.record_beat(now);
         }
 
-        let limit = self.peers[index]
-            .required
-            .unwrap_or_else(LimitWrite::deactivated);
+        self.abandon_write(engine, index, "superseded without an answer");
+        let limit = self.peers[index].required.at(now);
         let target = self.peers[index].peer.load_control.clone();
         // `is_ready` is what guarantees this: a peer whose limit description has not come
         // back is not ready, and nothing is written to it.
         let Some(limit_id) = self.peers[index].ids.limit else {
             return;
         };
-        let counter = engine.write_filtered(
-            &target,
-            &self.client,
-            limit_payload(&limit, limit_id, self.peers[index].direction()),
-            limit_filters(&limit, limit_id),
-            now,
-        );
+        let direction = self.peers[index].direction();
+        let function = Function::LoadControlLimitListData;
+        let (entries, filters) = if accepts_partial_write(engine, &target, &function) {
+            (
+                vec![super::actor::limit_entry(&limit, limit_id, direction)],
+                limit_filters(&limit, limit_id),
+            )
+        } else if let Some(entries) = self.all_limits(engine, index, now) {
+            (entries, Vec::new())
+        } else {
+            // The list this write has to repeat is not known any more: read it first. Its
+            // arrival makes the peer ready again.
+            self.peers[index].ids.limit = None;
+            self.read(engine, index, target, function, now);
+            return;
+        };
+        let data = CmdData::LoadControlLimitListData(LoadControlLimitListData {
+            load_control_limit_data: Some(entries),
+        });
+        let answer_by = now + response_time(engine, &target);
+        let request = engine.write_filtered(&target, &self.client, data, filters, now);
 
         let tracked = &mut self.peers[index];
-        let opening = !tracked.opening_write_sent;
-        tracked.outstanding = Some((counter, limit));
-        // The opening write does not start the five-minute clock of §2.10. That
-        // recommendation is about not churning the limit; the opening write is a protocol
-        // obligation the guard owes whether or not the application has decided anything
-        // yet, and if it went out as a deactivation, §2.13 is explicit that a device may
-        // be unable to come back down again — so the requirement that follows it must not
-        // wait five minutes behind it.
-        tracked.last_write = (!opening).then_some(now);
+        tracked.sent = Some(Sent {
+            request,
+            limit,
+            at: now,
+            answer_by,
+            superseded: false,
+        });
+        tracked.last_write = tracked.limit_acknowledged.then_some(now);
+        tracked.unspaced = false;
         tracked.retry_at = None;
-        tracked.opening_write_sent = true;
     }
 
     /// Notes that a heartbeat has gone out, against every peer that could receive it.
@@ -2398,29 +2869,40 @@ impl EnergyGuardActor {
     }
 }
 
-/// Records what the grid now requires of one peer, and schedules the write.
-fn set_required(tracked: &mut Tracked, limit: Option<LimitWrite>) {
-    tracked.required = limit.map(normalise);
-    // A new decision supersedes the old backoff: the operator changed its mind, and the
-    // peer has not refused *this* value.
-    tracked.retry_at = None;
-    tracked.refusals = 0;
+/// How long a peer may take to answer a request to `feature` (SPINE §5.2.5.3).
+fn response_time(engine: &Engine, feature: &FeatureAddress) -> Duration {
+    remote_feature(engine, feature)
+        .and_then(|f| f.max_response_delay)
+        .unwrap_or(DEFAULT_MAX_RESPONSE_DELAY)
 }
 
-/// A `deviceConfigurationKeyValueListData` payload setting one key.
-fn key_value(key: DeviceConfigurationKeyId, value: DeviceConfigurationKeyValueValue) -> CmdData {
-    CmdData::DeviceConfigurationKeyValueListData(DeviceConfigurationKeyValueListData {
-        device_configuration_key_value_data: Some(vec![DeviceConfigurationKeyValueData {
-            key_id: Some(key),
-            value: Some(value),
-            ..Default::default()
-        }]),
-    })
+fn remote_feature<'a>(engine: &'a Engine, feature: &FeatureAddress) -> Option<&'a RemoteFeature> {
+    engine.peer(feature.device.as_ref()?)?.feature_at(feature)
 }
 
-/// Two limits that mean the same thing to a Controllable System.
-fn same_limit(a: &LimitWrite, b: &LimitWrite) -> bool {
-    a.is_active == b.is_active && a.duration == b.duration && (!a.is_active || a.value == b.value)
+fn key_value(
+    key: DeviceConfigurationKeyId,
+    value: DeviceConfigurationKeyValueValue,
+) -> DeviceConfigurationKeyValueData {
+    DeviceConfigurationKeyValueData {
+        key_id: Some(key),
+        value: Some(value),
+        ..Default::default()
+    }
+}
+
+fn limit_value(watts: ScaledNumber) -> DeviceConfigurationKeyValueValue {
+    DeviceConfigurationKeyValueValue {
+        scaled_number: Some(watts),
+        ..Default::default()
+    }
+}
+
+fn duration_value(duration: Duration) -> DeviceConfigurationKeyValueValue {
+    DeviceConfigurationKeyValueValue {
+        duration: Some(crate::model::format_iso8601_duration(duration)),
+        ..Default::default()
+    }
 }
 
 /// Applies §2.2 to a limit the application asked for.
@@ -2475,17 +2957,6 @@ fn limit_filters(limit: &LimitWrite, limit_id: LoadControlLimitId) -> Vec<Filter
             },
         ));
     alloc::vec![withdraw_end_time, Filter::partial()]
-}
-
-/// The `loadControlLimitListData` payload of a limit write (LPC/LPP Table 23).
-fn limit_payload(
-    limit: &LimitWrite,
-    limit_id: LoadControlLimitId,
-    direction: Direction,
-) -> CmdData {
-    CmdData::LoadControlLimitListData(LoadControlLimitListData {
-        load_control_limit_data: Some(vec![super::actor::limit_entry(limit, limit_id, direction)]),
-    })
 }
 
 #[cfg(test)]
@@ -2570,32 +3041,5 @@ mod tests {
             duration: Some(Duration::ZERO),
         });
         assert_eq!(off.duration, Some(Duration::ZERO));
-    }
-
-    #[test]
-    fn a_limit_payload_carries_the_identifier_and_the_duration() {
-        let data = limit_payload(
-            &LimitWrite::active_for(3_000.0, Duration::from_secs(900)),
-            PEER_LIMIT,
-            Direction::Consumption,
-        );
-        let CmdData::LoadControlLimitListData(list) = data else {
-            panic!("expected the limit list");
-        };
-        let entry = &list.load_control_limit_data.as_ref().unwrap()[0];
-        assert_eq!(entry.limit_id, Some(PEER_LIMIT));
-        assert_eq!(entry.is_limit_active, Some(true));
-        assert_eq!(
-            entry.value.as_ref().and_then(ScaledNumber::to_f64),
-            Some(3_000.0)
-        );
-        assert_eq!(
-            entry
-                .time_period
-                .as_ref()
-                .and_then(|p| p.end_time.as_ref())
-                .map(|t| t.as_str()),
-            Some("PT15M")
-        );
     }
 }

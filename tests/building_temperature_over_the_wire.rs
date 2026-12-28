@@ -175,7 +175,10 @@ impl Building {
                 core::iter::from_fn(|| self.manager.poll_event()).collect();
             for event in &events {
                 moved = true;
-                self.seen.extend(self.appliance.handle_event(event));
+                self.seen.extend(
+                    self.appliance
+                        .handle_event(&mut self.manager, event, self.now),
+                );
             }
             while self.pump.poll_event().is_some() {
                 moved = true;

@@ -5,11 +5,13 @@
 //! `loadControlLimitListData` write as a [`LimitWrite`], and which acknowledgement to
 //! send back.
 //!
-//! Everything here serves both use cases. A [`Direction`] is what turns it into one or
-//! the other, and it is a constructor argument rather than a module boundary so that the
-//! two cannot drift apart.
+//! One [`ControllableSystemActor`] is one appliance. It serves LPC, LPP or both from one
+//! `LoadControl` and one `DeviceConfiguration` feature, as SPINE's one feature per type and
+//! entity requires: a [`ControllableSystem`] per [`Direction`], one Energy Guard, one
+//! heartbeat and one Failsafe Duration Minimum.
 
 use alloc::vec;
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use crate::model::{
@@ -24,27 +26,27 @@ use crate::model::{
     LoadControlLimitDescriptionListData, LoadControlLimitId, LoadControlLimitListData,
     LoadControlLimitType, MeasurementId, Role, ScaledNumber, ScopeType, UnitOfMeasurement,
 };
-use crate::spine::{
-    Engine, ErrorNumber, HeartbeatProducer, LocalFeature, Operations, SpineEvent, WriteToken,
-};
+use crate::spine::{Engine, HeartbeatProducer, LocalFeature, Operations, SpineEvent};
 
-use super::audit::AuditLog;
-use super::state::{ControllableSystem, LimitWrite, LimitationState, LocalDecision, WriteOutcome};
+use super::audit::{AuditLog, LimitRecord};
+use super::state::{
+    ControllableSystem, LimitWrite, LimitationState, LocalDecision, NackReason, WriteOutcome,
+};
 use super::{Direction, FAILSAFE_DURATION_MINIMUM_KEY};
 
-/// The `limitId` **this** implementation publishes the active power limit under.
+/// The `limitId` **this** implementation publishes a direction's active power limit under.
 ///
 /// The specification's placeholder `<l1#1>` leaves the number to the device, so this is a
-/// local choice and nothing else. **It is not a number to address a peer by.** A client
+/// local choice and nothing else. **It is not a number to address a peer by**: a client
 /// finds a peer's limit with [`resolve_writable_limit`], which matches on the elements the
-/// specification does fix — the limit type, the category, the direction and the scope.
-///
-/// The failure this prevents is silent and specific. A device that serves LPC *and* LPP
-/// from one `LoadControl` feature publishes two limits, and which of them is `1` is its
-/// own business; an Energy Guard that assumed `1` would write a consumption limit into
-/// the production limit, be acknowledged, and record a §14a limitation that never
-/// happened.
-pub const LIMIT_ID: LoadControlLimitId = LoadControlLimitId(1);
+/// specification does fix. An Energy Guard that assumed this numbering could write a
+/// consumption limit into a peer's production limit, and be acknowledged for it.
+pub const fn limit_id(direction: Direction) -> LoadControlLimitId {
+    LoadControlLimitId(match direction {
+        Direction::Consumption => 1,
+        Direction::Production => 2,
+    })
+}
 
 /// The `measurementId` the limit description points at.
 ///
@@ -53,18 +55,19 @@ pub const LIMIT_ID: LoadControlLimitId = LoadControlLimitId(1);
 /// has no `Measurement` feature the guide asks for a high number no measurand uses.
 pub const MEASUREMENT_ID: MeasurementId = MeasurementId(1);
 
-/// The `keyId` **this** implementation publishes the failsafe active power limit under.
+/// The `keyId` **this** implementation publishes a direction's failsafe limit under.
 ///
-/// A local choice, like [`LIMIT_ID`]: the specification's `<k1#1>` is a placeholder and
-/// the fixed element is the `keyName`. Address a peer's key with
-/// [`addressing::find_key_id`](crate::usecases::addressing::find_key_id) — a
-/// `DeviceConfiguration` feature holds whatever keys its device has, and a heat pump's
-/// key `1` is as likely to be something else entirely.
-pub const FAILSAFE_LIMIT_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(1);
+/// A local choice, like [`limit_id`]: the fixed element is the `keyName`. Address a peer's
+/// key with [`addressing::find_key_id`](crate::usecases::addressing::find_key_id).
+pub const fn failsafe_limit_key_id(direction: Direction) -> DeviceConfigurationKeyId {
+    DeviceConfigurationKeyId(match direction {
+        Direction::Consumption => 1,
+        Direction::Production => 3,
+    })
+}
 
-/// The `keyId` **this** implementation publishes the Failsafe Duration Minimum under.
-///
-/// A local choice; see [`FAILSAFE_LIMIT_KEY`].
+/// The `keyId` **this** implementation publishes the Failsafe Duration Minimum under, which
+/// is one data point for both directions (LPP UC TS §2.7.1).
 pub const FAILSAFE_DURATION_KEY: DeviceConfigurationKeyId = DeviceConfigurationKeyId(2);
 
 /// The `electricalConnectionId` the constraints of scenario 4 are published under.
@@ -78,9 +81,80 @@ pub const ELECTRICAL_CONNECTION_ID: ElectricalConnectionId = ElectricalConnectio
 /// The `parameterId` of the constraints, likewise shared with MPC.
 pub const PARAMETER_ID: ElectricalConnectionParameterId = ElectricalConnectionParameterId(1);
 
-/// The `characteristicId` of the nominal maximum.
-pub const CHARACTERISTIC_ID: ElectricalConnectionCharacteristicId =
-    ElectricalConnectionCharacteristicId(1);
+/// The `characteristicId` of a direction's nominal maximum.
+pub const fn characteristic_id(direction: Direction) -> ElectricalConnectionCharacteristicId {
+    ElectricalConnectionCharacteristicId(match direction {
+        Direction::Consumption => 1,
+        Direction::Production => 2,
+    })
+}
+
+/// The state machines one appliance runs, one for each direction it can be limited in.
+///
+/// What a feature publishes is a whole list, so everything built here covers every
+/// direction served.
+#[derive(Clone, Debug, Default)]
+pub struct Systems {
+    consumption: Option<ControllableSystem>,
+    production: Option<ControllableSystem>,
+}
+
+impl Systems {
+    /// `system`, limited in `direction` alone.
+    pub fn one(direction: Direction, system: ControllableSystem) -> Self {
+        let mut systems = Self::default();
+        *systems.slot(direction) = Some(system);
+        systems
+    }
+
+    /// Whether one appliance can run these ([`ControllableSystemBuilder::install`] asks).
+    fn check(&self) -> Result<(), InvalidSystems> {
+        let mut configs = self.iter().map(|(_, system)| system.config());
+        let first = configs.next().ok_or(InvalidSystems::NoDirection)?;
+        for other in configs {
+            if (first.failsafe_duration, first.failsafe_duration_max)
+                != (other.failsafe_duration, other.failsafe_duration_max)
+            {
+                return Err(InvalidSystems::DifferentFailsafeDurations);
+            }
+            if first.on_cem != other.on_cem {
+                return Err(InvalidSystems::DifferentActors);
+            }
+        }
+        Ok(())
+    }
+
+    fn slot(&mut self, direction: Direction) -> &mut Option<ControllableSystem> {
+        match direction {
+            Direction::Consumption => &mut self.consumption,
+            Direction::Production => &mut self.production,
+        }
+    }
+
+    /// The state machine for `direction`, if the appliance serves it.
+    pub fn get(&self, direction: Direction) -> Option<&ControllableSystem> {
+        match direction {
+            Direction::Consumption => self.consumption.as_ref(),
+            Direction::Production => self.production.as_ref(),
+        }
+    }
+
+    /// The state machines, consumption first.
+    pub fn iter(&self) -> impl Iterator<Item = (Direction, &ControllableSystem)> {
+        Direction::ALL
+            .into_iter()
+            .filter_map(|direction| Some((direction, self.get(direction)?)))
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (Direction, &mut ControllableSystem)> {
+        [
+            (Direction::Consumption, &mut self.consumption),
+            (Direction::Production, &mut self.production),
+        ]
+        .into_iter()
+        .filter_map(|(direction, system)| Some((direction, system.as_mut()?)))
+    }
+}
 
 /// Builds the `LoadControl` feature a Controllable System offers (LPC/LPP Table 21).
 ///
@@ -145,33 +219,35 @@ pub fn device_diagnosis_client_feature(address: u32) -> LocalFeature {
     LocalFeature::new(address, FeatureType::DeviceDiagnosis, Role::Client)
 }
 
-/// The limit description a Controllable System publishes (LPC/LPP Table 22).
+/// The limit descriptions a Controllable System publishes (LPC/LPP Table 22).
 ///
 /// Every element here is fixed by the specification: the limit is an obligation,
-/// expressed in watts, with a sign-dependent absolute value. `direction` is what makes it
-/// a consumption limit or a production one.
-pub fn limit_description(direction: Direction) -> CmdData {
+/// expressed in watts, with a sign-dependent absolute value.
+pub fn limit_descriptions(systems: &Systems) -> CmdData {
+    let entry = |(direction, _): (Direction, _)| LoadControlLimitDescriptionData {
+        limit_id: Some(limit_id(direction)),
+        limit_type: Some(LoadControlLimitType::SignDependentAbsValueLimit),
+        limit_category: Some(LoadControlCategory::Obligation),
+        limit_direction: Some(direction.energy_direction()),
+        measurement_id: Some(MEASUREMENT_ID),
+        unit: Some(UnitOfMeasurement::W),
+        scope_type: Some(ScopeType::ActivePowerLimit),
+        ..Default::default()
+    };
     CmdData::LoadControlLimitDescriptionListData(LoadControlLimitDescriptionListData {
-        load_control_limit_description_data: Some(vec![LoadControlLimitDescriptionData {
-            limit_id: Some(LIMIT_ID),
-            limit_type: Some(LoadControlLimitType::SignDependentAbsValueLimit),
-            limit_category: Some(LoadControlCategory::Obligation),
-            limit_direction: Some(direction.energy_direction()),
-            measurement_id: Some(MEASUREMENT_ID),
-            unit: Some(UnitOfMeasurement::W),
-            scope_type: Some(ScopeType::ActivePowerLimit),
-            ..Default::default()
-        }]),
+        load_control_limit_description_data: Some(systems.iter().map(entry).collect()),
     })
 }
 
-/// The active power limit with its wire sign and remaining duration at `now`
-/// (LPC/LPP Table 23). Use the same monotonic clock as the state machine.
-pub fn limit_data(system: &ControllableSystem, direction: Direction, now: Duration) -> CmdData {
-    let mut entry = limit_entry(&system.reported_limit(now), LIMIT_ID, direction);
-    entry.is_limit_changeable = Some(true);
+/// The active power limits with their wire sign and remaining duration at `now`
+/// (LPC/LPP Table 23). Use the same monotonic clock as the state machines.
+pub fn limit_data(systems: &Systems, now: Duration) -> CmdData {
+    let entry = |(direction, system): (Direction, &ControllableSystem)| LoadControlLimitData {
+        is_limit_changeable: Some(true),
+        ..limit_entry(&system.reported_limit(now), limit_id(direction), direction)
+    };
     CmdData::LoadControlLimitListData(LoadControlLimitListData {
-        load_control_limit_data: Some(vec![entry]),
+        load_control_limit_data: Some(systems.iter().map(entry).collect()),
     })
 }
 
@@ -264,23 +340,24 @@ pub fn nominal_max(system: &ControllableSystem) -> Option<NominalMax> {
 /// Empty when the device has no nominal maximum to publish — scenario 4 is `R` for a
 /// Controllable System, and a device that does not know its own nameplate publishes
 /// nothing rather than a guess.
-pub fn constraints(system: &ControllableSystem, direction: Direction) -> CmdData {
-    let entries = nominal_max(system)
-        .map(|max| {
-            vec![ElectricalConnectionCharacteristicData {
-                electrical_connection_id: Some(ELECTRICAL_CONNECTION_ID),
-                parameter_id: Some(PARAMETER_ID),
-                characteristic_id: Some(CHARACTERISTIC_ID),
-                characteristic_context: Some(ElectricalConnectionCharacteristicContext::Entity),
-                characteristic_type: Some(max.characteristic(direction)),
-                value: Some(max.scaled()),
-                unit: Some(UnitOfMeasurement::W),
-            }]
+pub fn constraints(systems: &Systems) -> CmdData {
+    let entry = |(direction, system): (Direction, &ControllableSystem)| {
+        let max = nominal_max(system)?;
+        Some(ElectricalConnectionCharacteristicData {
+            electrical_connection_id: Some(ELECTRICAL_CONNECTION_ID),
+            parameter_id: Some(PARAMETER_ID),
+            characteristic_id: Some(characteristic_id(direction)),
+            characteristic_context: Some(ElectricalConnectionCharacteristicContext::Entity),
+            characteristic_type: Some(max.characteristic(direction)),
+            value: Some(max.scaled()),
+            unit: Some(UnitOfMeasurement::W),
         })
-        .unwrap_or_default();
+    };
     CmdData::ElectricalConnectionCharacteristicListData(
         ElectricalConnectionCharacteristicListData {
-            electrical_connection_characteristic_data: Some(entries),
+            electrical_connection_characteristic_data: Some(
+                systems.iter().filter_map(entry).collect(),
+            ),
         },
     )
 }
@@ -312,52 +389,63 @@ pub fn read_constraints(data: &CmdData, direction: Direction) -> Option<NominalM
         })
 }
 
-/// The failsafe key descriptions (LPC/LPP Table 24).
-pub fn failsafe_descriptions(direction: Direction) -> CmdData {
+/// The failsafe key descriptions (LPC/LPP Table 24): a limit for each direction, and the
+/// one duration they share.
+pub fn failsafe_descriptions(systems: &Systems) -> CmdData {
+    let limits = systems.iter().map(
+        |(direction, _)| DeviceConfigurationKeyValueDescriptionData {
+            key_id: Some(failsafe_limit_key_id(direction)),
+            key_name: Some(direction.failsafe_limit_key()),
+            value_type: Some(crate::model::DeviceConfigurationKeyValueType::ScaledNumber),
+            unit: Some(UnitOfMeasurement::W),
+            ..Default::default()
+        },
+    );
+    let duration = DeviceConfigurationKeyValueDescriptionData {
+        key_id: Some(FAILSAFE_DURATION_KEY),
+        key_name: Some(FAILSAFE_DURATION_MINIMUM_KEY),
+        value_type: Some(crate::model::DeviceConfigurationKeyValueType::Duration),
+        ..Default::default()
+    };
     CmdData::DeviceConfigurationKeyValueDescriptionListData(
         DeviceConfigurationKeyValueDescriptionListData {
-            device_configuration_key_value_description_data: Some(vec![
-                DeviceConfigurationKeyValueDescriptionData {
-                    key_id: Some(FAILSAFE_LIMIT_KEY),
-                    key_name: Some(direction.failsafe_limit_key()),
-                    value_type: Some(crate::model::DeviceConfigurationKeyValueType::ScaledNumber),
-                    unit: Some(UnitOfMeasurement::W),
-                    ..Default::default()
-                },
-                DeviceConfigurationKeyValueDescriptionData {
-                    key_id: Some(FAILSAFE_DURATION_KEY),
-                    key_name: Some(FAILSAFE_DURATION_MINIMUM_KEY),
-                    value_type: Some(crate::model::DeviceConfigurationKeyValueType::Duration),
-                    ..Default::default()
-                },
-            ]),
+            device_configuration_key_value_description_data: Some(
+                limits.chain([duration]).collect(),
+            ),
         },
     )
 }
 
 /// The current failsafe values (LPC/LPP Table 25).
-pub fn failsafe_values(system: &ControllableSystem) -> CmdData {
+pub fn failsafe_values(systems: &Systems) -> CmdData {
+    let entry = |key, value| DeviceConfigurationKeyValueData {
+        key_id: Some(key),
+        value: Some(value),
+        is_value_changeable: Some(true),
+    };
+    let limits = systems.iter().map(|(direction, system)| {
+        entry(
+            failsafe_limit_key_id(direction),
+            DeviceConfigurationKeyValueValue {
+                scaled_number: Some(system.config().failsafe),
+                ..Default::default()
+            },
+        )
+    });
+    // The same in every machine: `install` requires it and every write keeps it so.
+    let duration = systems.iter().next().map(|(_, system)| {
+        entry(
+            FAILSAFE_DURATION_KEY,
+            DeviceConfigurationKeyValueValue {
+                duration: Some(crate::model::format_iso8601_duration(
+                    system.config().failsafe_duration,
+                )),
+                ..Default::default()
+            },
+        )
+    });
     CmdData::DeviceConfigurationKeyValueListData(DeviceConfigurationKeyValueListData {
-        device_configuration_key_value_data: Some(vec![
-            DeviceConfigurationKeyValueData {
-                key_id: Some(FAILSAFE_LIMIT_KEY),
-                value: Some(DeviceConfigurationKeyValueValue {
-                    scaled_number: Some(system.config().failsafe),
-                    ..Default::default()
-                }),
-                is_value_changeable: Some(true),
-            },
-            DeviceConfigurationKeyValueData {
-                key_id: Some(FAILSAFE_DURATION_KEY),
-                value: Some(DeviceConfigurationKeyValueValue {
-                    duration: Some(crate::model::format_iso8601_duration(
-                        system.config().failsafe_duration,
-                    )),
-                    ..Default::default()
-                }),
-                is_value_changeable: Some(true),
-            },
-        ]),
+        device_configuration_key_value_data: Some(limits.chain(duration).collect()),
     })
 }
 
@@ -532,7 +620,7 @@ impl PeerIds {
 /// A value with the wrong wire sign or an unrepresentable magnitude is rejected.
 ///
 /// `limit_id` is the identifier the limit is published under **on the device the payload
-/// belongs to**: this device's own [`LIMIT_ID`] when a Controllable System reads a write
+/// belongs to**: this device's own [`limit_id`] when a Controllable System reads a write
 /// addressed to it, and the peer's — from [`resolve_writable_limit`] — when an Energy Guard reads
 /// what a peer reports about itself. Returns [`None`] when the payload names a different
 /// limit, which the Controllable System refuses rather than guesses at.
@@ -609,6 +697,8 @@ pub enum CsEvent {
     /// Under §14a EnWG this is the record the operator has to be able to produce
     /// (implementation guide §4.1.5): what was asked for, and what was answered.
     LimitDecided {
+        /// Which limit.
+        direction: Direction,
         /// The `msgCounter` of the write, which the acknowledgement references.
         request: crate::model::MsgCounter,
         /// What the Energy Guard asked for.
@@ -624,12 +714,15 @@ pub enum CsEvent {
     /// limit write. Neither carries a [`LimitWrite`], which is why this is its own event
     /// rather than a [`CsEvent::LimitDecided`] with a value nobody sent.
     LimitUnreadable {
+        /// Which limit, or [`None`] if the write named none that this system serves.
+        direction: Option<Direction>,
         /// The `msgCounter` of the write, which the refusal references.
         request: crate::model::MsgCounter,
         /// The refusal, which is always a [`WriteOutcome::Rejected`].
         outcome: WriteOutcome,
     },
-    /// A write on one of the failsafe values was decided.
+    /// A write on the failsafe values was decided. The values in force are in each
+    /// [`system`](ControllableSystemActor::system)'s configuration.
     FailsafeDecided {
         /// The `msgCounter` of the write.
         request: crate::model::MsgCounter,
@@ -645,8 +738,10 @@ pub enum CsEvent {
         /// The entity that holds both bindings.
         guard: FeatureAddress,
     },
-    /// The state machine changed state.
+    /// A state machine changed state on its own: a timer ran out.
     StateChanged {
+        /// Which one.
+        direction: Direction,
         /// What it was.
         from: LimitationState,
         /// What it is now.
@@ -656,15 +751,14 @@ pub enum CsEvent {
 
 /// The Controllable System, wired to a SPINE engine.
 ///
-/// Holds the state machine of [`ControllableSystem`] and the addresses of the three
-/// features the use case needs, and turns engine events into state-machine input and
-/// back. Everything the implementation guides ask of the *communication* — the binding
+/// Holds a [`ControllableSystem`] for each direction the appliance is limited in and the
+/// addresses of the features they share, and turns engine events into state-machine input
+/// and back. Everything the implementation guides ask of the *communication* — the binding
 /// lock of §3.5, the single controlling entity of §3.8, the heartbeat of scenario 3 — is
 /// here; everything they ask of the *decision* is in [`ControllableSystem`].
 #[derive(Debug)]
 pub struct ControllableSystemActor {
-    system: ControllableSystem,
-    direction: Direction,
+    systems: Systems,
     load_control: FeatureAddress,
     device_configuration: FeatureAddress,
     device_diagnosis: FeatureAddress,
@@ -725,21 +819,56 @@ pub struct CsFeatures {
     pub device_diagnosis_client: FeatureAddress,
 }
 
+/// Why a [`ControllableSystemActor`] was not installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InvalidSystems {
+    /// Neither [`consumption`](ControllableSystemBuilder::consumption) nor
+    /// [`production`](ControllableSystemBuilder::production) was given.
+    #[error("a controllable system is limited in at least one direction")]
+    NoDirection,
+    /// The two directions start with different failsafe durations, or accept different
+    /// longest ones. It is one data point (LPP UC TS §2.7.1).
+    #[error("consumption and production share one failsafe duration minimum")]
+    DifferentFailsafeDurations,
+    /// One direction runs on an energy manager and the other does not. One entity is one or
+    /// the other.
+    #[error("both directions run on an energy manager, or neither does")]
+    DifferentActors,
+}
+
 /// Builds a [`ControllableSystemActor`], ending at [`install`](Self::install).
 ///
-/// **There is no other way to make one**, and that is the point. The previous shape was a
-/// constructor and a separate `install` call, and forgetting the second produced no
-/// symptom at all: the device answers discovery, grants the bindings and the subscription,
-/// exchanges heartbeats — and publishes no limit description, so the Energy Guard reads an
-/// empty list, finds no `limitId` to write to, and **never sends a limit**. Nothing on the
-/// wire says why. Under §14a EnWG that is an installation that looks commissioned and
-/// silently is not.
+/// There is no other way to make one: an actor that was never installed answers discovery
+/// and grants bindings, publishes no limit description, and so is never limited — and
+/// nothing on the wire says why.
 #[derive(Debug)]
+#[must_use = "nothing is served until `install`"]
 pub struct ControllableSystemBuilder {
     actor: ControllableSystemActor,
 }
 
 impl ControllableSystemBuilder {
+    /// Serves LPC: what the appliance may draw.
+    pub fn consumption(mut self, system: ControllableSystem) -> Self {
+        self.actor.systems.consumption = Some(system);
+        self
+    }
+
+    /// Serves LPP: what the appliance may feed in.
+    pub fn production(mut self, system: ControllableSystem) -> Self {
+        self.actor.systems.production = Some(system);
+        self
+    }
+
+    /// Serves `direction`, for a caller that has it as a value.
+    pub fn serving(self, direction: Direction, system: ControllableSystem) -> Self {
+        match direction {
+            Direction::Consumption => self.consumption(system),
+            Direction::Production => self.production(system),
+        }
+    }
+
     /// Serves scenario 4's constraints from an `ElectricalConnection` feature.
     ///
     /// Scenario 4 is `R` for a Controllable System, and the Energy Guard's side of it is
@@ -751,14 +880,12 @@ impl ControllableSystemBuilder {
     ///
     /// The address must be a feature built by
     /// [`electrical_connection_feature`](super::electrical_connection_feature).
-    #[must_use]
     pub fn with_electrical_connection(mut self, address: FeatureAddress) -> Self {
         self.actor.electrical_connection = Some(address);
         self
     }
 
     /// Replaces the § 14a record, for a device that keeps more or less history.
-    #[must_use]
     pub fn with_audit_log(mut self, audit: AuditLog) -> Self {
         self.actor.audit = audit;
         self
@@ -771,9 +898,18 @@ impl ControllableSystemBuilder {
     /// `DeviceConfiguration` to one binding partner: the LPC implementation guide §3.5
     /// (1.1.0) asks for that because the use case needs both, and two energy managers
     /// coming up together can otherwise win one each.
-    #[must_use]
-    pub fn install(self, engine: &mut Engine, now: Duration) -> ControllableSystemActor {
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidSystems`] if no direction is served, or if two disagree about something the
+    /// appliance has one of.
+    pub fn install(
+        self,
+        engine: &mut Engine,
+        now: Duration,
+    ) -> Result<ControllableSystemActor, InvalidSystems> {
         let mut actor = self.actor;
+        actor.systems.check()?;
         // The heartbeat runs from the moment the system is on the wire, not from the
         // moment the builder was made.
         actor.heartbeat = HeartbeatProducer::new(now);
@@ -782,20 +918,16 @@ impl ControllableSystemBuilder {
             actor.device_configuration.clone(),
         ]);
         actor.publish(engine, now);
-        actor
+        Ok(actor)
     }
 }
 
 impl ControllableSystemActor {
-    /// Begins wiring a state machine to the features it serves.
+    /// Begins wiring an appliance's state machines to the features they are served from.
     ///
-    /// `direction` selects the use case: [`Direction::Consumption`] for LPC,
-    /// [`Direction::Production`] for LPP. It decides what this actor publishes, so it has
-    /// to match the descriptor the device announces — [`crate::usecases::lpc`] and
-    /// [`crate::usecases::lpp`] carry both as a pair.
-    ///
-    /// The builder ends at [`ControllableSystemBuilder::install`], which is the only way
-    /// to obtain an actor — see that type for why.
+    /// Give the builder a [`ControllableSystem`] for each direction the device announces —
+    /// [`crate::usecases::lpc`] and [`crate::usecases::lpp`] have the descriptors — and end
+    /// at [`ControllableSystemBuilder::install`]:
     ///
     /// ```
     /// use core::time::Duration;
@@ -803,12 +935,12 @@ impl ControllableSystemActor {
     /// use eebus::usecases::limitation::{
     ///     self, ControllableSystem, ControllableSystemActor, CsConfig, CsFeatures,
     /// };
-    /// use eebus::usecases::lpc;
     ///
     /// # fn build() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut device = LocalDevice::new("i:46925", "HeatPump-1", DeviceType::HeatGenerationSystem)?;
+    /// // A storage inverter: it draws from the grid and feeds into it.
+    /// let mut device = LocalDevice::new("i:46925", "Storage-1", DeviceType::Inverter)?;
     /// device.add_entity(
-    ///     LocalEntity::new([1], EntityType::HeatPumpAppliance)
+    ///     LocalEntity::new([1], EntityType::Inverter)
     ///         .with_feature(limitation::load_control_feature(1))
     ///         .with_feature(limitation::device_configuration_feature(2))
     ///         .with_feature(limitation::device_diagnosis_feature(3))
@@ -822,20 +954,18 @@ impl ControllableSystemActor {
     ///     device_diagnosis_client: engine.device().address_of(&[1], 4),
     /// };
     ///
-    /// let system = ControllableSystem::new(CsConfig::new(4_200.0, Duration::from_secs(7_200)),
-    ///                                      Duration::ZERO);
-    /// let actor = ControllableSystemActor::builder(system, lpc::DIRECTION, features)
-    ///     .install(&mut engine, Duration::ZERO);
-    /// # let _ = actor;
+    /// let now = Duration::ZERO;
+    /// let two_hours = Duration::from_secs(7_200);
+    /// let actor = ControllableSystemActor::builder(features)
+    ///     .consumption(ControllableSystem::new(CsConfig::new(4_200, two_hours), now)?)
+    ///     .production(ControllableSystem::new(CsConfig::new(0, two_hours), now)?)
+    ///     .install(&mut engine, now)?;
+    /// assert_eq!(actor.directions().count(), 2);
     /// # Ok(())
     /// # }
     /// # build().unwrap();
     /// ```
-    pub fn builder(
-        system: ControllableSystem,
-        direction: Direction,
-        features: CsFeatures,
-    ) -> ControllableSystemBuilder {
+    pub fn builder(features: CsFeatures) -> ControllableSystemBuilder {
         let CsFeatures {
             load_control,
             device_configuration,
@@ -844,8 +974,7 @@ impl ControllableSystemActor {
         } = features;
         ControllableSystemBuilder {
             actor: Self {
-                system,
-                direction,
+                systems: Systems::default(),
                 load_control,
                 device_configuration,
                 device_diagnosis,
@@ -863,19 +992,22 @@ impl ControllableSystemActor {
         }
     }
 
-    /// Which of the two limitation use cases this actor plays.
-    pub fn direction(&self) -> Direction {
-        self.direction
+    /// Which limitation use cases this actor plays, consumption first.
+    pub fn directions(&self) -> impl Iterator<Item = Direction> {
+        self.systems.iter().map(|(direction, _)| direction)
     }
 
-    /// The state machine.
-    pub fn system(&self) -> &ControllableSystem {
-        &self.system
+    /// The state machine for `direction`, to read the effective limit from; [`None`] if the
+    /// appliance is not limited in it.
+    pub fn system(&self, direction: Direction) -> Option<&ControllableSystem> {
+        self.systems.get(direction)
     }
 
-    /// The state machine, for the application to read the effective limit from.
-    pub fn system_mut(&mut self) -> &mut ControllableSystem {
-        &mut self.system
+    /// The state machine for `direction`, for a change that comes from the appliance itself:
+    /// a failsafe value set on its own display. Follow it with [`publish`](Self::publish),
+    /// or the Energy Guard goes on reading the old one.
+    pub fn system_mut(&mut self, direction: Direction) -> Option<&mut ControllableSystem> {
+        self.systems.slot(direction).as_mut()
     }
 
     /// The record of every limit written to this system and how it was answered.
@@ -909,16 +1041,16 @@ impl ControllableSystemActor {
 
         let mut limit_changed = false;
         if let Some(feature) = engine.device_mut().resolve_mut(&load_control) {
-            let _ = feature.set_data(limit_description(self.direction));
+            let _ = feature.set_data(limit_descriptions(&self.systems));
             limit_changed = feature
-                .set_data(limit_data(&self.system, self.direction, now))
+                .set_data(limit_data(&self.systems, now))
                 .unwrap_or(false);
         }
         let mut failsafe_changed = false;
         if let Some(feature) = engine.device_mut().resolve_mut(&configuration) {
-            let _ = feature.set_data(failsafe_descriptions(self.direction));
+            let _ = feature.set_data(failsafe_descriptions(&self.systems));
             failsafe_changed = feature
-                .set_data(failsafe_values(&self.system))
+                .set_data(failsafe_values(&self.systems))
                 .unwrap_or(false);
         }
 
@@ -927,7 +1059,7 @@ impl ControllableSystemActor {
         {
             // The nominal maxima do not change while the device runs, so nothing is
             // notified for them: a peer reads them once, in the pre-scenario exchange.
-            let _ = feature.set_data(constraints(&self.system, self.direction));
+            let _ = feature.set_data(constraints(&self.systems));
         }
 
         // Implementation guide §2.4: only what changed is notified.
@@ -950,56 +1082,71 @@ impl ControllableSystemActor {
     /// follows, so the Energy Guard sees the deactivation rather than an appliance
     /// quietly exceeding what it was told.
     ///
-    /// Returns whether anything changed; nothing does outside the `limited` state.
+    /// Returns whether anything changed; nothing does outside the `limited` state, or in a
+    /// direction the appliance does not serve.
     pub fn interrupt(
         &mut self,
         engine: &mut Engine,
+        direction: Direction,
         reason: super::state::RejectReason,
         now: Duration,
     ) -> bool {
-        if !self.system.interrupt(reason, now) {
-            return false;
+        let interrupted = self
+            .systems
+            .slot(direction)
+            .as_mut()
+            .is_some_and(|system| system.interrupt(reason, now));
+        if interrupted {
+            self.publish(engine, now);
         }
-        self.publish(engine, now);
-        true
+        interrupted
     }
 
     /// When [`handle_timeout`](Self::handle_timeout) should next be called.
     pub fn poll_timeout(&self) -> Duration {
-        match self.system.poll_timeout() {
-            Some(state) => state.min(self.heartbeat.poll_timeout()),
-            None => self.heartbeat.poll_timeout(),
-        }
+        self.systems
+            .iter()
+            .filter_map(|(_, system)| system.poll_timeout())
+            .fold(self.heartbeat.poll_timeout(), Duration::min)
     }
 
-    /// Advances the heartbeat and the state machine's timers.
+    /// Advances the heartbeat and the state machines' timers.
     ///
-    /// Returns a [`CsEvent::StateChanged`] when the effective limit changed, which is
+    /// Returns a [`CsEvent::StateChanged`] for each direction whose state changed, which is
     /// what the appliance acts on — the failsafe fallback of [LPC/LPP-911] arrives this
-    /// way and no other.
-    pub fn handle_timeout(&mut self, engine: &mut Engine, now: Duration) -> Option<CsEvent> {
+    /// way. One silent Energy Guard moves both.
+    pub fn handle_timeout(&mut self, engine: &mut Engine, now: Duration) -> Vec<CsEvent> {
         let diagnosis = self.device_diagnosis.clone();
         let heartbeat_due = self.heartbeat.tick(engine, &diagnosis, now);
 
-        let before = self.system.state();
-        let remaining = self.system.reported_limit(now).duration;
-        self.system.handle_timeout(now);
-        let after = self.system.state();
         // Refresh a running countdown at the heartbeat cadence. Calling this method
         // more frequently must not generate a new notification on every tick.
-        if before != after
-            || remaining == Some(Duration::ZERO)
-            || (heartbeat_due && remaining.is_some())
-        {
+        let countdown = self.systems.iter().any(|(_, system)| {
+            let remaining = system.reported_limit(now).duration;
+            remaining == Some(Duration::ZERO) || (heartbeat_due && remaining.is_some())
+        });
+        let events = self.advance(now);
+        if countdown || !events.is_empty() {
             self.publish(engine, now);
         }
-        if before == after {
-            return None;
-        }
-        Some(CsEvent::StateChanged {
-            from: before,
-            to: after,
-        })
+        events
+    }
+
+    /// Brings every state machine's timers up to `now`, and says which of them moved.
+    fn advance(&mut self, now: Duration) -> Vec<CsEvent> {
+        self.systems
+            .iter_mut()
+            .filter_map(|(direction, system)| {
+                let from = system.state();
+                system.handle_timeout(now);
+                let to = system.state();
+                (from != to).then_some(CsEvent::StateChanged {
+                    direction,
+                    from,
+                    to,
+                })
+            })
+            .collect()
     }
 
     /// Handles one engine event, and resolves any write it carries.
@@ -1012,15 +1159,15 @@ impl ControllableSystemActor {
         engine: &mut Engine,
         event: &SpineEvent,
         now: Duration,
-    ) -> Option<CsEvent> {
-        self.handle_event_with(engine, event, now, |_| LocalDecision::Apply)
+    ) -> Vec<CsEvent> {
+        self.handle_event_with(engine, event, now, |_, _| LocalDecision::Apply)
     }
 
     /// Handles one engine event, and asks `decide` whether the appliance follows a limit.
     ///
     /// This is where the application decides. `decide` sees each limit write on the
-    /// merged state, before it is answered, and is called at most once per event: only
-    /// for a write on the limit that can be read as one. Its answer goes to
+    /// merged state, before it is answered, with the direction it limits, and is called once
+    /// for each limit that can be read as one. Its answer goes to
     /// [`ControllableSystem::on_limit_write`], so the heartbeat-then-limit gate
     /// (implementation guide §2.11) and the value checks run first and win. A
     /// [`LocalDecision::Reject`] is answered with `errorNumber` 7, moves the state machine
@@ -1043,7 +1190,7 @@ impl ControllableSystemActor {
     /// use core::time::Duration;
     /// use eebus::spine::{Engine, SpineEvent};
     /// use eebus::usecases::limitation::{
-    ///     ControllableSystemActor, CsEvent, LimitWrite, LocalDecision, RejectReason,
+    ///     ControllableSystemActor, CsEvent, Direction, LimitWrite, LocalDecision, RejectReason,
     /// };
     ///
     /// /// The least power §14a EnWG lets a grid operator leave this heat pump.
@@ -1051,7 +1198,7 @@ impl ControllableSystemActor {
     ///
     /// /// Refuses an active limit below the floor. Everything else is followed: a
     /// /// deactivation, a limit at the floor, a limit above what the pump can draw.
-    /// fn policy(write: &LimitWrite) -> LocalDecision {
+    /// fn policy(_: Direction, write: &LimitWrite) -> LocalDecision {
     ///     if write.is_active && write.watts() < FLOOR_WATTS {
     ///         LocalDecision::Reject(RejectReason::Regulatory)
     ///     } else {
@@ -1065,17 +1212,17 @@ impl ControllableSystemActor {
     ///     event: &SpineEvent,
     ///     now: Duration,
     /// ) {
-    ///     if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
-    ///         pump.handle_event_with(engine, event, now, policy)
-    ///     {
+    ///     for event in pump.handle_event_with(engine, event, now, policy) {
     ///         // Already answered and already in `pump.audit()`; this is for the display.
-    ///         println!("{:.0} W: {:?}", write.watts(), outcome);
+    ///         if let CsEvent::LimitDecided { write, outcome, .. } = event {
+    ///             println!("{:.0} W: {:?}", write.watts(), outcome);
+    ///         }
     ///     }
     /// }
     ///
-    /// assert_eq!(policy(&LimitWrite::active(3_000.0)), LocalDecision::Reject(RejectReason::Regulatory));
-    /// assert_eq!(policy(&LimitWrite::active(4_200.0)), LocalDecision::Apply);
-    /// assert_eq!(policy(&LimitWrite::deactivated()), LocalDecision::Apply);
+    /// assert_eq!(policy(Direction::Consumption, &LimitWrite::active(3_000.0)), LocalDecision::Reject(RejectReason::Regulatory));
+    /// assert_eq!(policy(Direction::Consumption, &LimitWrite::active(4_200.0)), LocalDecision::Apply);
+    /// assert_eq!(policy(Direction::Consumption, &LimitWrite::deactivated()), LocalDecision::Apply);
     /// # let _ = on_event;
     /// ```
     ///
@@ -1086,8 +1233,8 @@ impl ControllableSystemActor {
         engine: &mut Engine,
         event: &SpineEvent,
         now: Duration,
-        decide: impl FnOnce(&LimitWrite) -> LocalDecision,
-    ) -> Option<CsEvent> {
+        decide: impl FnMut(Direction, &LimitWrite) -> LocalDecision,
+    ) -> Vec<CsEvent> {
         match event {
             SpineEvent::DataNotified {
                 feature, resolved, ..
@@ -1107,28 +1254,28 @@ impl ControllableSystemActor {
                     .guard_diagnosis
                     .as_ref()
                     .is_some_and(|guard| crate::spine::same_feature(guard, feature));
-                if from_the_guard && read_heartbeat(resolved).is_some() {
-                    let before = self.system.state();
-                    self.system.on_heartbeat(now);
-                    if self.system.state() != before {
-                        return Some(CsEvent::StateChanged {
-                            from: before,
-                            to: self.system.state(),
-                        });
-                    }
+                if !from_the_guard || read_heartbeat(resolved).is_none() {
+                    return Vec::new();
                 }
-                None
+                let events = self.advance(now);
+                for (_, system) in self.systems.iter_mut() {
+                    system.on_heartbeat(now);
+                }
+                if !events.is_empty() {
+                    self.publish(engine, now);
+                }
+                events
             }
             SpineEvent::BindingGranted { client, server } => {
                 let event = self.on_binding(client, server);
                 self.follow_the_guards_heartbeat(engine, now);
-                event
+                event.into_iter().collect()
             }
             SpineEvent::DiscoveryUpdated { .. } => {
                 // The Energy Guard's own features arrived; §3.8's subscription can now
                 // be addressed.
                 self.follow_the_guards_heartbeat(engine, now);
-                None
+                Vec::new()
             }
             SpineEvent::BindingReleased { client, server } => {
                 let binding = if crate::spine::same_feature(server, &self.load_control) {
@@ -1136,7 +1283,7 @@ impl ControllableSystemActor {
                 } else if crate::spine::same_feature(server, &self.device_configuration) {
                     &mut self.bound_configuration
                 } else {
-                    return None;
+                    return Vec::new();
                 };
                 if binding
                     .as_ref()
@@ -1145,7 +1292,7 @@ impl ControllableSystemActor {
                     *binding = None;
                     self.forget_guard();
                 }
-                None
+                Vec::new()
             }
             SpineEvent::PeerRemoved { device } => {
                 for binding in [&mut self.bound_load_control, &mut self.bound_configuration] {
@@ -1156,26 +1303,26 @@ impl ControllableSystemActor {
                 if self.guard.as_ref().and_then(|guard| guard.device.as_ref()) == Some(device) {
                     self.forget_guard();
                 }
-                None
+                Vec::new()
             }
             // The engine may have timed out or disconnected a peer while the event
             // was queued. Only a live request may change the appliance or its audit.
-            SpineEvent::WriteRequested(write) if !engine.can_answer_write(write.token, now) => None,
-            // `data` for the entries a write addresses, `resolved` for what they become.
+            SpineEvent::WriteRequested(write) if !engine.can_answer_write(write.token, now) => {
+                Vec::new()
+            }
             SpineEvent::WriteRequested(write) if write.feature == self.load_control => {
-                Some(self.decide_limit(engine, write, now, decide))
+                let mut events = self.advance(now);
+                events.extend(self.decide_limits(engine, write, now, decide));
+                self.publish(engine, now);
+                events
             }
             SpineEvent::WriteRequested(write) if write.feature == self.device_configuration => {
-                Some(self.decide_failsafe(
-                    engine,
-                    write.token,
-                    write.request,
-                    &write.data,
-                    &write.resolved,
-                    now,
-                ))
+                let mut events = self.advance(now);
+                events.push(self.decide_failsafe(engine, write, now));
+                self.publish(engine, now);
+                events
             }
-            _ => None,
+            _ => Vec::new(),
         }
     }
 
@@ -1260,207 +1407,291 @@ impl ControllableSystemActor {
         }
     }
 
-    fn decide_limit(
+    /// The directions a limit write addresses, or [`None`] if it names a limit this system
+    /// does not serve, names one twice, or names none.
+    fn addressed(&self, data: &CmdData) -> Option<Vec<Direction>> {
+        let CmdData::LoadControlLimitListData(list) = data else {
+            return None;
+        };
+        let mut addressed = Vec::new();
+        for entry in list.load_control_limit_data.as_deref()? {
+            let direction = self
+                .directions()
+                .find(|direction| entry.limit_id == Some(limit_id(*direction)))
+                .filter(|direction| !addressed.contains(direction))?;
+            addressed.push(direction);
+        }
+        (!addressed.is_empty()).then_some(addressed)
+    }
+
+    /// Decides every limit a write carries, and answers it once.
+    ///
+    /// One write has one answer, so its limits are applied together or not at all.
+    fn decide_limits(
         &mut self,
         engine: &mut Engine,
         request: &crate::spine::WriteRequest,
         now: Duration,
-        decide: impl FnOnce(&LimitWrite) -> LocalDecision,
-    ) -> CsEvent {
+        mut decide: impl FnMut(Direction, &LimitWrite) -> LocalDecision,
+    ) -> Vec<CsEvent> {
         let peer = request.from.device.clone();
+        let token = request.token;
         // Only the arriving fragment tells us which entries the sender addressed;
         // only the merged snapshot tells us what a partial update will apply.
-        let addressed = matches!(&request.data, CmdData::LoadControlLimitListData(list)
-            if matches!(list.load_control_limit_data.as_deref(), Some([entry]) if entry.limit_id == Some(LIMIT_ID)));
-        let write = if addressed {
-            // A partial write inherits its omitted fields from *now*. In particular,
-            // copying an old relative endTime would restart the limit's timer.
-            let current = limit_data(&self.system, self.direction, now);
-            engine
-                .resolve_pending_write(request.token, current)
-                .and_then(|resolved| read_limit_write(&resolved, LIMIT_ID, self.direction))
-        } else {
-            None
-        };
-        let token = request.token;
-        let request = request.request;
-        let Some(write) = write else {
-            // Two different refusals share this path, and they differ in one way that
-            // matters: whether the state machine hears about it. A write that never named
-            // this system's limit is not a limit write, so it does not; one that named it
-            // and carried a value too large to represent *is*, and a refused limit write
-            // moves the machine ([LPC/LPP-902], [LPC/LPP-918]).
-            let outcome = if addressed {
-                self.system.on_unreadable_limit_write(now)
-            } else {
-                WriteOutcome::Rejected(super::state::NackReason::Unreadable)
-            };
+        let Some(addressed) = self.addressed(&request.data) else {
+            // Not a write on any limit of this system, so no state machine hears of it.
+            let outcome = WriteOutcome::Rejected(NackReason::UnknownDataPoint);
             engine.reject_write(token, outcome.error_number(), now);
-            let mut record =
-                super::audit::LimitRecord::unreadable(now, self.direction, request, outcome);
-            record.peer = peer;
-            self.audit.record(record);
-            return CsEvent::LimitUnreadable { request, outcome };
+            return vec![self.record(None, request.request, None, outcome, peer, now)];
         };
+        // A partial write inherits its omitted fields from *now*. In particular,
+        // copying an old relative endTime would restart the limit's timer.
+        let resolved = engine.resolve_pending_write(token, limit_data(&self.systems, now));
 
-        // The application says whether the appliance follows the limit; the state machine
+        // The application says whether the appliance follows a limit; the state machine
         // handles everything else — the ordering gate, the value range and the transition
         // — and its gate is checked before the decision is.
-        let decision = decide(&write);
-        let mut next = self.system.clone();
-        let mut outcome = next.on_limit_write(&write, decision, now);
-        if outcome.is_accepted() {
-            let data = limit_data(&next, self.direction, now);
-            if engine.accept_write_with(token, data, now).is_ok() {
-                self.system = next;
-            } else {
-                outcome = self.system.on_unstored_limit_write(now);
+        let mut next = self.systems.clone();
+        let mut decided: Vec<(Direction, Option<LimitWrite>, WriteOutcome)> = Vec::new();
+        for (direction, system) in next.iter_mut() {
+            if !addressed.contains(&direction) {
+                continue;
             }
-        } else {
-            self.system = next;
-            engine.reject_write(token, outcome.error_number(), now);
+            let write = resolved
+                .as_ref()
+                .and_then(|data| read_limit_write(data, limit_id(direction), direction));
+            let outcome = match &write {
+                Some(write) => system.on_limit_write(write, decide(direction, write), now),
+                // It named this limit and carried a value that cannot be represented:
+                // a refused limit write, which moves the machine ([LPC/LPP-902],
+                // [LPC/LPP-918]).
+                None => system.on_unreadable_limit_write(now),
+            };
+            decided.push((direction, write, outcome));
         }
-        self.log(request, write, outcome, peer, now);
-        CsEvent::LimitDecided {
-            request,
-            write,
-            outcome,
+
+        let refused = decided.iter().any(|(.., outcome)| !outcome.is_accepted());
+        let stored = !refused
+            && engine
+                .accept_write_with(token, limit_data(&next, now), now)
+                .is_ok();
+        if refused {
+            engine.reject_write(token, crate::spine::ErrorNumber::CommandRejected, now);
         }
+        for (direction, _, outcome) in &mut decided {
+            if stored || !outcome.is_accepted() {
+                // As decided: the applied limit, or the refusal's transition.
+                *self.systems.slot(*direction) = next.slot(*direction).take();
+            } else if let Some(system) = self.systems.slot(*direction) {
+                *outcome = if refused {
+                    system.on_withheld_limit_write(now)
+                } else {
+                    system.on_unstored_limit_write(now)
+                };
+            }
+        }
+        decided
+            .into_iter()
+            .map(|(direction, write, outcome)| {
+                self.record(
+                    Some(direction),
+                    request.request,
+                    write,
+                    outcome,
+                    peer.clone(),
+                    now,
+                )
+            })
+            .collect()
     }
 
-    /// Files the §14a record of a limit and its answer.
-    fn log(
+    /// Files the §14a record of a limit and its answer, and reports it.
+    fn record(
         &mut self,
+        direction: Option<Direction>,
         request: crate::model::MsgCounter,
-        write: LimitWrite,
+        write: Option<LimitWrite>,
         outcome: WriteOutcome,
         peer: Option<crate::model::AddressDevice>,
         now: Duration,
-    ) {
-        let mut record = crate::usecases::limitation::LimitRecord::new(
-            now,
-            self.direction,
-            request,
-            write,
-            outcome,
-        );
+    ) -> CsEvent {
+        let mut record = LimitRecord::unreadable(now, direction, request, outcome);
+        record.write = write;
         record.peer = peer;
         self.audit.record(record);
+        match (direction, write) {
+            (Some(direction), Some(write)) => CsEvent::LimitDecided {
+                direction,
+                request,
+                write,
+                outcome,
+            },
+            _ => CsEvent::LimitUnreadable {
+                direction,
+                request,
+                outcome,
+            },
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Decides a write on the failsafe values, and answers it once: all of it is applied, or
+    /// none ([LPC/LPP-003/2]).
     fn decide_failsafe(
         &mut self,
         engine: &mut Engine,
-        token: WriteToken,
-        request: crate::model::MsgCounter,
-        data: &CmdData,
-        resolved: &CmdData,
+        write: &crate::spine::WriteRequest,
         now: Duration,
     ) -> CsEvent {
-        let (
-            CmdData::DeviceConfigurationKeyValueListData(written),
-            CmdData::DeviceConfigurationKeyValueListData(effective),
-        ) = (data, resolved)
-        else {
-            engine.reject_write(token, ErrorNumber::CommandRejected, now);
-            return CsEvent::FailsafeDecided {
-                request,
-                outcome: WriteOutcome::Rejected(super::state::NackReason::SequenceIncomplete),
-            };
-        };
-
-        // Only the keys this write addresses are decided on — `resolved` also carries the
-        // keys already stored, and re-applying those would replay a value the peer never
-        // sent. Their *values*, though, come from `resolved`: a partial write may carry a
-        // `scaledNumber` with a bare `number`, whose scale lives in the stored value.
-        let mut outcome = WriteOutcome::Accepted;
-        for key in written
-            .device_configuration_key_value_data
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.key_id)
-        {
-            let value = effective
-                .device_configuration_key_value_data
-                .iter()
-                .flatten()
-                .find(|entry| entry.key_id == Some(key))
-                .and_then(|entry| entry.value.as_ref());
-            // **Both fallbacks are chosen to fail the validator that follows**, and that
-            // is what makes an absent or unreadable value a NACK rather than a silent
-            // acceptance. `-1.0` is refused by [LPC/LPP-021] — "a power below zero is not
-            // one" — and `Duration::ZERO` sits outside the two-to-twenty-four hours
-            // [LPC/LPP-022] permits. Replacing either with the "obvious" neutral default
-            // would turn a broken write into an applied one, which is the failsafe pair
-            // this system falls back on when the grid operator goes quiet.
-            let result = match key {
-                FAILSAFE_LIMIT_KEY => {
-                    let watts = value
-                        .and_then(|v| v.scaled_number)
-                        .unwrap_or(ScaledNumber::whole(-1));
-                    self.system.on_failsafe_limit_write(watts, now)
-                }
-                FAILSAFE_DURATION_KEY => {
-                    let duration = value
-                        .and_then(|v| v.duration.as_deref())
-                        .and_then(crate::model::parse_iso8601_duration)
-                        .unwrap_or_default();
-                    self.system.on_failsafe_duration_write(duration, now)
-                }
-                _ => continue,
-            };
-            if !result.is_accepted() {
-                outcome = result;
-            }
-        }
-
+        let token = write.token;
+        let resolved = engine.resolve_pending_write(token, failsafe_values(&self.systems));
+        let mut next = self.systems.clone();
+        let mut outcome = apply_failsafe(&mut next, &write.data, resolved.as_ref(), now);
         if outcome.is_accepted() {
-            if engine.accept_write(token, now).is_err() {
-                outcome = WriteOutcome::Rejected(super::state::NackReason::NotStored);
+            match engine.accept_write_with(token, failsafe_values(&next), now) {
+                Ok(()) => self.systems = next,
+                Err(_) => outcome = WriteOutcome::Rejected(NackReason::NotStored),
             }
-            // The peer reads back what was applied, not what it asked for.
-            self.publish(engine, now);
         } else {
             engine.reject_write(token, outcome.error_number(), now);
+            // [LPC/LPP-022/5]: a duration above the device's maximum is refused, and the
+            // maximum is what applies afterwards. The one thing a refusal changes.
+            if outcome == WriteOutcome::Rejected(NackReason::DurationOutOfRange) {
+                for (direction, system) in self.systems.iter_mut() {
+                    if let Some(decided) = next.get(direction) {
+                        system.set_failsafe_duration(decided.config().failsafe_duration);
+                    }
+                }
+            }
         }
-        CsEvent::FailsafeDecided { request, outcome }
+        CsEvent::FailsafeDecided {
+            request: write.request,
+            outcome,
+        }
     }
 }
 
+/// Applies a failsafe write to `systems`, which are discarded unless all of it is accepted.
+///
+/// `written` says which keys the write addresses; `resolved` what they become, since a
+/// partial write may carry a bare `number` whose scale is in the stored value.
+fn apply_failsafe(
+    systems: &mut Systems,
+    written: &CmdData,
+    resolved: Option<&CmdData>,
+    now: Duration,
+) -> WriteOutcome {
+    let (
+        CmdData::DeviceConfigurationKeyValueListData(written),
+        Some(CmdData::DeviceConfigurationKeyValueListData(resolved)),
+    ) = (written, resolved)
+    else {
+        return WriteOutcome::Rejected(NackReason::UnknownDataPoint);
+    };
+    let entries = |list: &DeviceConfigurationKeyValueListData| {
+        list.device_configuration_key_value_data
+            .clone()
+            .unwrap_or_default()
+    };
+    let (written, resolved) = (entries(written), entries(resolved));
+    if written.is_empty() {
+        return WriteOutcome::Rejected(NackReason::UnknownDataPoint);
+    }
+
+    // The limits first. A duration can be refused and still take effect, so it is reached
+    // only by a write that is otherwise acceptable.
+    let mut duration = None;
+    for key in written.iter().map(|entry| entry.key_id) {
+        let value = resolved
+            .iter()
+            .find(|entry| entry.key_id == key)
+            .and_then(|entry| entry.value.as_ref());
+        if key == Some(FAILSAFE_DURATION_KEY) {
+            duration = Some(
+                value
+                    .and_then(|value| value.duration.as_deref())
+                    .and_then(crate::model::parse_iso8601_duration),
+            );
+            continue;
+        }
+        let system = systems
+            .iter_mut()
+            .find(|(direction, _)| key == Some(failsafe_limit_key_id(*direction)));
+        let outcome = match (system, value.and_then(|value| value.scaled_number)) {
+            (None, _) => WriteOutcome::Rejected(NackReason::UnknownDataPoint),
+            (Some(_), None) => WriteOutcome::Rejected(NackReason::Unreadable),
+            (Some((_, system)), Some(watts)) => system.on_failsafe_limit_write(watts, now),
+        };
+        if !outcome.is_accepted() {
+            return outcome;
+        }
+    }
+
+    let duration = match duration {
+        None => return WriteOutcome::Accepted,
+        Some(None) => return WriteOutcome::Rejected(NackReason::Unreadable),
+        Some(Some(duration)) => duration,
+    };
+    // Implementation guide §2.9: one data point, writable while either use case permits it.
+    let gates: Vec<_> = systems
+        .iter()
+        .map(|(_, system)| system.check_secondary_write())
+        .collect();
+    if let [Some(closed), ..] = gates[..]
+        && gates.iter().all(Option::is_some)
+    {
+        return closed;
+    }
+    systems
+        .iter_mut()
+        .map(|(_, system)| system.set_failsafe_duration(duration))
+        .fold(WriteOutcome::Accepted, |_, outcome| outcome)
+}
+
 impl crate::usecases::signals::Signals for ControllableSystemActor {
-    /// The state machine's signals, plus what only the actor knows.
+    /// Each state machine's signals, plus what only the actor knows.
     ///
     /// `…:guard` is the Energy Guard entity that holds both bindings (implementation
     /// guide §3.8) — the answer to "which of these energy managers is in charge?", which
     /// a laboratory driving a device with two of them has to be able to see.
     fn signals(&self, _: ()) -> crate::usecases::signals::SignalSet {
-        use crate::usecases::signals::{Signal, SignalValue};
+        use crate::usecases::signals::{Signal, SignalSet, SignalValue};
         use alloc::borrow::Cow;
         use alloc::format;
 
-        let prefix = self.direction.signal_prefix();
-        self.system
-            .signals(self.direction)
-            .with(Signal::new(
-                Cow::Owned(format!("{prefix}:guard")),
-                match self.guard.as_ref() {
-                    Some(guard) => SignalValue::Text(Cow::Owned(format!(
-                        "{} entity {:?} feature {}",
-                        guard
-                            .device
-                            .as_ref()
-                            .map(|device| device.as_str())
-                            .unwrap_or("(local)"),
-                        guard.entity.as_deref().unwrap_or(&[]),
-                        guard.feature.map_or(0, |f| f.0),
-                    ))),
-                    None => SignalValue::Absent,
-                },
-            ))
-            .with(Signal::new(
-                Cow::Owned(format!("{prefix}:auditRecords")),
-                SignalValue::Number(self.audit.len() as f64),
-            ))
+        let guard = match self.guard.as_ref() {
+            Some(guard) => SignalValue::Text(Cow::Owned(format!(
+                "{} entity {:?} feature {}",
+                guard
+                    .device
+                    .as_ref()
+                    .map(|device| device.as_str())
+                    .unwrap_or("(local)"),
+                guard.entity.as_deref().unwrap_or(&[]),
+                guard.feature.map_or(0, |f| f.0),
+            ))),
+            None => SignalValue::Absent,
+        };
+        let mut signals = SignalSet::new();
+        for (direction, system) in self.systems.iter() {
+            let prefix = direction.signal_prefix();
+            let records = self
+                .audit
+                .records()
+                .filter(|record| record.direction == Some(direction))
+                .count();
+            for signal in system.signals(direction).iter() {
+                signals = signals.with(signal.clone());
+            }
+            signals = signals
+                .with(Signal::new(
+                    Cow::Owned(format!("{prefix}:guard")),
+                    guard.clone(),
+                ))
+                .with(Signal::new(
+                    Cow::Owned(format!("{prefix}:auditRecords")),
+                    SignalValue::Number(records as f64),
+                ));
+        }
+        signals
     }
 }

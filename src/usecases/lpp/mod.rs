@@ -23,7 +23,7 @@
 //! let system = ControllableSystem::new(
 //!     CsConfig::new(0.0, Duration::from_secs(2 * 3_600)).with_nominal_max(10_000.0),
 //!     Duration::ZERO,
-//! );
+//! ).unwrap();
 //! assert_eq!(lpp::DIRECTION.failsafe_limit_key().as_str(), "failsafeProductionActivePowerLimit");
 //! # let _ = system;
 //! ```

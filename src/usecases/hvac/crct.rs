@@ -131,7 +131,7 @@ pub fn hvac_feature(address: u32) -> LocalFeature {
 
 /// The setpoint's description (Table 7), without the measurement link.
 pub fn setpoint_description(unit: UnitOfMeasurement) -> CmdData {
-    setpoint::description(SETPOINT_ID, TEMPERATURE_SCOPE, unit, None)
+    setpoint::descriptions(&[(SETPOINT_ID, TEMPERATURE_SCOPE, unit, None)])
 }
 
 /// The same, for a room that also serves [`mrt`](super::mrt).
@@ -142,17 +142,17 @@ pub fn setpoint_description_measuring(
     unit: UnitOfMeasurement,
     measurement: crate::model::MeasurementId,
 ) -> CmdData {
-    setpoint::description(SETPOINT_ID, TEMPERATURE_SCOPE, unit, Some(measurement))
+    setpoint::descriptions(&[(SETPOINT_ID, TEMPERATURE_SCOPE, unit, Some(measurement))])
 }
 
 /// What the room will accept (Table 8).
 pub fn setpoint_constraints(min: f64, max: f64, step: Option<f64>) -> CmdData {
-    setpoint::constraints(SETPOINT_ID, min, max, step)
+    setpoint::constraints_of(&[(SETPOINT_ID, min, max, step)])
 }
 
 /// The current setpoint (Table 9), in the unit the description named.
 pub fn setpoint_value(degrees: f64) -> CmdData {
-    setpoint::value(SETPOINT_ID, degrees)
+    setpoint::values(&[(SETPOINT_ID, degrees)])
 }
 
 /// Which setpoints each operation mode of the cooling function uses (Table 10).
@@ -162,7 +162,7 @@ pub fn setpoint_value(degrees: f64) -> CmdData {
 pub fn system_function_relations(
     relations: &[(HvacOperationModeId, HvacOperationModeType, Vec<SetpointId>)],
 ) -> Option<CmdData> {
-    setpoint::relations(SYSTEM_FUNCTION_ID, relations)
+    setpoint::relations_of(&[(SYSTEM_FUNCTION_ID, relations)])
 }
 
 /// Reads a `setpointListData` write as a temperature.

@@ -732,8 +732,6 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(SmartEnergyManagementPsPriceDataPrice => SmartEnergyManagementPsPriceDataSelectors {  } unsupported { price: "price" });
-
 crate::eebus_struct! {
     /// `SmartEnergyManagementPsPriceDataType`.
     pub struct SmartEnergyManagementPsPriceData {

@@ -21,7 +21,7 @@ use eebus::spine::{
 use eebus::usecases::descriptor::UseCaseDescriptor;
 use eebus::usecases::limitation::{
     self, ControllableSystem, ControllableSystemActor, CsConfig, CsFeatures, Direction,
-    EffectiveLimit, LimitationState,
+    EffectiveLimit, LimitationState, Systems,
 };
 use eebus::usecases::{lpc, lpp};
 
@@ -35,6 +35,14 @@ struct Link {
 }
 
 impl Link {
+    fn direction(&self) -> Direction {
+        self.actor.directions().next().expect("one direction")
+    }
+
+    fn system(&self) -> &ControllableSystem {
+        self.actor.system(self.direction()).expect("one direction")
+    }
+
     /// A control box and a heat pump, running LPC.
     fn new() -> Self {
         Self::build(
@@ -79,21 +87,23 @@ impl Link {
         let mut pump = Engine::new(pump_device);
         pump.add_use_case([1], 1, controllable_system);
 
-        let actor = ControllableSystemActor::builder(
+        let actor = ControllableSystemActor::builder(CsFeatures {
+            load_control,
+            device_configuration: configuration,
+            device_diagnosis: diagnosis,
+            device_diagnosis_client: diagnosis_client,
+        })
+        .serving(
+            direction,
             ControllableSystem::new(
                 CsConfig::new(FAILSAFE_WATTS, Duration::from_secs(2 * 3_600))
                     .with_nominal_max(11_000.0),
                 Duration::ZERO,
-            ),
-            direction,
-            CsFeatures {
-                load_control,
-                device_configuration: configuration,
-                device_diagnosis: diagnosis,
-                device_diagnosis_client: diagnosis_client,
-            },
+            )
+            .unwrap(),
         )
-        .install(&mut pump, Duration::ZERO);
+        .install(&mut pump, Duration::ZERO)
+        .unwrap();
 
         let mut guard_device = LocalDevice::new(
             "i:12345",
@@ -143,10 +153,10 @@ impl Link {
             // acknowledgement the control box is expecting.
             let events: Vec<SpineEvent> = core::iter::from_fn(|| self.pump.poll_event()).collect();
             for event in &events {
-                if self
+                if !self
                     .actor
                     .handle_event(&mut self.pump, event, self.now)
-                    .is_some()
+                    .is_empty()
                 {
                     moved = true;
                 }
@@ -204,7 +214,10 @@ impl Link {
 
     /// The Energy Guard's heartbeat, which is what keeps the failsafe at bay.
     fn heartbeat(&mut self) {
-        self.actor.system_mut().on_heartbeat(self.now);
+        self.actor
+            .system_mut(self.direction())
+            .unwrap()
+            .on_heartbeat(self.now);
     }
 
     /// A limit write from the control box.
@@ -213,7 +226,7 @@ impl Link {
         let server = self.pump_feature(1);
         let data = CmdData::LoadControlLimitListData(eebus::model::LoadControlLimitListData {
             load_control_limit_data: Some(vec![eebus::model::LoadControlLimitData {
-                limit_id: Some(limitation::LIMIT_ID),
+                limit_id: Some(limitation::limit_id(self.direction())),
                 is_limit_active: Some(active),
                 value: ScaledNumber::from_f64(watts, 0),
                 ..Default::default()
@@ -226,7 +239,10 @@ impl Link {
 
     fn advance(&mut self, by: Duration) {
         self.now += by;
-        self.actor.system_mut().handle_timeout(self.now);
+        self.actor
+            .system_mut(self.direction())
+            .unwrap()
+            .handle_timeout(self.now);
         self.guard.handle_timeout(self.now);
         self.pump.handle_timeout(self.now);
     }
@@ -239,14 +255,14 @@ fn round_trip(datagram: &eebus::model::Datagram) -> eebus::model::Datagram {
     decoded
 }
 
-/// The whole of scenario 1: commission, heartbeat, limit, acknowledgement.
+/// The whole of scenario 1: commission, heartbeat, limit, acknowledgement. [LPC-002]
 #[test]
 fn a_limit_reaches_the_heat_pump_and_is_acknowledged() {
     let mut link = Link::new();
     link.commission();
 
     assert_eq!(
-        link.actor.system().effective_limit(),
+        link.system().effective_limit(),
         EffectiveLimit::failsafe(FAILSAFE_WATTS),
         "[LPC-901]: a fresh system runs on the failsafe value"
     );
@@ -255,9 +271,9 @@ fn a_limit_reaches_the_heat_pump_and_is_acknowledged() {
     let result = link.write_limit(3_000.0, true).expect("an acknowledgement");
 
     assert_eq!(result, ErrorNumber::None, "ACK, [LPC-002/1]");
-    assert_eq!(link.actor.system().state(), LimitationState::Limited);
+    assert_eq!(link.system().state(), LimitationState::Limited);
     assert_eq!(
-        link.actor.system().effective_limit(),
+        link.system().effective_limit(),
         EffectiveLimit::active(3_000.0)
     );
 
@@ -279,7 +295,7 @@ fn a_limit_reaches_the_heat_pump_and_is_acknowledged() {
 }
 
 /// LPC implementation guide §2.14: a limit that arrives without a recent heartbeat is
-/// refused, and the answer the control box gets is a NACK.
+/// refused, and the answer the control box gets is a NACK ([LPC-003]).
 #[test]
 fn ig_2_14_a_limit_without_a_heartbeat_is_refused_over_the_wire() {
     let mut link = Link::new();
@@ -289,9 +305,9 @@ fn ig_2_14_a_limit_without_a_heartbeat_is_refused_over_the_wire() {
     let result = link.write_limit(3_000.0, true).expect("an acknowledgement");
 
     assert_eq!(result, ErrorNumber::CommandRejected, "NACK, [LPC-003/1]");
-    assert_eq!(link.actor.system().state(), LimitationState::Init);
+    assert_eq!(link.system().state(), LimitationState::Init);
     assert_eq!(
-        link.actor.system().effective_limit(),
+        link.system().effective_limit(),
         EffectiveLimit::failsafe(FAILSAFE_WATTS),
         "the failsafe still applies"
     );
@@ -329,7 +345,7 @@ fn ig_2_15_the_failsafe_values_can_be_written_over_the_wire() {
         eebus::model::DeviceConfigurationKeyValueListData {
             device_configuration_key_value_data: Some(vec![
                 eebus::model::DeviceConfigurationKeyValueData {
-                    key_id: Some(limitation::FAILSAFE_LIMIT_KEY),
+                    key_id: Some(limitation::failsafe_limit_key_id(lpc::DIRECTION)),
                     value: Some(eebus::model::DeviceConfigurationKeyValueValue {
                         scaled_number: ScaledNumber::from_f64(2_000.0, 0),
                         ..Default::default()
@@ -343,7 +359,7 @@ fn ig_2_15_the_failsafe_values_can_be_written_over_the_wire() {
     link.pump_messages();
 
     assert_eq!(link.last_result(), Some(ErrorNumber::None));
-    assert_eq!(link.actor.system().config().failsafe_watts(), 2_000.0);
+    assert_eq!(link.system().config().failsafe_watts(), 2_000.0);
 
     // The new value is what a peer reading the configuration now sees.
     let published = link
@@ -361,7 +377,7 @@ fn ig_2_15_the_failsafe_values_can_be_written_over_the_wire() {
         .as_ref()
         .unwrap()
         .iter()
-        .find(|e| e.key_id == Some(limitation::FAILSAFE_LIMIT_KEY))
+        .find(|e| e.key_id == Some(limitation::failsafe_limit_key_id(lpc::DIRECTION)))
         .unwrap();
     assert_eq!(
         entry
@@ -385,18 +401,18 @@ fn ig_2_17_silence_reaches_the_failsafe_and_holds() {
     link.commission();
     link.heartbeat();
     link.write_limit(3_000.0, true).unwrap();
-    assert_eq!(link.actor.system().state(), LimitationState::Limited);
+    assert_eq!(link.system().state(), LimitationState::Limited);
 
     link.advance(Duration::from_secs(120));
-    assert_eq!(link.actor.system().state(), LimitationState::FailsafeState);
+    assert_eq!(link.system().state(), LimitationState::FailsafeState);
     assert_eq!(
-        link.actor.system().effective_limit(),
+        link.system().effective_limit(),
         EffectiveLimit::failsafe(FAILSAFE_WATTS)
     );
 
     // Two minutes on — the point at which `init` would have gone unlimited.
     link.advance(Duration::from_secs(120));
-    assert_eq!(link.actor.system().state(), LimitationState::FailsafeState);
+    assert_eq!(link.system().state(), LimitationState::FailsafeState);
 }
 
 /// The heartbeat the heat pump sends reaches the control box, which subscribed to it.
@@ -492,9 +508,9 @@ fn a_production_limit_reaches_the_inverter_and_is_acknowledged() {
         .expect("an acknowledgement");
 
     assert_eq!(result, ErrorNumber::None, "ACK, [LPP-002/1]");
-    assert_eq!(link.actor.system().state(), LimitationState::Limited);
+    assert_eq!(link.system().state(), LimitationState::Limited);
     assert_eq!(
-        link.actor.system().effective_limit(),
+        link.system().effective_limit(),
         EffectiveLimit::active(1_500.0)
     );
 }
@@ -511,7 +527,7 @@ fn opposite_wire_sign_is_refused_in_both_directions() {
             Some(ErrorNumber::CommandRejected)
         );
         assert_eq!(
-            link.actor.system().effective_limit(),
+            link.system().effective_limit(),
             EffectiveLimit::active(4_000.0)
         );
     }
@@ -625,14 +641,14 @@ fn ig_3_3_a_partial_limit_write_that_omits_is_limit_active_stays_active() {
 
     // A limit is in force at 3 kW.
     assert_eq!(link.write_limit(3_000.0, true), Some(ErrorNumber::None));
-    assert_eq!(link.actor.system().state(), LimitationState::Limited);
+    assert_eq!(link.system().state(), LimitationState::Limited);
 
     // The grid tightens it to 2 kW, sending only what changed.
     let client = link.guard_client();
     let server = link.pump_feature(1);
     let data = CmdData::LoadControlLimitListData(eebus::model::LoadControlLimitListData {
         load_control_limit_data: Some(vec![eebus::model::LoadControlLimitData {
-            limit_id: Some(limitation::LIMIT_ID),
+            limit_id: Some(limitation::limit_id(lpc::DIRECTION)),
             is_limit_active: None, // omitted: unchanged
             value: ScaledNumber::from_f64(2_000.0, 0),
             ..Default::default()
@@ -643,12 +659,12 @@ fn ig_3_3_a_partial_limit_write_that_omits_is_limit_active_stays_active() {
 
     assert_eq!(link.last_result(), Some(ErrorNumber::None));
     assert_eq!(
-        link.actor.system().state(),
+        link.system().state(),
         LimitationState::Limited,
         "an omitted `isLimitActive` is unchanged, not a deactivation"
     );
     assert_eq!(
-        link.actor.system().effective_limit(),
+        link.system().effective_limit(),
         EffectiveLimit::active(2_000.0),
         "and the new value is the one in force"
     );
@@ -701,7 +717,7 @@ fn ig_3_1_a_limit_write_without_its_identifier_is_refused() {
         "no phantom entry was appended"
     );
     assert_eq!(
-        link.actor.system().state(),
+        link.system().state(),
         LimitationState::Limited,
         "and the limit that was in force is untouched"
     );
@@ -728,7 +744,7 @@ fn partial_production_updates_keep_the_previous_deadline() {
             &server,
             &client,
             limit(LoadControlLimitData {
-                limit_id: Some(limitation::LIMIT_ID),
+                limit_id: Some(limitation::limit_id(lpp::DIRECTION)),
                 is_limit_active: Some(!active_after_update),
                 value: Some(ScaledNumber::new(-40005, -1)),
                 time_period: Some(TimePeriod {
@@ -750,7 +766,7 @@ fn partial_production_updates_keep_the_previous_deadline() {
             &server,
             &client,
             limit(LoadControlLimitData {
-                limit_id: Some(limitation::LIMIT_ID),
+                limit_id: Some(limitation::limit_id(lpp::DIRECTION)),
                 value: Some(ScaledNumber::new(-37505, -1)),
                 ..Default::default()
             }),
@@ -761,7 +777,7 @@ fn partial_production_updates_keep_the_previous_deadline() {
             &server,
             &client,
             limit(LoadControlLimitData {
-                limit_id: Some(limitation::LIMIT_ID),
+                limit_id: Some(limitation::limit_id(lpp::DIRECTION)),
                 is_limit_active: Some(active_after_update),
                 ..Default::default()
             }),
@@ -778,7 +794,8 @@ fn partial_production_updates_keep_the_previous_deadline() {
                 .unwrap()
                 .data(&Function::LoadControlLimitListData)
                 .unwrap();
-            limitation::read_limit_write(data, limitation::LIMIT_ID, lpp::DIRECTION).unwrap()
+            limitation::read_limit_write(data, limitation::limit_id(lpp::DIRECTION), lpp::DIRECTION)
+                .unwrap()
         };
         let stored = published(&link);
         assert_eq!(stored.duration, Some(Duration::from_secs(15)));
@@ -807,13 +824,17 @@ fn stale_limit_and_failsafe_requests_never_reach_the_application() {
         let changed = limitation::ControllableSystem::new(
             CsConfig::new(2_000.0, Duration::from_secs(7_200)),
             link.now,
-        );
+        )
+        .unwrap();
         for (feature, data) in [
             (
                 1,
-                limitation::limit_data(&changed, lpp::DIRECTION, link.now),
+                limitation::limit_data(&Systems::one(lpp::DIRECTION, changed.clone()), link.now),
             ),
-            (2, limitation::failsafe_values(&changed)),
+            (
+                2,
+                limitation::failsafe_values(&Systems::one(lpp::DIRECTION, changed.clone())),
+            ),
         ] {
             link.guard
                 .write(&link.pump_feature(feature), &client, data, true, link.now);
@@ -833,20 +854,17 @@ fn stale_limit_and_failsafe_requests_never_reach_the_application() {
         for event in &events {
             assert!(
                 link.actor
-                    .handle_event_with(&mut link.pump, event, link.now, |_| panic!(
+                    .handle_event_with(&mut link.pump, event, link.now, |_, _| panic!(
                         "abandoned write reached policy"
                     ))
-                    .is_none()
+                    .is_empty()
             );
         }
         assert_eq!(link.actor.audit().len(), audit_count);
         assert_eq!(
-            link.actor.system().effective_limit(),
+            link.system().effective_limit(),
             EffectiveLimit::active(4_000.0)
         );
-        assert_eq!(
-            link.actor.system().config().failsafe_watts(),
-            FAILSAFE_WATTS
-        );
+        assert_eq!(link.system().config().failsafe_watts(), FAILSAFE_WATTS);
     }
 }

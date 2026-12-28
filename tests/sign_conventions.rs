@@ -15,7 +15,7 @@ use eebus::model::{
 };
 use eebus::usecases::cob::{self, SetpointWrite};
 use eebus::usecases::limitation::{
-    self, ControllableSystem, CsConfig, LimitWrite, LocalDecision, NominalMax,
+    self, ControllableSystem, CsConfig, LimitWrite, LocalDecision, NominalMax, Systems,
 };
 use eebus::usecases::monitoring::{Measurand, MonitoredUnit, Quantity};
 use eebus::usecases::{lpc, lpp, mob, mps};
@@ -27,7 +27,8 @@ fn active_limit_on_the_wire(direction: limitation::Direction) -> ScaledNumber {
     let mut cs = ControllableSystem::new(
         CsConfig::new(1_000.0, Duration::from_secs(2 * 3_600)).with_nominal_max(10_000.0),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     cs.on_heartbeat(Duration::from_secs(1));
     assert!(
         cs.on_limit_write(&LimitWrite::active(4_000.0), LocalDecision::Apply, NOW)
@@ -35,7 +36,7 @@ fn active_limit_on_the_wire(direction: limitation::Direction) -> ScaledNumber {
     );
     let CmdData::LoadControlLimitListData(LoadControlLimitListData {
         load_control_limit_data: Some(entries),
-    }) = limitation::limit_data(&cs, direction, NOW)
+    }) = limitation::limit_data(&Systems::one(direction, cs), NOW)
     else {
         panic!("a limit list");
     };
@@ -64,13 +65,16 @@ fn failsafe_and_nominal_max_are_positive_in_both_directions() {
     let cs = ControllableSystem::new(
         CsConfig::new(1_000.0, Duration::from_secs(2 * 3_600)).with_nominal_max(10_000.0),
         Duration::ZERO,
-    );
+    )
+    .unwrap();
     for direction in [lpc::DIRECTION, lpp::DIRECTION] {
+        let systems = Systems::one(direction, cs.clone());
         assert_eq!(
-            limitation::read_constraints(&limitation::constraints(&cs, direction), direction),
+            limitation::read_constraints(&limitation::constraints(&systems), direction),
             Some(NominalMax::Device(ScaledNumber::whole(10_000))),
         );
-        let CmdData::DeviceConfigurationKeyValueListData(list) = limitation::failsafe_values(&cs)
+        let CmdData::DeviceConfigurationKeyValueListData(list) =
+            limitation::failsafe_values(&systems)
         else {
             panic!("failsafe values");
         };
@@ -91,7 +95,7 @@ fn failsafe_and_nominal_max_are_positive_in_both_directions() {
 fn a_cob_setpoint_goes_on_the_wire_with_its_passive_sign() {
     for (watts, wire) in [(3_000.0, 3_000), (-3_000.0, -3_000)] {
         let CmdData::SetpointListData(list) =
-            cob::setpoint_write_data(&SetpointWrite::active(watts), cob::SETPOINT_ID)
+            cob::setpoint_write_data(&SetpointWrite::active(watts), cob::POWER_SETPOINT_ID)
         else {
             panic!("a setpoint list");
         };

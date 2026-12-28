@@ -1,8 +1,9 @@
 +++
 title = "Security model"
-description = "How eebus establishes trust: self-signed certificates identified by Subject Key Identifier, TLS 1.2 with mutual authentication, certificate rotation, and the threat model."
+description = "How eebus establishes trust: self-signed certificates identified by SKI, mutual TLS 1.2, PIN and pairing, certificate rotation, and the threat model."
 weight = 130
 [extra]
+seo_title = "EEBUS security: SKI trust, TLS 1.2 and certificate rotation"
 group = "Deployment"
 +++
 
@@ -35,8 +36,8 @@ TrustLevel::AUTO_ACCEPT.permits_pin_transmission();     // false — it is only 
 ```
 
 A node that auto-accepts needs a second factor, so sending the PIN to a peer admitted by
-auto-accept alone would give it to whoever answered the socket. `send_pin_if_permitted`
-refuses and raises `Event::PinWithheld`.
+auto-accept alone would give it to whoever answered the socket. `Handshake::send_pin`
+holds it back and raises `Event::PinWithheld`.
 
 Categories do not add up: a key verified by auto-accept *and* by a user is at 32, not 40 —
 "only the mechanism which offers the highest trust level in this category SHALL be accounted
@@ -46,7 +47,7 @@ necessary user trust".
 Proving the PIN earns a second factor. §12.5 lets only the first peer since a factory
 default reach 32, which permits it to act as a commissioning tool, and caps every later one
 at 16. `TrustStore::award_pin_trust` applies it, since only the store outlives the
-connection; `Node::eebus_reset` re-opens it.
+connection; `Node::eebus_reset` re-opens it, and forgetting one peer does not.
 
 §12.3.2 invites a layer above SHIP to use these numbers — for example a §14a box deciding
 whether a peer may set a grid limit.
@@ -57,8 +58,12 @@ whether a peer may set a grid limit.
 * **Mutual authentication** always: both sides present certificates.
 * **Session resumption is off.** §9.6 makes it a SHOULD, but a resumed session skips the
   certificate exchange, and the certificate is what identifies a SHIP peer.
-* The cipher suites are those §9.1 mandates; a peer offering only CBC suites will not
-  connect.
+* **AES-GCM first.** §9.1 makes `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256` mandatory, and
+  some peers offer nothing else. `rustls` has no CBC suite, so the crate brings its own; it
+  is chosen only when the peer offers no AEAD suite, whatever order the peer lists them in.
+  CBC in TLS 1.2 is MAC-then-encrypt, the construction behind Lucky Thirteen: padding and
+  MAC are checked in time that depends on the record's public length alone, and every
+  failure is the same `bad_record_mac` alert.
 
 ## The cryptography provider is the consumer's choice
 
@@ -76,7 +81,7 @@ cargo add eebus --no-default-features --features std,runtime,aws-lc-rs
 ```
 
 The crate never reads the process default. It builds its provider explicitly, with exactly
-the three cipher suites and the one key-exchange group §9 permits — dropping the
+the cipher suites above and the one key-exchange group §9 permits — dropping the
 post-quantum hybrids `aws-lc-rs` offers by default — so a consumer's own installed default
 is untouched. `eebus::tls::CRYPTO_PROVIDER` names the backend a running binary got.
 
@@ -84,7 +89,12 @@ is untouched. `eebus::tls::CRYPTO_PROVIDER` names the backend a running binary g
 
 SHIP §12.2.2 says two things about the trust list. Persisting it is "STRONGLY
 RECOMMENDED": `TrustStore::to_json` and `from_json` save and load it, and `TrustedPeer`
-carries the name and SHIP ID that tell entries apart.
+carries the name and SHIP ID that tell entries apart. The store also changes without a user:
+a peer renews its key, or guesses a PIN. `TrustStore::watch` is the signal to save it.
+
+One record is one device, with every SKI it is trusted under. `TrustStore::forget` takes any of
+them and removes the device: a handshake still running with it is aborted, and an open
+connection stays until `Hub::close` ends it.
 
 Deleting all of it is a SHALL: *"at least the SHIP node SHALL offer a possibility to delete
 all stored foreign public keys (e.g. via factory reset)."* That is `Node::eebus_reset`, which
@@ -119,6 +129,20 @@ Replacing a certificate changes the node's name, so SHIP §12.1.3 defines a proc
 new material is announced with an `updateCounter`, the peer records it, and the relationship
 survives. The crate implements it end to end, and the `Hub` follows updates itself.
 
+```rust
+let mut keys = OwnKeys::new(hub.node().ski());   // stored with the identity
+keys.begin_update(successor.ski)?;
+hub.announce_key_material(&keys);                // connected peers now, the others later
+```
+
+When the transition stage (`TRANSITION_STAGE`) is over, `keys.complete_update()` retires the
+old key, and the node restarts on the new certificate with `Node::key_material(keys)`.
+
+The new SKI joins the peer's trust record, so it is trusted at the level the peer has, and
+revoking the peer revokes both. A peer speaks for its own keys: an announcement that names
+another record's SKI is ignored whole. The hub keeps dialling the peer where it was, under
+the SKI it presents now, and reports `PeerKeysUpdated`.
+
 ## Pairing
 
 Two paths, both deliberate acts:
@@ -147,24 +171,26 @@ datagrams and bad certificates at any node.
 * **Parsing** — the framing, the codec, the QR payload, the TXT record and a whole datagram
   through the engine are each a `cargo fuzz` target, run nightly in CI.
 * **Impersonation** — requires the peer's private key. A SKI is a hash of the public key;
-  presenting the SKI without the key fails the handshake.
-* **Replay** — SPINE message counters are monotonic per source; the Pairing Service has its
-  own guard.
+  a certificate that claims another node's fails the TLS handshake as
+  `ConnectionError::CertificateRefused`.
+* **Replay** — TLS refuses a replayed record, so nothing above it has to. SPINE counters
+  are not a guard: a lower one is a restarted peer, and is processed. The Pairing Service
+  has its own guard.
 * **A stolen pairing secret** — printed, so photographable. The digest covers *both*
   certificate fingerprints, so a captured announcement cannot be re-signed for another
   certificate; the replay guard refuses it verbatim; and §4.3 means a working pairing is
   not replaceable at all. An attacker with the secret and fifteen minutes of the real unit
   being offline can pair, which is the model the specification chose.
 * **A timing oracle on a short secret** — a SHIP PIN and a pairing secret are compared in
-  constant time. The escalating penalty of SHIP §13.4.4.3.4 counts *attempts*; an equality
-  that leaked a byte at a time would turn eight hex digits into thirty-two guesses.
+  constant time. The escalating penalty of SHIP §13.4.4.3.4 counts *attempts*, in the peer's
+  trust record, where a reconnection does not clear them; a comparison that leaked where it
+  stops would let the digits be guessed one at a time.
 * **Resource exhaustion** — every table a peer can grow is bounded; see
   [below](#resource-exhaustion).
 * **A paired peer acting in another's name** — a binding or subscription call names its
-  client in the payload, and the engine accepts it only from the device SHIP authenticated
-  as the sender, so one peer cannot release another's binding or take a relation under its
-  address. Discovery is filed under the header's source, not the device the payload
-  describes. A heartbeat keeps a Controllable System out of failsafe only when it comes from
+  ends in the payload. The engine grants a relation only to the device SHIP authenticated as
+  the sender, and lets only a relation's own two partners release it. Discovery is filed
+  under the header's source, not the device the payload describes. A heartbeat keeps a Controllable System out of failsafe only when it comes from
   the Energy Guard it subscribed to.
 * **A paired peer that is compromised** — EEBUS authorises a limit by the binding and by
   nothing finer, so a compromised control box that holds the binding may write any limit.
@@ -188,7 +214,8 @@ the memory of every node that answers.
 | Constant | Bounds | At the limit |
 |---|---|---|
 | `DEFAULT_MAX_CONNECTIONS` = 16 | connections per hub, handshakes still running included; `Hub::set_max_connections` changes it | socket dropped before TLS, or `connectionClose`; `TooManyConnections` |
-| `MAX_CONNECTIONS_PER_PEER` = 2 | connections to one peer, while §12.2.3 arbitrates | as above |
+| `MAX_CONNECTIONS_PER_PEER` = 2 | connections to one peer, while §12.2.3 arbitrates, and handshakes with one | as above; a further handshake ends the oldest |
+| `HELLO_LIMIT` = 30 min | the hello phase, prolongations and announced waits included | `hello: aborted` |
 | `MAX_PENDING_TRUST` = 4 | peers waiting on an approval, one slot per SKI | `hello: aborted` at once, so it retries rather than squats |
 | `MAX_PEERS` = 32 | device addresses the engine tracks | the one that has told it least is evicted, with everything filed under it |
 | `MAX_REMOTE_FUNCTIONS` = 32 | functions remembered per peer | least recently updated is evicted |

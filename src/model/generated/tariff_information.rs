@@ -197,7 +197,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(IncentiveData => IncentiveListDataSelectors { incentive_id, value_type } unsupported { timestamp_interval: "timestampInterval" });
+crate::eebus_selectors!(IncentiveData => IncentiveListDataSelectors { incentive_id, value_type } unsupported { timestamp_interval });
 
 crate::eebus_struct! {
     /// `IncentiveListDataType`.
@@ -282,7 +282,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(TariffBoundaryRelationData => TariffBoundaryRelationListDataSelectors { tariff_id } unsupported { boundary_id: "boundaryId" });
+crate::eebus_selectors!(TariffBoundaryRelationData => TariffBoundaryRelationListDataSelectors { tariff_id } unsupported { boundary_id });
 
 crate::eebus_struct! {
     /// `TariffBoundaryRelationListDataType`.
@@ -417,7 +417,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(TariffData => TariffListDataSelectors { tariff_id } unsupported { active_tier_id: "activeTierId" });
+crate::eebus_selectors!(TariffData => TariffListDataSelectors { tariff_id } unsupported { active_tier_id });
 
 crate::eebus_struct! {
     /// `TariffListDataType`.
@@ -509,7 +509,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(TariffTierRelationData => TariffTierRelationListDataSelectors { tariff_id } unsupported { tier_id: "tierId" });
+crate::eebus_selectors!(TariffTierRelationData => TariffTierRelationListDataSelectors { tariff_id } unsupported { tier_id });
 
 crate::eebus_struct! {
     /// `TariffTierRelationListDataType`.
@@ -798,7 +798,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(TierIncentiveRelationData => TierIncentiveRelationListDataSelectors { tier_id } unsupported { incentive_id: "incentiveId" });
+crate::eebus_selectors!(TierIncentiveRelationData => TierIncentiveRelationListDataSelectors { tier_id } unsupported { incentive_id });
 
 crate::eebus_struct! {
     /// `TierIncentiveRelationListDataType`.
@@ -820,7 +820,7 @@ crate::eebus_struct! {
     }
 }
 
-crate::eebus_selectors!(TierData => TierListDataSelectors { tier_id } unsupported { active_incentive_id: "activeIncentiveId" });
+crate::eebus_selectors!(TierData => TierListDataSelectors { tier_id } unsupported { active_incentive_id });
 
 crate::eebus_struct! {
     /// `TierListDataType`.

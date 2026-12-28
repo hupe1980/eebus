@@ -400,17 +400,13 @@ fn the_trust_store_holds_what_a_user_approved() {
 
     store.trust(ski);
     assert!(store.is_trusted(&ski));
-    assert_eq!(store.all(), alloc_vec(ski));
+    assert_eq!(store.get(&ski).map(|peer| peer.ski()), Some(ski));
 
     store.forget(&ski);
     assert!(!store.is_trusted(&ski));
 
     // And a store restored from disk trusts what it held.
     assert!(TrustStore::with([ski]).is_trusted(&ski));
-}
-
-fn alloc_vec(ski: Ski) -> Vec<Ski> {
-    vec![ski]
 }
 
 /// Backing off after a failure: quick at first, then not hammering a device that is down.
@@ -886,14 +882,49 @@ async fn a_certificate_renewal_updates_the_trust_store() {
         "while the certificate in use is still trusted"
     );
     assert_eq!(
-        hub.peer_keys(&pump_ski)
-            .map(eebus::ship::PeerKeys::update_counter),
+        trust.get(&pump_ski).map(|peer| peer.keys.update_counter()),
         Some(keys.update_counter()),
         "and the counter is stored, so a restart does not ask again"
     );
 
     hub.shutdown(ConnectionCloseReason::Unspecific).await;
     server.abort();
+}
+
+/// SHIP §12.1.3.2: a certificate update begins while the node runs, and reaches a peer over
+/// the connection the current certificate secures.
+#[tokio::test]
+async fn an_update_that_begins_on_an_open_connection_reaches_the_peer() {
+    use eebus::ship::OwnKeys;
+
+    let (control_box, heat_pump) = pair();
+    let (pump_ski, successor) = (heat_pump.ski(), Ski::from_bytes([0x5A; 20]));
+    let trust = control_box.trust_store().clone();
+    let mut keys = OwnKeys::new(pump_ski);
+    let mut hub = Hub::new(heat_pump.key_material(keys.clone()), pump_engine());
+    let address = hub.listen("127.0.0.1:0").await.unwrap();
+    let mut peer = Hub::new(control_box, box_engine());
+    peer.dial(address);
+    let peer = serve(peer);
+    wait_for(&mut hub, Duration::from_secs(5), |_, event| {
+        matches!(event, HubEvent::Connected { .. }).then_some(())
+    })
+    .await;
+    assert!(!trust.is_trusted(&successor));
+
+    keys.begin_update(successor).unwrap();
+    hub.announce_key_material(&keys);
+    hub.flush().await.unwrap();
+    let mut changed = trust.watch();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !trust.is_trusted(&successor) {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the peer trusts the successor");
+    assert!(trust.is_trusted(&pump_ski), "and still the one in use");
+    peer.abort();
 }
 
 /// Two peers cannot hold the same SPINE device address on one hub.
@@ -1018,25 +1049,26 @@ async fn a_limit_arrives_over_a_socket_and_is_accepted() {
 
     let mut engine = Engine::new(device);
     engine.add_use_case([1], 1, &lpc::CONTROLLABLE_SYSTEM);
-    let actor = ControllableSystemActor::builder(
+    let actor = ControllableSystemActor::builder(CsFeatures {
+        load_control,
+        device_configuration: configuration,
+        device_diagnosis: diagnosis,
+        device_diagnosis_client: diagnosis_client,
+    })
+    .serving(
+        lpc::DIRECTION,
         ControllableSystem::new(
             CsConfig::new(4_200.0, Duration::from_secs(2 * 3_600)).with_nominal_max(11_000.0),
             Duration::ZERO,
-        ),
-        lpc::DIRECTION,
-        CsFeatures {
-            load_control,
-            device_configuration: configuration,
-            device_diagnosis: diagnosis,
-            device_diagnosis_client: diagnosis_client,
-        },
+        )
+        .unwrap(),
     )
     .with_electrical_connection(electrical);
 
     let mut hub = Hub::new(heat_pump, engine);
     let address = hub.listen("127.0.0.1:0").await.unwrap();
     let now = hub.now();
-    let mut actor = actor.install(hub.engine_mut(), now);
+    let mut actor = actor.install(hub.engine_mut(), now).unwrap();
 
     let appliance = tokio::spawn(async move {
         let mut decided = None;
@@ -1046,13 +1078,13 @@ async fn a_limit_arrives_over_a_socket_and_is_accepted() {
             let Ok(event) = hub.next().await else { break };
             match event {
                 HubEvent::Spine(event) => {
-                    if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
-                        actor.handle_event(hub.engine_mut(), &event, now)
-                    {
-                        // Deciding is not answering: the acknowledgement is queued on the
-                        // engine, and the loop has to keep going for it to reach the wire.
-                        // Breaking here is how a real application loses an ACK.
-                        decided = Some((write, outcome));
+                    for event in actor.handle_event(hub.engine_mut(), &event, now) {
+                        if let CsEvent::LimitDecided { write, outcome, .. } = event {
+                            // Deciding is not answering: the acknowledgement is queued on the
+                            // engine, and the loop has to keep going for it to reach the wire.
+                            // Breaking here is how a real application loses an ACK.
+                            decided = Some((write, outcome));
+                        }
                     }
                 }
                 HubEvent::Tick => {
@@ -1062,11 +1094,8 @@ async fn a_limit_arrives_over_a_socket_and_is_accepted() {
                 _ => {}
             }
         }
-        (
-            decided,
-            actor.system().state(),
-            actor.system().effective_limit(),
-        )
+        let system = actor.system(lpc::DIRECTION).unwrap();
+        (decided, system.state(), system.effective_limit())
     });
 
     // ---- the control box: dials, and writes the limit -------------------------
@@ -2185,4 +2214,690 @@ async fn a_peer_can_be_closed_and_can_be_blocked() {
     );
 
     serving.abort();
+}
+
+// ---- two connections to one peer (SHIP §12.2.3) ----------------------------------
+
+/// [`pair`], with the control box's SKI the larger one or the smaller one: which side it is
+/// decides who settles a double connection.
+fn pair_ordered(box_is_larger: bool) -> (Node, Node) {
+    loop {
+        let (control_box, heat_pump) = pair();
+        if (control_box.ski() > heat_pump.ski()) == box_is_larger {
+            return (control_box, heat_pump);
+        }
+    }
+}
+
+/// Serves a hub in the background and passes on its connection events.
+fn observe(mut hub: Hub) -> tokio::sync::mpsc::UnboundedReceiver<HubEvent> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(event) = hub.next().await {
+            let told = match event {
+                HubEvent::Spine(_) | HubEvent::Tick => Ok(()),
+                event => tx.send(event),
+            };
+            if told.is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// Events until `quiet` has passed without one.
+async fn settle(hub: &mut Hub, quiet: Duration) -> Vec<HubEvent> {
+    let mut seen = Vec::new();
+    while let Ok(event) = tokio::time::timeout(quiet, hub.next()).await {
+        match event.expect("no transport error") {
+            HubEvent::Spine(_) | HubEvent::Tick => {}
+            event => seen.push(event),
+        }
+    }
+    seen
+}
+
+/// Two connections to one peer are one peer: they are not a device-address conflict, the
+/// newer one survives, and the application hears `Connected` once and `Disconnected` never.
+#[tokio::test]
+async fn a_second_connection_to_a_peer_is_settled_without_losing_it() {
+    for box_is_larger in [true, false] {
+        let (control_box, heat_pump) = pair_ordered(box_is_larger);
+        let pump_ski = heat_pump.ski();
+        let mut server = Hub::new(heat_pump, pump_engine());
+        let address = server.listen("127.0.0.1:0").await.unwrap();
+        let mut server = observe(server);
+
+        let mut hub = Hub::new(control_box, box_engine());
+        hub.dial(address);
+        wait_for(&mut hub, Duration::from_secs(5), |_, event| {
+            matches!(event, HubEvent::PeerDiscovered { .. }).then_some(())
+        })
+        .await;
+        hub.dial(address);
+        // The larger SKI closes the older one at once, whichever side it is on.
+        let seen = settle(&mut hub, Duration::from_secs(2)).await;
+
+        assert!(
+            !seen.iter().any(|event| matches!(
+                event,
+                HubEvent::Connected { .. }
+                    | HubEvent::Disconnected { .. }
+                    | HubEvent::HandshakeFailed { .. }
+            )),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, HubEvent::PeerDiscovered { .. })),
+            "the session has moved, which starts it over: {seen:?}"
+        );
+        assert_eq!(hub.peers().collect::<Vec<_>>(), [pump_ski]);
+        let device = hub.device_of(&pump_ski).expect("still bound").clone();
+        assert!(hub.engine().peer(&device).is_some(), "and still known");
+
+        let mut connected = 0;
+        while let Ok(event) = server.try_recv() {
+            match event {
+                HubEvent::Connected { .. } => connected += 1,
+                HubEvent::Disconnected { reason, .. } => panic!("the pump lost it: {reason}"),
+                HubEvent::HandshakeFailed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(connected, 1);
+        hub.shutdown(ConnectionCloseReason::Unspecific).await;
+    }
+}
+
+/// A redial that reaches somebody else, who is connected already, leaves that connection
+/// alone: the wrong peer is turned away as soon as TLS has named it.
+#[tokio::test]
+async fn a_stale_address_does_not_disturb_the_peer_that_has_it_now() {
+    for box_is_larger in [true, false] {
+        let (control_box, heat_pump) = pair_ordered(box_is_larger);
+        let pump_ski = heat_pump.ski();
+        let absent = Ski::from_bytes([0x42; 20]);
+        control_box.trust_store().trust(absent);
+        let mut server = Hub::new(heat_pump, pump_engine());
+        let address = server.listen("127.0.0.1:0").await.unwrap();
+        let mut server = observe(server);
+
+        let mut hub = Hub::new(control_box, box_engine());
+        hub.remember(pump_ski, address);
+        wait_for(&mut hub, Duration::from_secs(5), |_, event| {
+            matches!(event, HubEvent::PeerDiscovered { .. }).then_some(())
+        })
+        .await;
+
+        hub.remember(absent, address);
+        let (ski, error) = wait_for(&mut hub, Duration::from_secs(5), |_, event| match event {
+            HubEvent::HandshakeFailed { ski, error, .. } => Some((ski, error)),
+            HubEvent::Disconnected { reason, .. } => panic!("lost the live link: {reason}"),
+            _ => None,
+        })
+        .await;
+        assert_eq!(ski, Some(pump_ski), "the peer that did answer");
+        assert!(
+            matches!(*error, ConnectionError::UnexpectedPeer { expected, found }
+                if expected == absent && found == pump_ski),
+            "{error}"
+        );
+        hub.forget_peer(&absent);
+        let seen = settle(&mut hub, Duration::from_secs(1)).await;
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, HubEvent::Disconnected { .. })),
+            "{seen:?}"
+        );
+        assert_eq!(hub.peers().collect::<Vec<_>>(), [pump_ski]);
+        while let Ok(event) = server.try_recv() {
+            assert!(
+                !matches!(event, HubEvent::Disconnected { .. }),
+                "nor does the pump drop it: {event:?}"
+            );
+        }
+    }
+}
+
+/// A peer's third handshake replaces its first: a device that lost power twice has left two
+/// dead ones behind, and each of them could wait for minutes.
+#[tokio::test]
+async fn a_third_handshake_supersedes_the_first() {
+    use std::sync::Arc;
+
+    let heat_pump = Arc::new(node("i:46925_u:HeatPump-1", TrustStore::new()));
+    let caller = Arc::new(node("i:46925_u:Caller-1", TrustStore::new()));
+    let listener = heat_pump.listen("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let mut accepts = Vec::new();
+    for waiting in [1, 2, 2] {
+        let caller = caller.clone();
+        tokio::spawn(async move { caller.connect(address).await });
+        let (stream, _) = listener.accept().await.unwrap();
+        let heat_pump_ = heat_pump.clone();
+        let accept = tokio::spawn(async move { heat_pump_.accept(stream).await });
+        let started = std::time::Instant::now();
+        accepts.push(accept);
+        while heat_pump.pending_peers().len() != waiting
+            || accepts
+                .iter()
+                .filter(|accept| !accept.is_finished())
+                .count()
+                != waiting
+        {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let first = accepts.remove(0).await.unwrap().unwrap_err();
+    assert!(
+        matches!(first, ConnectionError::TooManyConnections),
+        "{first}"
+    );
+    assert!(accepts.iter().all(|accept| !accept.is_finished()));
+}
+
+// ---- redialling ------------------------------------------------------------------
+
+/// A peer that opens a connection and closes it again is dialled on a growing delay, not as
+/// fast as it hangs up (§13.4.8.1.2: an immediate reconnection "SHOULD be avoided").
+#[tokio::test]
+async fn a_peer_that_hangs_up_at_once_is_not_dialled_in_a_loop() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (control_box, heat_pump) = pair();
+    let pump_ski = heat_pump.ski();
+    let listener = heat_pump.listen("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counted = dials.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            counted.fetch_add(1, Ordering::Relaxed);
+            if let Ok(connection) = heat_pump.accept(stream).await {
+                let _ = connection
+                    .close(ConnectionCloseReason::Unspecific, Duration::from_secs(1))
+                    .await;
+            }
+        }
+    });
+
+    let mut hub = Hub::new(control_box, box_engine());
+    hub.remember(pump_ski, address);
+    let until = hub.now() + Duration::from_secs(6);
+    while hub.now() < until {
+        hub.wake_at(until);
+        hub.next().await.expect("no transport error");
+    }
+    // At 0, 1, 3 and 7 seconds, give or take the spread.
+    let dials = dials.load(Ordering::Relaxed);
+    assert!((2..=4).contains(&dials), "{dials} dials in six seconds");
+    server.abort();
+}
+
+/// `removedConnection` is not a hang-up: the peer has unpaired this node, the application is
+/// told so, and the hub stops dialling it.
+#[tokio::test]
+async fn a_peer_that_removed_this_node_is_not_dialled_again() {
+    let (control_box, heat_pump) = pair();
+    let (box_ski, pump_ski) = (control_box.ski(), heat_pump.ski());
+    let mut pump = Hub::new(heat_pump, pump_engine());
+    let address = pump.listen("127.0.0.1:0").await.unwrap();
+
+    let mut hub = Hub::new(control_box, box_engine());
+    hub.remember(pump_ski, address);
+    let mut events = observe(hub);
+    wait_for(&mut pump, Duration::from_secs(5), |_, event| {
+        matches!(event, HubEvent::PeerDiscovered { .. }).then_some(())
+    })
+    .await;
+    pump.close(&box_ski, ConnectionCloseReason::RemovedConnection);
+    // Four seconds hold the first two redials of a peer that merely went away.
+    let seen = settle(&mut pump, Duration::from_secs(4)).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, HubEvent::Connected { .. })),
+        "it was dialled again: {seen:?}"
+    );
+    let reason = core::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+        HubEvent::Disconnected { reason, .. } => Some(reason),
+        _ => None,
+    });
+    assert_eq!(reason, Some(Disconnect::Removed));
+}
+
+/// A peer that renews its certificate stays the same remembered peer: it is dialled where it
+/// was, under its new SKI, once.
+#[tokio::test]
+async fn a_remembered_peer_is_followed_through_a_certificate_renewal() {
+    use eebus::ship::OwnKeys;
+
+    let old = cert::self_signed(CertParams::new("i:46925_u:HeatPump-1")).unwrap();
+    let new = cert::self_signed(CertParams::new("i:46925_u:HeatPump-1")).unwrap();
+    let (old_ski, new_ski) = (old.ski, new.ski);
+    let box_trust = TrustStore::with([old_ski]);
+    let control_box = node("i:46925_u:ControlBox-1", box_trust.clone());
+    let pump_trust = TrustStore::with([control_box.ski()]);
+    let mut keys = OwnKeys::new(old_ski);
+    keys.begin_update(new_ski).unwrap();
+    let pump = |identity, keys: &OwnKeys| {
+        let tls = ShipTls::new(identity);
+        let node = Node::new("i:46925_u:HeatPump-1", tls, pump_trust.clone());
+        Hub::new(node.key_material(keys.clone()), pump_engine())
+    };
+
+    let mut before = pump(old, &keys);
+    let address = before.listen("127.0.0.1:0").await.unwrap();
+    let before = serve(before);
+    let mut hub = Hub::new(control_box, box_engine());
+    hub.remember(old_ski, address);
+    wait_for(&mut hub, Duration::from_secs(5), |_, event| {
+        matches!(event, HubEvent::PeerKeysUpdated { .. }).then_some(())
+    })
+    .await;
+
+    // The transition ends with a restart, on the new certificate.
+    before.abort();
+    let _ = before.await;
+    keys.complete_update();
+    let mut after = pump(new, &keys);
+    after.listen(address).await.expect("the same port");
+    let after = serve(after);
+
+    let ski = wait_for(&mut hub, Duration::from_secs(10), |_, event| match event {
+        HubEvent::Connected { ski, .. } => Some(ski),
+        _ => None,
+    })
+    .await;
+    assert_eq!(ski, new_ski);
+    wait_for(&mut hub, Duration::from_secs(5), |_, event| match event {
+        HubEvent::PeerKeysUpdated { untrusted, .. } => {
+            assert_eq!(untrusted, [old_ski]);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(hub.remembered().collect::<Vec<_>>(), [new_ski]);
+    assert_eq!(box_trust.len(), 1);
+    assert!(!box_trust.is_trusted(&old_ski));
+    after.abort();
+}
+
+// ---- PINs (SHIP §13.4.4.3) ---------------------------------------------------------
+
+/// A control box that is trusted by a heat pump requiring a PIN.
+fn pin_pair() -> (Node, Node) {
+    use eebus::ship::{HandshakeConfig, PinRequirement};
+
+    let (control_box, heat_pump) = pair();
+    let heat_pump = heat_pump.handshake_config(HandshakeConfig {
+        pin: PinRequirement::Required("1234ABCD".into()),
+        ..HandshakeConfig::default()
+    });
+    (control_box, heat_pump)
+}
+
+/// The person is asked for the PIN while the peer waits, asked again after a typing error,
+/// and the wrong one is counted where a reconnection cannot shake it off.
+#[tokio::test]
+async fn a_required_pin_is_asked_for_and_entered_while_the_peer_waits() {
+    let (control_box, heat_pump) = pin_pair();
+    let (box_ski, pump_ski) = (control_box.ski(), heat_pump.ski());
+    let pump_trust = heat_pump.trust_store().clone();
+    let mut pump = Hub::new(heat_pump, pump_engine());
+    let address = pump.listen("127.0.0.1:0").await.unwrap();
+    let mut pump = observe(pump);
+
+    let mut hub = Hub::new(control_box, box_engine());
+    hub.dial(address);
+    let asked = |_: &mut Hub, event| match event {
+        HubEvent::PinRequested { peer, .. } => Some(peer.ski),
+        HubEvent::Connected { .. } => panic!("data exchange opened without the PIN"),
+        _ => None,
+    };
+    assert_eq!(
+        wait_for(&mut hub, Duration::from_secs(5), asked).await,
+        pump_ski
+    );
+    hub.enter_pin(pump_ski, "00000000");
+    assert_eq!(
+        wait_for(&mut hub, Duration::from_secs(5), asked).await,
+        pump_ski,
+        "asked again"
+    );
+    let count = || pump_trust.get(&box_ski).unwrap().invalid_pins;
+    assert_eq!(count(), 1);
+
+    hub.enter_pin(pump_ski, "1234abcd");
+    wait_for(&mut hub, Duration::from_secs(5), |_, event| {
+        matches!(event, HubEvent::Connected { .. }).then_some(())
+    })
+    .await;
+    let verified = async {
+        loop {
+            if let HubEvent::PinVerified { ski, level } = pump.recv().await.unwrap() {
+                return (ski, level.unwrap());
+            }
+        }
+    };
+    let (ski, level) = tokio::time::timeout(Duration::from_secs(5), verified)
+        .await
+        .expect("the pump reports it");
+    assert_eq!(ski, box_ski);
+    assert!(level.permits_ship_commissioning());
+    assert_eq!(count(), 0);
+    hub.shutdown(ConnectionCloseReason::Unspecific).await;
+}
+
+/// Trust withdrawn while the handshake is held up in a later phase ends the handshake.
+#[tokio::test]
+async fn a_revocation_reaches_a_handshake_that_is_past_hello() {
+    use eebus::runtime::Awaiting;
+    use std::sync::Arc;
+
+    let (control_box, heat_pump) = pin_pair();
+    let control_box = Arc::new(control_box);
+    let box_ski = control_box.ski();
+    let pump_trust = heat_pump.trust_store().clone();
+    let listener = heat_pump.listen("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        heat_pump.accept(stream).await.unwrap_err()
+    });
+    let mut waiting = control_box.watch_pending();
+    let dialling = control_box.clone();
+    let dial = tokio::spawn(async move { dialling.connect(address).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        waiting.wait_for(|_| {
+            control_box
+                .pending_peers()
+                .iter()
+                .any(|peer| peer.awaiting == Awaiting::Pin)
+        }),
+    )
+    .await
+    .expect("the PIN phase")
+    .unwrap();
+
+    pump_trust.forget(&box_ski);
+    let error = tokio::time::timeout(Duration::from_secs(5), accept)
+        .await
+        .expect("it ends now, not when a timer does")
+        .unwrap();
+    assert!(
+        matches!(
+            error,
+            ConnectionError::Aborted(eebus::ship::AbortReason::TrustRejected)
+        ),
+        "{error}"
+    );
+    assert!(dial.await.unwrap().is_err());
+}
+
+// ---- refusing and closing ----------------------------------------------------------
+
+/// A refusal answers the peer that is waiting. With nobody waiting it is no decision at
+/// all, and the next attempt is asked about as usual.
+#[tokio::test]
+async fn a_refusal_with_nobody_waiting_decides_nothing() {
+    let heat_pump = node("i:46925_u:HeatPump-1", TrustStore::new());
+    let caller = node("i:46925_u:Caller-1", TrustStore::new());
+    let caller_ski = caller.ski();
+    assert!(!heat_pump.refuse_pairing(caller_ski));
+
+    let mut hub = Hub::new(heat_pump, pump_engine());
+    let address = hub.listen("127.0.0.1:0").await.unwrap();
+    let dial = tokio::spawn(async move { caller.connect(address).await });
+    wait_for(&mut hub, Duration::from_secs(5), |_, event| match event {
+        HubEvent::TrustRequested { .. } => Some(()),
+        HubEvent::HandshakeFailed { error, .. } => panic!("turned away: {error}"),
+        _ => None,
+    })
+    .await;
+    assert!(hub.node().refuse_pairing(caller_ski), "now one is");
+    dial.abort();
+}
+
+/// Closing is a handshake: the peer's confirmation arrives, so neither side waits for the
+/// time allowed, and the peer reads the reason.
+#[tokio::test]
+async fn a_close_is_confirmed_and_its_reason_is_read() {
+    let (control_box, heat_pump) = pair();
+    let listener = heat_pump.listen("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut connection = heat_pump.accept(stream).await.unwrap();
+        connection.recv().await.unwrap_err()
+    });
+    let client = control_box.connect(address).await.unwrap();
+    let started = std::time::Instant::now();
+    client
+        .close(
+            ConnectionCloseReason::RemovedConnection,
+            Duration::from_secs(8),
+        )
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the confirmation never came"
+    );
+    let error = server.await.unwrap();
+    assert!(
+        matches!(
+            error,
+            ConnectionError::ClosedByPeer(ConnectionCloseReason::RemovedConnection)
+        ),
+        "{error}"
+    );
+}
+
+/// A peer with the larger SKI that never settles the double connection: after three seconds
+/// this node pings both, waits for the pongs, and closes the older one itself.
+#[tokio::test]
+async fn a_peer_that_never_arbitrates_is_settled_for() {
+    use eebus::runtime::PONG_TIMEOUT;
+    use eebus::ship::ARBITRATION_DELAY;
+
+    let (control_box, heat_pump) = pair_ordered(false);
+    let listener = heat_pump.listen("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // Reads, and so answers pings, but closes nothing.
+    let (ended, mut ends) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        for index in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut connection = heat_pump.accept(stream).await.unwrap();
+            let ended = ended.clone();
+            tokio::spawn(async move {
+                while connection.recv().await.is_ok() {}
+                let _ = ended.send(index);
+            });
+        }
+        core::future::pending::<()>().await;
+    });
+
+    let mut hub = Hub::new(control_box, box_engine());
+    for _ in 0..2 {
+        hub.dial(address);
+        settle(&mut hub, Duration::from_millis(300)).await;
+    }
+    let started = std::time::Instant::now();
+    let first = loop {
+        settle(&mut hub, Duration::from_millis(100)).await;
+        if let Ok(index) = ends.try_recv() {
+            break index;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20));
+    };
+    assert_eq!(first, 0, "the older one");
+    let fair = ARBITRATION_DELAY + PONG_TIMEOUT - Duration::from_secs(1);
+    assert!(
+        started.elapsed() > fair,
+        "both were given time to answer: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(hub.peers().count(), 1);
+    server.abort();
+}
+
+/// TC_SHIP_CONN_001: the device under test has the larger SKI and dials (connection A); the
+/// tool dials back at once (connection B). B is kept and A is closed within 30 seconds.
+///
+/// "Most recent" is the one opened last, so it is B whichever handshake finishes first.
+#[tokio::test]
+async fn tc_ship_conn_001_the_larger_ski_keeps_the_most_recent_connection() {
+    for b_finishes_first in [true, false] {
+        let (dut, tool) = pair_ordered(true);
+        let (dut_ski, tool_ski) = (dut.ski(), tool.ski());
+        let tool_listener = tool.listen("127.0.0.1:0").await.unwrap();
+        let mut hub = Hub::new(dut, box_engine());
+        let dut_address = hub.listen("127.0.0.1:0").await.unwrap();
+        hub.remember(tool_ski, tool_listener.local_addr().unwrap());
+        let mut events = observe(hub);
+
+        let (stream, _) = tool_listener.accept().await.unwrap();
+        let (mut a, mut b) = if b_finishes_first {
+            let b = tool.connect(dut_address).await.expect("connection B");
+            let a = tool.accept(stream).await.expect("connection A");
+            (a, b)
+        } else {
+            let (a, b) = tokio::join!(tool.accept(stream), tool.connect(dut_address));
+            (a.expect("connection A"), b.expect("connection B"))
+        };
+        assert_eq!((a.peer(), b.peer()), (dut_ski, dut_ski));
+
+        let closed = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                tokio::select! {
+                    end = a.recv() => if let Err(error) = end { return ("A", error) },
+                    end = b.recv() => if let Err(error) = end { return ("B", error) },
+                }
+            }
+        })
+        .await
+        .expect("one of them is closed");
+        assert_eq!(closed.0, "A", "{}", closed.1);
+        assert!(matches!(closed.1, ConnectionError::ClosedByPeer(_)));
+
+        // B stays: what arrives on it is SPINE, never an end.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                b.recv().await.expect("SPINE goes on over connection B");
+            }
+        })
+        .await;
+        assert!(b.is_open());
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, HubEvent::Disconnected { .. }), "{event:?}");
+        }
+    }
+}
+
+/// The opening reads are retried when they go unanswered (SPINE IG §2.6.2). A retry has a
+/// counter of its own, and both its route and its answer belong to the request.
+///
+/// From its second answer on this peer also leaves its own address out of the header. The
+/// connection says who it is.
+#[tokio::test]
+async fn a_peer_that_answers_only_the_retries_is_discovered() {
+    async fn catch_up() {
+        let until = std::time::Instant::now() + Duration::from_millis(20);
+        while std::time::Instant::now() < until {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let (control_box, heat_pump) = pair();
+    let listener = heat_pump.listen("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut connection = heat_pump.accept(stream).await.unwrap();
+        let mut engine = pump_engine();
+        for _ in 0..2 {
+            connection.recv().await.expect("an opening read");
+        }
+        let mut answers = 0;
+        while let Ok(datagram) = connection.recv().await {
+            engine.handle_datagram(&datagram, Duration::ZERO);
+            while let Some(mut answer) = engine.poll_transmit() {
+                answers += 1;
+                if answers > 1
+                    && let Some(header) = &mut answer.header
+                    && let Some(source) = &mut header.address_source
+                {
+                    source.device = None;
+                }
+                connection.send(&answer).await.unwrap();
+            }
+        }
+    });
+
+    let mut hub = Hub::new(control_box, box_engine());
+    hub.dial(address);
+    wait_for(&mut hub, Duration::from_secs(5), |_, event| {
+        matches!(event, HubEvent::Connected { .. }).then_some(())
+    })
+    .await;
+    let (found, mut finds) = tokio::sync::mpsc::unbounded_channel();
+    let client = tokio::spawn(async move {
+        while let Ok(event) = hub.next().await {
+            if let HubEvent::PeerDiscovered { device, .. } = event {
+                let _ = found.send(device);
+            }
+        }
+    });
+
+    catch_up().await;
+    tokio::time::pause();
+    let mut discovered = None;
+    for _ in 0..24 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        catch_up().await;
+        if let Ok(device) = finds.try_recv() {
+            discovered = Some(device);
+            break;
+        }
+    }
+    assert!(discovered.is_some(), "the retries were answered");
+    client.abort();
+    server.abort();
+}
+
+/// A connection that ends before its opening reads are answered takes them along. They would
+/// otherwise be retried for twenty minutes, to nobody.
+#[tokio::test]
+async fn a_connection_that_ends_takes_its_opening_reads_along() {
+    let (control_box, heat_pump) = pair();
+    let listener = heat_pump.listen("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut connection = heat_pump.accept(stream).await.unwrap();
+        connection.recv().await.expect("an opening read");
+    });
+
+    let mut hub = Hub::new(control_box, box_engine());
+    hub.dial(address);
+    wait_for(&mut hub, Duration::from_secs(5), |hub, event| {
+        if matches!(event, HubEvent::Connected { .. }) {
+            assert!(hub.engine().poll_timeout().is_some(), "the reads are out");
+        }
+        matches!(event, HubEvent::Disconnected { .. }).then_some(())
+    })
+    .await;
+    assert_eq!(hub.engine().poll_timeout(), None, "nothing left to retry");
+    server.abort();
 }

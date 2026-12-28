@@ -47,9 +47,6 @@ macro_rules! eebus_struct {
         }
 
         impl $name {
-            /// The wire (XSD element) names of this type's fields, in schema order.
-            pub const FIELD_NAMES: &'static [&'static str] = &[$($wire),*];
-
             /// True when no field is set, i.e. the type encodes as `[]`.
             pub fn is_empty(&self) -> bool {
                 true $( && self.$field.is_none() )*
@@ -576,14 +573,6 @@ macro_rules! eebus_choice {
                 }
             }
 
-            /// True when this alternative holds a list whose entries carry identifiers,
-            /// and so can take part in a Restricted Function Exchange merge.
-            pub const fn is_mergeable_list(&self) -> bool {
-                match self {
-                    $( $name::$variant(_) => $crate::eebus_choice!(@is_list $kind), )*
-                }
-            }
-
             /// True when every entry of a list alternative carries all of its
             /// identifiers, and for any alternative that is not a list.
             ///
@@ -614,14 +603,18 @@ macro_rules! eebus_choice {
             ///
             /// A partial update merges into what is stored: for a list, entry by entry
             /// by identifier; for anything else, element by element. A full update
-            /// replaces. Returns an error when the two alternatives are not the same
-            /// function, which is a protocol error rather than a merge.
+            /// replaces.
+            ///
+            /// # Errors
+            ///
+            /// [`Mismatch`]($crate::model::rfe::RestrictError::Mismatch) when the two are
+            /// not the same function.
             #[allow(unreachable_patterns)]
             pub fn apply(
                 &mut self,
                 update: Self,
                 partial: bool,
-            ) -> $crate::codec::__private::Result<(), $crate::model::rfe::FunctionMismatch> {
+            ) -> $crate::codec::__private::Result<(), $crate::model::rfe::RestrictError> {
                 match (self, update) {
                     $(
                         ($name::$variant(stored), $name::$variant(update)) => {
@@ -629,35 +622,9 @@ macro_rules! eebus_choice {
                             $crate::codec::__private::Ok(())
                         }
                     )*
-                    (stored, update) => {
-                        $crate::codec::__private::Err($crate::model::rfe::FunctionMismatch {
-                            stored: stored.key(),
-                            received: update.key(),
-                        })
-                    }
-                }
-            }
-
-            /// Deletes what `update` identifies: whole entries for a list, and the
-            /// whole value otherwise.
-            #[allow(unreachable_patterns)]
-            pub fn delete(
-                &mut self,
-                update: &Self,
-            ) -> $crate::codec::__private::Result<(), $crate::model::rfe::FunctionMismatch> {
-                match (self, update) {
-                    $(
-                        ($name::$variant(stored), $name::$variant(update)) => {
-                            $crate::eebus_choice!(@delete $kind stored update);
-                            $crate::codec::__private::Ok(())
-                        }
-                    )*
-                    (stored, update) => {
-                        $crate::codec::__private::Err($crate::model::rfe::FunctionMismatch {
-                            stored: stored.key(),
-                            received: update.key(),
-                        })
-                    }
+                    _ => $crate::codec::__private::Err(
+                        $crate::model::rfe::RestrictError::Mismatch
+                    ),
                 }
             }
 
@@ -753,9 +720,6 @@ macro_rules! eebus_choice {
         }
     };
 
-    (@is_list list) => { true };
-    (@is_list plain) => { false };
-
     (@identified list $value:ident) => {{
         use $crate::model::rfe::ListData as _;
         $value
@@ -792,14 +756,6 @@ macro_rules! eebus_choice {
             *$stored = $update;
         }
     };
-
-    (@delete list $stored:ident $update:ident) => {
-        $crate::model::rfe::delete_entries($stored, $update);
-    };
-    (@delete plain $stored:ident $update:ident) => {
-        let _ = $update;
-        *$stored = ::core::default::Default::default();
-    };
 }
 
 /// Declares which elements identify one entry of a list.
@@ -809,24 +765,34 @@ macro_rules! eebus_choice {
 /// generator derives them from that convention; this macro turns them into the
 /// [`Identified`](crate::model::rfe::Identified) implementation that Restricted Function
 /// Exchange needs in order to know which stored entry an update refers to.
+///
+/// A sub identifier with a default is listed under `default`: absent, it has that value.
 #[macro_export]
 macro_rules! eebus_identity {
-    ($name:ident { $($field:ident),+ $(,)? }) => {
+    ($name:ident { $($field:ident),+ $(,)? } $(default { $($dfield:ident: $default:expr),+ $(,)? })?) => {
         impl $crate::model::rfe::Identified for $name {
-            const IDENTIFIER_FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
+            const IDENTIFIER_FIELDS: &'static [&'static str] =
+                &[$(stringify!($field),)+ $($(stringify!($dfield)),+)?];
 
             fn has_identity(&self) -> bool {
                 true $( && self.$field.is_some() )+
+            }
+
+            fn is_anonymous(&self) -> bool {
+                true $( && self.$field.is_none() )+ $($( && self.$dfield.is_none() )+)?
             }
 
             fn same_entry(&self, other: &Self) -> bool {
                 self.has_identity()
                     && other.has_identity()
                     $( && self.$field == other.$field )+
+                    $($( && self.$dfield.as_ref().unwrap_or(&$default)
+                        == other.$dfield.as_ref().unwrap_or(&$default) )+)?
             }
 
             fn restore_identity(&mut self, from: &Self) {
                 $( self.$field = ::core::clone::Clone::clone(&from.$field); )+
+                $($( self.$dfield = ::core::clone::Clone::clone(&from.$dfield); )+)?
             }
         }
     };
@@ -940,23 +906,19 @@ macro_rules! eebus_elements {
 ///
 /// Only elements the selector and the entry share by name can be compared directly.
 /// Anything else — `timestampInterval` and its kin, which select a range rather than a
-/// value — is listed in [`UNSUPPORTED_FIELDS`](crate::model::rfe::Selectors::UNSUPPORTED_FIELDS)
-/// so that the engine can answer a request using one with SPINE `errorNumber` 8,
-/// "restricted function exchange combination not supported", instead of quietly
-/// returning the wrong entries.
+/// value — is listed as unsupported, so that the engine answers a request using one with
+/// SPINE `errorNumber` 8, "restricted function exchange combination not supported",
+/// instead of quietly returning the wrong entries.
 #[macro_export]
 macro_rules! eebus_selectors {
     (
         $target:ident => $selectors:ident {
             $($field:ident),* $(,)?
-        } unsupported { $($ufield:ident : $unsupported:literal),* $(,)? }
+        } unsupported { $($ufield:ident),* $(,)? }
     ) => {
         impl $crate::model::rfe::Selectors for $selectors {
             type Target = $target;
 
-            const UNSUPPORTED_FIELDS: &'static [&'static str] = &[$($unsupported),*];
-
-            #[allow(unused_variables)]
             fn matches(&self, target: &Self::Target) -> bool {
                 $(
                     if let ::core::option::Option::Some(wanted) = &self.$field
@@ -968,13 +930,6 @@ macro_rules! eebus_selectors {
                 true
             }
 
-            #[allow(unused_variables)]
-            fn is_empty(&self) -> bool {
-                true $( && self.$field.is_none() )*
-                    $( && self.$ufield.is_none() )*
-            }
-
-            #[allow(unused_variables)]
             fn uses_unsupported(&self) -> bool {
                 false $( || self.$ufield.is_some() )*
             }
@@ -1007,36 +962,39 @@ macro_rules! eebus_restrict {
             /// Whether a filtered exchange of the function `key` names can be served.
             ///
             /// A function is restrictable when the schemas give it a selectors or an
-            /// elements filter that the generator could pair with it. Everything else
-            /// is answered in full, and a feature must not announce `read.partial` for
-            /// it — see [`Operations`](crate::spine::Operations).
+            /// elements filter this implementation can apply. Everything else is answered in
+            /// full, and a feature must not announce `read.partial` for it — see
+            /// [`Operations`](crate::spine::Operations).
             pub fn supports_restriction(key: &str) -> bool {
                 ::core::matches!(key, $( $wire )|*)
             }
 
-            /// Answers a Restricted Function Exchange read: the entries the selectors
-            /// pick, cut down to the elements the filter keeps.
+            /// Answers a Restricted Function Exchange read: what any of the selectors
+            /// picks, cut down to the elements the filter keeps.
+            ///
+            /// # Errors
             ///
             /// A filter that addresses another function, or that sets a selector this
             /// implementation cannot match by comparison, is refused rather than served
             /// approximately — SPINE §5.3.4.9 provides `errorNumber` 8 for exactly that,
             /// and a reply that quietly ignored the filter would be worse than none.
-            #[allow(unreachable_patterns, unused_variables)]
             pub fn restrict(
                 &self,
-                selectors: $crate::codec::__private::Option<&$sels>,
+                selectors: &[$sels],
                 elements: $crate::codec::__private::Option<&$els>,
             ) -> $crate::codec::__private::Result<Self, $crate::model::rfe::RestrictError> {
-                if selectors.is_none() && elements.is_none() {
-                    return $crate::codec::__private::Ok(::core::clone::Clone::clone(self));
-                }
                 match self {
                     $(
-                        $data::$variant(__value) => $crate::eebus_restrict!(
-                            @arm $kind $data $variant __value selectors elements $sels $els
-                            $(sel $sel)? $(el $el)?
-                        ),
+                        $data::$variant(__value) => {
+                            let __s = $crate::eebus_restrict!(@sel selectors $sels $($sel)?);
+                            let __e = $crate::eebus_restrict!(@el elements $els $($el)?);
+                            $crate::eebus_restrict!(@restrict $kind)(__value, &__s, __e)
+                                .map($data::$variant)
+                        }
                     )*
+                    _ if selectors.is_empty() && elements.is_none() => {
+                        $crate::codec::__private::Ok(::core::clone::Clone::clone(self))
+                    }
                     _ => $crate::codec::__private::Err(
                         $crate::model::rfe::RestrictError::Unsupported
                     ),
@@ -1048,17 +1006,18 @@ macro_rules! eebus_restrict {
             /// SPINE §5.3.4.3 gives a delete the same two filters a read has, and they
             /// mean the same things: the selectors say *which entries*, and the elements
             /// say *which parts of them*. With an elements filter the entries survive and
-            /// only the named elements go — LPC UC TS §3.4.1.4 withdraws a limit's
-            /// `endTime` that way, and removing the whole entry instead would lift the
-            /// curtailment rather than shorten it. Without one the addressed entries go.
+            /// only the named elements go; without one the addressed entries go.
             ///
             /// `update` is the command's own payload, which addresses entries by their
             /// identifiers when the filter carries no selectors.
-            #[allow(unreachable_patterns, unused_variables)]
+            ///
+            /// # Errors
+            ///
+            /// Those of [`restrict`](Self::restrict); the stored data is then unchanged.
             pub fn delete_restricted(
                 &mut self,
                 update: &Self,
-                selectors: $crate::codec::__private::Option<&$sels>,
+                selectors: &[$sels],
                 elements: $crate::codec::__private::Option<&$els>,
             ) -> $crate::codec::__private::Result<(), $crate::model::rfe::RestrictError> {
                 if self.key() != update.key() {
@@ -1066,19 +1025,55 @@ macro_rules! eebus_restrict {
                         $crate::model::rfe::RestrictError::Mismatch
                     );
                 }
-                if selectors.is_none() && elements.is_none() {
-                    return self.delete(update).map_err(|_| {
-                        $crate::model::rfe::RestrictError::Mismatch
-                    });
-                }
                 match (self, update) {
                     $(
-                        ($data::$variant(__stored), $data::$variant(__update)) =>
-                            $crate::eebus_restrict!(
-                                @delete $kind __stored __update selectors elements $sels $els
-                                $(sel $sel)? $(el $el)?
-                            ),
+                        ($data::$variant(__stored), $data::$variant(__update)) => {
+                            let __s = $crate::eebus_restrict!(@sel selectors $sels $($sel)?);
+                            let __e = $crate::eebus_restrict!(@el elements $els $($el)?);
+                            $crate::eebus_restrict!(@delete $kind __stored __update __s __e)
+                        }
                     )*
+                    _ => $crate::codec::__private::Err(
+                        $crate::model::rfe::RestrictError::Unsupported
+                    ),
+                }
+            }
+
+            /// Rewrites this partial update so that every entry it carries names itself.
+            ///
+            /// An update may say where it applies by identifiers, by the `selectors` of its
+            /// filter, or — with neither — by meaning every stored entry (SPINE §5.3.4.2).
+            /// The last two are resolved against `stored` into the first.
+            ///
+            /// # Errors
+            ///
+            /// [`Unaddressed`]($crate::model::rfe::RestrictError::Unaddressed) when it
+            /// applies to nothing stored, otherwise those of [`restrict`](Self::restrict).
+            pub fn address(
+                &mut self,
+                stored: &Self,
+                selectors: &[$sels],
+            ) -> $crate::codec::__private::Result<(), $crate::model::rfe::RestrictError> {
+                if self.key() != stored.key() {
+                    return $crate::codec::__private::Err(
+                        $crate::model::rfe::RestrictError::Mismatch
+                    );
+                }
+                match (self, stored) {
+                    $(
+                        ($data::$variant(__update), $data::$variant(__stored)) => {
+                            let __s = $crate::eebus_restrict!(@sel selectors $sels $($sel)?);
+                            $crate::eebus_restrict!(@address $kind)(__stored, __update, &__s)
+                        }
+                    )*
+                    (__update, _) if selectors.is_empty() => {
+                        match __update.entries_identified() {
+                            true => $crate::codec::__private::Ok(()),
+                            false => $crate::codec::__private::Err(
+                                $crate::model::rfe::RestrictError::Unaddressed
+                            ),
+                        }
+                    }
                     _ => $crate::codec::__private::Err(
                         $crate::model::rfe::RestrictError::Unsupported
                     ),
@@ -1087,167 +1082,41 @@ macro_rules! eebus_restrict {
         }
     };
 
-    // A list with both a selectors and an elements filter: the ordinary case.
-    (@delete list $stored:ident $update:ident $selectors:ident $elements:ident
-     $sels:ident $els:ident sel $sel:ident el $el:ident) => {{
-        let __s = $crate::eebus_restrict!(@pick $selectors $sels $sel);
-        let __e = $crate::eebus_restrict!(@pick $elements $els $el);
-        if __s.is_some_and($crate::model::rfe::Selectors::uses_unsupported) {
-            return $crate::codec::__private::Err(
-                $crate::model::rfe::RestrictError::Unsupported
-            );
-        }
-        let __named = $crate::model::rfe::ListData::entries($update).unwrap_or_default();
-        match (__s, __e) {
-            ($crate::codec::__private::Some(__s), $crate::codec::__private::Some(__e)) =>
-                $crate::model::rfe::clear_addressed(
-                    $stored, $crate::model::rfe::addresses_selected(__s), __e,
-                ),
-            ($crate::codec::__private::Some(__s), $crate::codec::__private::None) =>
-                $crate::model::rfe::delete_addressed(
-                    $stored, $crate::model::rfe::addresses_selected(__s),
-                ),
-            ($crate::codec::__private::None, $crate::codec::__private::Some(__e)) =>
-                $crate::model::rfe::clear_addressed(
-                    $stored, $crate::model::rfe::addresses_named(__named), __e,
-                ),
-            // Neither filter narrows anything, which `delete_restricted` answered before
-            // it got here.
-            ($crate::codec::__private::None, $crate::codec::__private::None) => {}
-        }
-        $crate::codec::__private::Ok(())
+    (@restrict list) => { $crate::model::rfe::restrict_list };
+    (@restrict plain) => { $crate::model::rfe::restrict_value };
+
+    (@address list) => { $crate::model::rfe::address_list };
+    (@address plain) => { $crate::model::rfe::address_value };
+
+    (@delete list $stored:ident $update:ident $selectors:ident $elements:ident) => {
+        $crate::model::rfe::delete_from_list($stored, $update, &$selectors, $elements)
+    };
+    (@delete plain $stored:ident $update:ident $selectors:ident $elements:ident) => {{
+        let _ = $update;
+        $crate::model::rfe::delete_from_value($stored, &$selectors, $elements)
     }};
 
-    // A list the schemas give selectors but no per-entry elements filter: there is
-    // nothing to delete *within* an entry, so an elements filter is refused rather than
-    // quietly widened into "delete the entry".
-    (@delete list $stored:ident $update:ident $selectors:ident $elements:ident
-     $sels:ident $els:ident sel $sel:ident) => {{
-        if $elements.is_some() {
-            return $crate::codec::__private::Err(
-                $crate::model::rfe::RestrictError::Unsupported
-            );
+    // Narrows the filter choices to the alternatives that address this function.
+    (@sel $selectors:ident $choice:ident $variant:ident) => {
+        $selectors
+            .iter()
+            .map(|__s| match __s {
+                $choice::$variant(__s) => $crate::codec::__private::Ok(__s),
+                _ => $crate::codec::__private::Err($crate::model::rfe::RestrictError::Mismatch),
+            })
+            .collect::<$crate::codec::__private::Result<$crate::codec::__private::Vec<_>, _>>()?
+    };
+    (@sel $selectors:ident $choice:ident) => {{
+        if !$selectors.is_empty() {
+            return $crate::codec::__private::Err($crate::model::rfe::RestrictError::Unsupported);
         }
-        let __s = $crate::eebus_restrict!(@pick $selectors $sels $sel);
-        if __s.is_some_and($crate::model::rfe::Selectors::uses_unsupported) {
-            return $crate::codec::__private::Err(
-                $crate::model::rfe::RestrictError::Unsupported
-            );
-        }
-        if let $crate::codec::__private::Some(__s) = __s {
-            $crate::model::rfe::delete_addressed(
-                $stored,
-                $crate::model::rfe::addresses_selected(__s),
-            );
-        }
-        $crate::codec::__private::Ok(())
+        [] as [&$crate::model::rfe::NoFilter<_>; 0]
     }};
-
-    // A list the schemas give no selectors filter: the payload's identifiers say which
-    // entries, and the elements filter applies to each of them.
-    (@delete list $stored:ident $update:ident $selectors:ident $elements:ident
-     $sels:ident $els:ident el $el:ident) => {{
-        if $selectors.is_some() {
-            return $crate::codec::__private::Err(
-                $crate::model::rfe::RestrictError::Unsupported
-            );
-        }
-        let __named = $crate::model::rfe::ListData::entries($update).unwrap_or_default();
-        let __addressed = $crate::model::rfe::addresses_named(__named);
-        match $crate::eebus_restrict!(@pick $elements $els $el) {
-            $crate::codec::__private::Some(__e) =>
-                $crate::model::rfe::clear_addressed($stored, __addressed, __e),
-            $crate::codec::__private::None =>
-                $crate::model::rfe::delete_addressed($stored, __addressed),
-        }
-        $crate::codec::__private::Ok(())
-    }};
-
-    // A function that is not a list: no entries to select, only elements to clear.
-    (@delete plain $stored:ident $update:ident $selectors:ident $elements:ident
-     $sels:ident $els:ident el $el:ident) => {{
-        if $selectors.is_some() {
-            return $crate::codec::__private::Err(
-                $crate::model::rfe::RestrictError::Unsupported
-            );
-        }
-        if let $crate::codec::__private::Some(__e) =
-            $crate::eebus_restrict!(@pick $elements $els $el)
-        {
-            $crate::model::rfe::Elements::clear_from(__e, $stored);
-        }
-        $crate::codec::__private::Ok(())
-    }};
-
-    // A list with both a selectors and an elements filter: the ordinary case.
-    (@arm list $data:ident $variant:ident $value:ident $selectors:ident $elements:ident
-     $sels:ident $els:ident sel $sel:ident el $el:ident) => {{
-        let __s = $crate::eebus_restrict!(@pick $selectors $sels $sel);
-        let __e = $crate::eebus_restrict!(@pick $elements $els $el);
-        $crate::model::rfe::restrict_list($value, __s, __e).map($data::$variant)
-    }};
-
-    // A list the schemas give selectors but no per-entry elements filter.
-    (@arm list $data:ident $variant:ident $value:ident $selectors:ident $elements:ident
-     $sels:ident $els:ident sel $sel:ident) => {{
-        if $elements.is_some() {
-            return $crate::codec::__private::Err(
-                $crate::model::rfe::RestrictError::Unsupported
-            );
-        }
-        match $crate::eebus_restrict!(@pick $selectors $sels $sel) {
-            $crate::codec::__private::Some(__s) =>
-                $crate::model::rfe::restrict_list_by_selectors($value, __s)
-                    .map($data::$variant),
-            $crate::codec::__private::None => $crate::codec::__private::Ok(
-                $data::$variant(::core::clone::Clone::clone($value))
-            ),
-        }
-    }};
-
-    // A list the schemas give no selectors filter: the elements filter applies to every
-    // entry.
-    (@arm list $data:ident $variant:ident $value:ident $selectors:ident $elements:ident
-     $sels:ident $els:ident el $el:ident) => {{
-        if $selectors.is_some() {
-            return $crate::codec::__private::Err(
-                $crate::model::rfe::RestrictError::Unsupported
-            );
-        }
-        match $crate::eebus_restrict!(@pick $elements $els $el) {
-            $crate::codec::__private::Some(__e) => $crate::codec::__private::Ok(
-                $data::$variant($crate::model::rfe::restrict_list_by_elements($value, __e))
-            ),
-            $crate::codec::__private::None => $crate::codec::__private::Ok(
-                $data::$variant(::core::clone::Clone::clone($value))
-            ),
-        }
-    }};
-
-    // A function that is not a list: only an elements filter applies to it.
-    (@arm plain $data:ident $variant:ident $value:ident $selectors:ident $elements:ident
-     $sels:ident $els:ident el $el:ident) => {{
-        if $selectors.is_some() {
-            return $crate::codec::__private::Err(
-                $crate::model::rfe::RestrictError::Unsupported
-            );
-        }
-        match $crate::eebus_restrict!(@pick $elements $els $el) {
-            $crate::codec::__private::Some(__e) => $crate::codec::__private::Ok(
-                $data::$variant($crate::model::rfe::restrict_plain($value, __e))
-            ),
-            $crate::codec::__private::None => $crate::codec::__private::Ok(
-                $data::$variant(::core::clone::Clone::clone($value))
-            ),
-        }
-    }};
-
-    // Narrows a filter choice to the alternative that addresses this function.
-    (@pick $filter:ident $choice:ident $variant:ident) => {
-        match $filter {
+    (@el $elements:ident $choice:ident $variant:ident) => {
+        match $elements {
             $crate::codec::__private::None => $crate::codec::__private::None,
-            $crate::codec::__private::Some($choice::$variant(__inner)) =>
-                $crate::codec::__private::Some(__inner),
+            $crate::codec::__private::Some($choice::$variant(__e)) =>
+                $crate::codec::__private::Some(__e),
             $crate::codec::__private::Some(_) => {
                 return $crate::codec::__private::Err(
                     $crate::model::rfe::RestrictError::Mismatch
@@ -1255,4 +1124,10 @@ macro_rules! eebus_restrict {
             }
         }
     };
+    (@el $elements:ident $choice:ident) => {{
+        if $elements.is_some() {
+            return $crate::codec::__private::Err($crate::model::rfe::RestrictError::Unsupported);
+        }
+        $crate::codec::__private::None::<&$crate::model::rfe::NoFilter<_>>
+    }};
 }

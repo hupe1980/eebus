@@ -4,7 +4,7 @@
 use core::time::Duration;
 
 use eebus::model::{CmdData, IntoScaled, ParseScaledNumberError, ScaledNumber};
-use eebus::usecases::cob::{CobConfig, InverterKind, SetpointWrite};
+use eebus::usecases::cob::{Bounds, CobConfig, Frame, InverterKind, SetpointWrite};
 use eebus::usecases::limitation::{CsConfig, EffectiveLimit, LimitWrite, NominalMax};
 use eebus::usecases::mgcp::{self, CURTAILMENT_KEY, FeedInLimit};
 
@@ -231,11 +231,18 @@ fn one_way_in_takes_integers_floats_exact_values_and_consumer_types() {
         SetpointWrite::active(DecaWatts(-250)),
         SetpointWrite::active(-2_500)
     );
-    let cob = CobConfig::new(InverterKind::Battery, Duration::from_secs(7_200))
-        .with_failsafe(-500)
-        .with_default(ScaledNumber::new(1_234_567, -3));
-    assert_eq!(cob.failsafe, ScaledNumber::whole(-500));
-    assert_eq!(cob.default, ScaledNumber::new(1_234_567, -3));
+    let cob = CobConfig::new(
+        InverterKind::Battery,
+        Duration::from_secs(7_200),
+        Bounds::new(-5_000, 5_000.0),
+        Bounds::new(DecaWatts(-1_500), 15_000),
+    )
+    .with_failsafe(Frame::Pcc, -500)
+    .with_default(Frame::Pcc, ScaledNumber::new(1_234_567, -3));
+    let pcc = cob.frame(Frame::Pcc);
+    assert_eq!(pcc.failsafe, ScaledNumber::whole(-500));
+    assert_eq!(pcc.default, ScaledNumber::new(1_234_567, -3));
+    assert_eq!(pcc.bounds.min, ScaledNumber::whole(-15_000));
     assert_eq!(FeedInLimit::new(70, 12_000).watts(), 8_400.0);
     assert_eq!(
         FeedInLimit::new(7, DecaWatts(990)).scaled(),

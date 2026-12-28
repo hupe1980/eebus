@@ -35,7 +35,6 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -60,12 +59,6 @@ pub const TRANSITION_STAGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// §12.1.3.2: resend after thirty seconds; if the second attempt is also unanswered,
 /// close the connection and try again on a fresh one.
 pub const STATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long a node has to answer a `keyMaterialState` (§12.1.3.3).
-pub const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
-
-/// How often a node may dial a peer for the sole purpose of updating key material.
-pub const UPDATE_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Which of a node's certificates an entry describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,71 +316,88 @@ impl OwnKeys {
 /// What changed about a peer's key material.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyUpdate {
-    /// SKIs now to be trusted for this peer.
+    /// SKIs now trusted for this peer.
     pub trust: Vec<Ski>,
-    /// SKIs no longer to be trusted: retired, or simply gone from the announcement.
+    /// SKIs no longer trusted: retired, or simply gone from the announcement.
     pub untrust: Vec<Ski>,
-    /// Whether the announcement was newer than what was held.
-    pub advanced: bool,
 }
 
-/// What this node knows about one peer's key material.
+/// The SKIs one peer is trusted under, and how current that knowledge is.
 ///
-/// Kept per peer, and persisted with the trust store: the whole point is that a device
-/// switched off for a month still recognises the peer when it comes back.
-#[derive(Clone, Debug, Default)]
+/// A peer is one device, and a renewal gives it a second SKI for a while. Holding both here,
+/// in the peer's own trust record, is what makes the renewal inherit everything the peer was
+/// trusted *with*: §12.1.3.3 has foreign SKIs "stored together with the trust level of the
+/// sender". It is persisted with the record, so a device switched off for a month still
+/// recognises the peer when it comes back.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerKeys {
+    ski: Ski,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    other_ski: Option<Ski>,
+    #[serde(default)]
     update_counter: u16,
-    trusted: Vec<(u16, Ski)>,
 }
 
 impl PeerKeys {
-    /// Nothing known yet: counter zero, nothing trusted through this mechanism.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// What was stored when this peer was last heard from.
-    pub fn from_stored(update_counter: u16, trusted: impl IntoIterator<Item = (u16, Ski)>) -> Self {
+    /// A peer known by one SKI, whose key-material announcement has not been seen.
+    pub fn new(ski: Ski) -> Self {
         Self {
-            update_counter,
-            trusted: trusted.into_iter().collect(),
+            ski,
+            other_ski: None,
+            update_counter: 0,
         }
     }
 
-    /// The `updateCounter` last accepted from this peer.
+    /// The SKI the peer presents.
+    pub fn ski(&self) -> Ski {
+        self.ski
+    }
+
+    /// Every SKI trusted for this peer: the one it presents, and during a renewal the other
+    /// one, successor or outgoing.
+    pub fn skis(&self) -> impl Iterator<Item = Ski> + use<> {
+        [Some(self.ski), self.other_ski].into_iter().flatten()
+    }
+
+    /// Whether a SKI is one of this peer's.
+    pub fn contains(&self, ski: &Ski) -> bool {
+        self.skis().any(|held| held == *ski)
+    }
+
+    /// The `updateCounter` last accepted from this peer, zero before the first.
+    ///
+    /// §12.1.3.4: a higher one in a `hello` is the signal to ask for the rest with a
+    /// `keyMaterialStateRequest` once data exchange opens.
     pub fn update_counter(&self) -> u16 {
         self.update_counter
     }
 
-    /// The SKIs trusted for this peer, with the curve each belongs to.
-    pub fn trusted(&self) -> &[(u16, Ski)] {
-        &self.trusted
+    /// Records which of its SKIs the peer has just proved, and whether that is a change.
+    ///
+    /// A peer that finishes its renewal presents the successor from then on. Both stay
+    /// trusted until it says otherwise.
+    pub fn present(&mut self, ski: &Ski) -> bool {
+        if self.other_ski != Some(*ski) {
+            return false;
+        }
+        self.other_ski = Some(core::mem::replace(&mut self.ski, *ski));
+        true
     }
 
-    /// Whether an announcement seen in the `hello` phase means this node is behind.
+    /// Applies a peer's `keyMaterialState`, and says what changed.
     ///
-    /// §12.1.3.4: a higher counter in `hello` is the signal to ask for the rest with a
-    /// `keyMaterialStateRequest` once data exchange opens.
-    pub fn is_outdated_by(&self, announced: u16) -> bool {
-        announced > self.update_counter
-    }
-
-    /// Applies a peer's `keyMaterialState`, and says what to do about it.
+    /// `negotiated_curve` is the curve of the TLS connection it arrived on, and only that
+    /// curve's certificates are taken up: §12.1.3.3 says SKIs of other curves SHOULD NOT be
+    /// trusted. Its current and successor SKIs are trusted from here on and every other one
+    /// is not, the one the connection itself runs on included: that connection stays up,
+    /// and the next one has to present a listed key.
     ///
-    /// `negotiated_curve` is the curve the TLS connection this arrived on is using. Only
-    /// the peer's certificates on *that* curve are taken up: §12.1.3.3 says SKIs of other
-    /// curves SHOULD NOT be trusted, because trusting a curve nobody has verified widens
-    /// the attack surface for no gain.
+    /// Returns [`None`], and changes nothing, for a message that cannot be acted on: a
+    /// counter that has gone backwards, which §12.1.3.4 says SHALL be ignored, or no current
+    /// certificate on the curve the peer is using at this moment.
     ///
-    /// Returns [`None`] when the counter has gone *backwards*, which is what a replay
-    /// looks like and which §12.1.3.4 does not treat as trustworthy.
-    ///
-    /// An announcement at the counter already held is applied, with
-    /// [`KeyUpdate::advanced`] false: a node that reconnects and restates an unchanged
-    /// key set has to be able to re-synchronise a peer that lost its store, and the
-    /// counter is a staleness hint rather than an access control — the message arrives
-    /// over a connection the peer's current certificate already authenticated.
+    /// An announcement at the counter already held is applied: a peer that restates an
+    /// unchanged key set re-synchronises a node that lost part of its store.
     pub fn apply(
         &mut self,
         message: &super::KeyMaterialState,
@@ -397,63 +407,34 @@ impl PeerKeys {
         if announced < self.update_counter {
             return None;
         }
-
-        let mut update = KeyUpdate {
-            advanced: announced > self.update_counter,
-            ..KeyUpdate::default()
+        let find = |wanted: KeyState| {
+            message
+                .entry
+                .iter()
+                .flatten()
+                .filter(|entry| entry.curve == Some(negotiated_curve))
+                .filter(|entry| {
+                    entry.current_state.as_ref().map(KeyState::from_model) == Some(wanted)
+                })
+                .find_map(|entry| entry.ski.as_deref()?.parse::<Ski>().ok())
         };
+        let current = find(KeyState::Current)?;
+        let successor = find(KeyState::Successor).filter(|ski| *ski != current);
 
-        let mut keep: Vec<(u16, Ski)> = Vec::new();
-        for entry in message.entry.iter().flatten() {
-            let (Some(state), Some(curve), Some(ski)) = (
-                entry.current_state.as_ref().map(KeyState::from_model),
-                entry.curve,
-                entry.ski.as_deref().and_then(|s| s.parse::<Ski>().ok()),
-            ) else {
-                continue;
-            };
-            if curve != negotiated_curve {
-                continue;
-            }
-            match state {
-                // §12.1.3.3: current and successor are trusted; a predecessor is not.
-                KeyState::Current | KeyState::Successor => keep.push((curve, ski)),
-                KeyState::Predecessor => {}
-            }
-        }
-
-        for (curve, ski) in &keep {
-            if !self.trusted.contains(&(*curve, *ski)) {
-                update.trust.push(*ski);
-            }
-        }
-        // "A SHIP node SHALL NOT trust foreign key material of a SHIP node that is not
-        // contained in the received keyMaterialState anymore." Only for the curve this
-        // message speaks for: it says nothing about the others.
-        for (curve, ski) in &self.trusted {
-            if *curve == negotiated_curve && !keep.contains(&(*curve, *ski)) {
-                update.untrust.push(*ski);
-            }
-        }
-
-        self.trusted.retain(|(curve, _)| *curve != negotiated_curve);
-        self.trusted.extend(keep);
-        self.update_counter = announced;
+        let mut keys = Self {
+            ski: current,
+            other_ski: successor,
+            update_counter: announced,
+        };
+        // Which of the two the peer presents is what it proved, not what it announces.
+        keys.present(&self.ski);
+        let update = KeyUpdate {
+            trust: keys.skis().filter(|ski| !self.contains(ski)).collect(),
+            untrust: self.skis().filter(|ski| !keys.contains(ski)).collect(),
+        };
+        *self = keys;
         Some(update)
     }
-}
-
-/// Reads a SKI out of a key-material entry.
-///
-/// The hex is uppercase on the wire from SHIP 1.1.0 onwards, and lowercase from peers
-/// that predate it; both parse.
-pub fn entry_ski(entry: &KeyMaterialStateEntry) -> Option<Ski> {
-    entry.ski.as_deref()?.parse().ok()
-}
-
-/// A SKI as SHIP 1.1.0 writes it: forty uppercase hex digits.
-pub fn ski_text(ski: &Ski) -> String {
-    ski.to_txt_value()
 }
 
 #[cfg(test)]
@@ -541,14 +522,12 @@ mod tests {
     /// §12.1.3.3: current and successor are trusted; a predecessor is untrusted.
     #[test]
     fn a_peer_takes_up_the_new_key_and_drops_the_retired_one() {
-        let mut peer = PeerKeys::new();
+        let mut peer = PeerKeys::new(ski(1));
         let mut theirs = OwnKeys::new(ski(1));
 
-        let update = peer
-            .apply(&theirs.to_message(), CURVE_SECP256R1)
-            .expect("a first announcement is news");
-        assert_eq!(update.trust, alloc::vec![ski(1)]);
-        assert!(update.untrust.is_empty());
+        let update = peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
+        assert_eq!(update, KeyUpdate::default(), "nothing new");
+        assert_eq!(peer.update_counter(), 1);
 
         theirs.begin_update(ski(2)).unwrap();
         let update = peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
@@ -558,6 +537,7 @@ mod tests {
             "the successor is trusted early"
         );
         assert!(update.untrust.is_empty(), "the current key still works");
+        assert_eq!(peer.ski(), ski(1), "and is still the one presented");
 
         theirs.complete_update();
         let update = peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
@@ -567,7 +547,22 @@ mod tests {
             alloc::vec![ski(1)],
             "the predecessor is dropped"
         );
-        assert_eq!(peer.trusted(), &[(CURVE_SECP256R1, ski(2))]);
+        assert_eq!(peer.skis().collect::<Vec<_>>(), [ski(2)]);
+    }
+
+    /// A peer that reconnects with its successor is presenting it from then on.
+    #[test]
+    fn the_presented_key_follows_what_the_peer_proves() {
+        let mut theirs = OwnKeys::new(ski(1));
+        theirs.begin_update(ski(2)).unwrap();
+        let mut peer = PeerKeys::new(ski(1));
+        peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
+
+        assert!(peer.present(&ski(2)));
+        assert_eq!(peer.ski(), ski(2));
+        assert!(peer.contains(&ski(1)), "until the peer retires it");
+        assert!(!peer.present(&ski(2)), "no change");
+        assert!(!peer.present(&ski(9)), "and not one of its keys");
     }
 
     /// §12.1.3.3: a certificate for a curve this connection is not using is not taken up.
@@ -578,14 +573,9 @@ mod tests {
         let mut theirs = OwnKeys::new(ski(1));
         theirs.add_curve(ski(9), BRAINPOOL_P256R1).unwrap();
 
-        let mut peer = PeerKeys::new();
-        let update = peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
-        assert_eq!(
-            update.trust,
-            alloc::vec![ski(1)],
-            "only the negotiated curve's key"
-        );
-        assert_eq!(peer.trusted().len(), 1);
+        let mut peer = PeerKeys::new(ski(1));
+        peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
+        assert!(!peer.contains(&ski(9)), "only the negotiated curve's key");
     }
 
     /// §12.1.3.4: a counter that went backwards is what a replay looks like.
@@ -593,41 +583,26 @@ mod tests {
     fn an_older_announcement_is_refused() {
         let mut theirs = OwnKeys::new(ski(1));
         theirs.begin_update(ski(2)).unwrap();
-        let newer = theirs.to_message();
 
-        let mut peer = PeerKeys::new();
-        peer.apply(&newer, CURVE_SECP256R1).unwrap();
+        let mut peer = PeerKeys::new(ski(1));
+        peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
 
         let stale = OwnKeys::new(ski(3)).to_message();
         assert!(
             peer.apply(&stale, CURVE_SECP256R1).is_none(),
             "a replayed announcement is not a certificate update"
         );
-        assert!(!peer.trusted().iter().any(|(_, s)| *s == ski(3)));
+        assert!(!peer.contains(&ski(3)));
     }
 
-    /// The `hello` counter is what tells a returning peer it has fallen behind.
+    /// A message with nothing for the curve it arrived over contradicts the connection that
+    /// carried it, and is not acted on.
     #[test]
-    fn a_higher_counter_in_hello_means_there_is_something_to_ask_for() {
+    fn an_announcement_without_the_negotiated_curve_changes_nothing() {
         let mut theirs = OwnKeys::new(ski(1));
-        let mut peer = PeerKeys::new();
-        peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
-
-        assert!(!peer.is_outdated_by(theirs.update_counter()));
-        theirs.begin_update(ski(2)).unwrap();
-        assert!(peer.is_outdated_by(theirs.update_counter()));
-    }
-
-    /// Dropping a curve is a certificate update, and takes the trust with it.
-    #[test]
-    fn dropping_a_curve_untrusts_what_was_on_it() {
-        let mut theirs = OwnKeys::new(ski(1));
-        let mut peer = PeerKeys::new();
-        peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
-
+        let mut peer = PeerKeys::new(ski(1));
         assert!(theirs.drop_curve(CURVE_SECP256R1));
-        let update = peer.apply(&theirs.to_message(), CURVE_SECP256R1).unwrap();
-        assert_eq!(update.untrust, alloc::vec![ski(1)]);
-        assert!(peer.trusted().is_empty());
+        assert!(peer.apply(&theirs.to_message(), CURVE_SECP256R1).is_none());
+        assert_eq!(peer, PeerKeys::new(ski(1)));
     }
 }

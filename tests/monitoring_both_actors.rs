@@ -94,6 +94,7 @@ impl Pair {
         self.settle();
 
         let device = self.unit_engine.device().address().clone();
+        self.manager.subscribe_to_discovery(&device, self.now);
         let remote = self.manager.peer(&device).expect("the heat pump");
         let peer = monitoring::locate(
             remote,
@@ -125,10 +126,11 @@ impl Pair {
             let events: Vec<SpineEvent> =
                 core::iter::from_fn(|| self.manager.poll_event()).collect();
             for event in &events {
-                if let Some(event) = self.appliance.handle_event(event) {
-                    self.events.push(event);
-                    moved = true;
-                }
+                let events = self
+                    .appliance
+                    .handle_event(&mut self.manager, event, self.now);
+                moved |= !events.is_empty();
+                self.events.extend(events);
             }
             let _: Vec<SpineEvent> =
                 core::iter::from_fn(|| self.unit_engine.poll_event()).collect();
@@ -184,7 +186,64 @@ fn the_appliance_commissions_a_unit_and_then_reads_it() {
     );
 }
 
-/// A reading whose description never arrived is dropped rather than guessed at.
+/// A heat pump removes its entity and adds it again a second later at the same address
+/// (Vaillant's does). Its subscriptions went with it, so without starting over the last
+/// reading would stand forever.
+#[test]
+fn a_unit_that_comes_back_is_read_again() {
+    for at_once in [false, true] {
+        let mut pair = Pair::new();
+        pair.unit.set(&Measurand::total_power(), 2_300.0);
+        let (electrical, measurement) =
+            (pair.electrical_connection.clone(), pair.measurement.clone());
+        pair.unit
+            .publish(&mut pair.unit_engine, &electrical, &measurement);
+        pair.commission();
+        let unit = pair.unit();
+        assert_eq!(
+            pair.appliance.readings(&unit).unwrap().total_power(),
+            Some(2_300.0)
+        );
+        pair.events.clear();
+
+        let mut removed = pair
+            .unit_engine
+            .remove_entity(&[1], pair.now)
+            .expect("there");
+        if !at_once {
+            pair.settle();
+            assert_eq!(
+                pair.events,
+                [MonitoringEvent::UnitLost { unit: unit.clone() }]
+            );
+            assert_eq!(
+                pair.appliance.readings(&unit).unwrap().total_power(),
+                None,
+                "a reading of something that is not there"
+            );
+        }
+        pair.unit_engine
+            .add_entity(removed.remove(0), pair.now)
+            .expect("free");
+        pair.settle();
+        assert!(
+            pair.events
+                .contains(&MonitoringEvent::UnitDescribed { unit: unit.clone() })
+        );
+
+        pair.unit.set(&Measurand::total_power(), 900.0);
+        pair.unit
+            .notify(&mut pair.unit_engine, &measurement, pair.now);
+        pair.settle();
+        assert_eq!(
+            pair.appliance.readings(&unit).unwrap().total_power(),
+            Some(900.0),
+            "at once: {at_once}"
+        );
+    }
+}
+
+/// A reading that was never described has no meaning, and is not given one.
 #[test]
 fn a_value_without_a_description_is_not_invented() {
     let mut pair = Pair::new();
@@ -413,10 +472,11 @@ impl GridPair {
             let events: Vec<SpineEvent> =
                 core::iter::from_fn(|| self.manager.poll_event()).collect();
             for event in &events {
-                if let Some(event) = self.appliance.handle_event(event) {
-                    self.events.push(event);
-                    moved = true;
-                }
+                let events = self
+                    .appliance
+                    .handle_event(&mut self.manager, event, self.now);
+                moved |= !events.is_empty();
+                self.events.extend(events);
             }
             let _: Vec<SpineEvent> =
                 core::iter::from_fn(|| self.unit_engine.poll_event()).collect();
@@ -607,7 +667,7 @@ fn a_connection_point_serving_only_scenario_one_is_still_located_and_read() {
             }
             while let Some(event) = manager.poll_event() {
                 moved = true;
-                events.extend(appliance.handle_event(&event));
+                events.extend(appliance.handle_event(manager, &event, now));
             }
             while unit_engine.poll_event().is_some() {
                 moved = true;

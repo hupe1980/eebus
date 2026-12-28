@@ -417,8 +417,8 @@ fn every_capture_is_resolved_by_an_engine() {
 /// `overloadProtectionByEvChargingCurrentCurtailment`, which is a use case this crate
 /// implements both halves of.
 ///
-/// Before D67 the engine required the address and dropped the whole entry without it, so
-/// both devices resolved to *zero* use cases and neither could ever have been located.
+/// An engine that required the address would drop the whole entry, resolve both devices to
+/// *zero* use cases and locate neither.
 /// The count is asserted in both directions: a third such device is worth noticing, and so
 /// is one of these two starting to send an address.
 #[test]
@@ -692,8 +692,7 @@ fn the_charging_summary_is_located_on_every_wallbox_that_announces_it() {
 /// §7.1.1.2 fixes the shape `d:_(i:<IANA PEN>|n:<vendor>)_<unique>`, and `evcc` — which is
 /// `eebus-go`, which is much of the deployed base — announces `d:_i:EVCC_HEMS-…`: the `i:`
 /// marker without a PEN behind it. Refusing that means refusing to talk to it, so the crate
-/// does what D52 did with the restricted address type — tolerates it and *measures* the
-/// gap, so a third instance is a failing test rather than a discovery.
+/// tolerates it, as it does the restricted address type, and *measures* the gap, so a third instance is a failing test rather than a discovery.
 ///
 /// What is enforced instead is the part that protects this node: an address is a routing
 /// key and a stored identity, so it has to be bounded and printable.

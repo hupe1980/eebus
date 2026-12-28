@@ -35,20 +35,26 @@
 //! accounting the *car's* rather than something inferred from the wallbox's power curve.
 //!
 //! ```
-//! use eebus::usecases::emobility::evcs::{ChargingSummary, Share};
+//! use core::time::Duration;
+//! use eebus::usecases::emobility::evcs::{ChargingSummary, Period, Share};
 //! use eebus::model::Currency;
 //!
-//! // 18 kWh, €4.20, three quarters of it off the roof and nearly free.
-//! let summary = ChargingSummary::new(18_000.0, 4.20, Currency::EUR)
-//!     .from_grid(Share::new(25.0, 90.0))
-//!     .self_produced(Share::new(75.0, 10.0));
+//! // Plugged in three hours ago: 18 kWh, €4.20, three quarters of it off the roof.
+//! let summary = ChargingSummary::new(
+//!     Period::since(Duration::from_secs(3 * 3_600)),
+//!     18_000.0,
+//!     4.20,
+//!     Currency::EUR,
+//!     Share::new(25.0, 90.0), // from the grid
+//!     Share::new(75.0, 10.0), // self-produced
+//! );
 //!
 //! assert_eq!(summary.grid_energy_wh(), Some(4_500.0));
 //! assert_eq!(summary.self_produced_energy_wh(), Some(13_500.0));
 //!
 //! // And it survives the wire.
 //! let read = ChargingSummary::read(&summary.write()).expect("a summary");
-//! assert_eq!(read.energy_wh, summary.energy_wh);
+//! assert_eq!(read, summary);
 //! ```
 //!
 //! # Not a bill
@@ -57,15 +63,18 @@
 //! may also contain approximated values". It is what a driver is shown, not what anybody
 //! is invoiced.
 
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use crate::model::{
-    BillConstraintsData, BillConstraintsListData, BillCostId, BillCostType, BillData,
-    BillDataPosition, BillDataPositionCost, BillDataPositionValue, BillDataTotal,
+    AbsoluteOrRelativeTime, BillConstraintsData, BillConstraintsListData, BillCostId, BillCostType,
+    BillData, BillDataPosition, BillDataPositionCost, BillDataPositionValue, BillDataTotal,
     BillDataTotalCost, BillDataTotalValue, BillDescriptionData, BillDescriptionListData, BillId,
     BillListData, BillPositionId, BillPositionType, BillType, BillValueId, CmdData, Currency,
-    EntityType, FeatureType, Function, Role, ScaledNumber, UnitOfMeasurement,
+    EntityType, FeatureType, Function, Role, ScaledNumber, TimePeriod, UnitOfMeasurement,
+    format_iso8601_duration, parse_iso8601_duration,
 };
 use crate::spine::{LocalFeature, Operations};
 use crate::usecases::descriptor::{ActorRole, FunctionUse, Scenario, Support, UseCaseDescriptor};
@@ -217,6 +226,68 @@ impl Share {
     }
 }
 
+/// When a session took place, counted back from the message that carries it.
+///
+/// Table 8 fixes both ends to `xs:duration`, and a relative time in the past is a negative
+/// one (SPINE Resource Specification §3.10.2.3): a session that began three hours ago and
+/// is still going is `-PT3H` to `PT0S`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Period {
+    /// How long ago the car was connected.
+    pub started_ago: Duration,
+    /// How long ago the session ended; zero while it is going on.
+    pub ended_ago: Duration,
+}
+
+impl Period {
+    /// A session that began this long ago and lasts until now.
+    pub fn since(started_ago: Duration) -> Self {
+        Self {
+            started_ago,
+            ended_ago: Duration::ZERO,
+        }
+    }
+
+    /// A session that ended this long ago.
+    #[must_use]
+    pub fn until(mut self, ended_ago: Duration) -> Self {
+        self.ended_ago = ended_ago;
+        self
+    }
+
+    fn write(self) -> TimePeriod {
+        TimePeriod {
+            start_time: Some(past(self.started_ago)),
+            end_time: Some(past(self.ended_ago)),
+        }
+    }
+
+    fn read(period: &TimePeriod) -> Option<Self> {
+        Some(Self {
+            started_ago: ago(period.start_time.as_ref()?)?,
+            ended_ago: ago(period.end_time.as_ref()?)?,
+        })
+    }
+}
+
+fn past(ago: Duration) -> AbsoluteOrRelativeTime {
+    let span = format_iso8601_duration(ago);
+    if ago.is_zero() {
+        span.as_str().into()
+    } else {
+        format!("-{span}").as_str().into()
+    }
+}
+
+/// [`None`] for a timestamp and for a time still to come.
+fn ago(time: &AbsoluteOrRelativeTime) -> Option<Duration> {
+    let text = time.as_str();
+    match text.strip_prefix('-') {
+        Some(span) => parse_iso8601_duration(span),
+        None => parse_iso8601_duration(text).filter(Duration::is_zero),
+    }
+}
+
 /// What a charging session came to.
 ///
 /// Everything since the car was connected [EVCS-007], and the wallbox has to be able to
@@ -224,45 +295,44 @@ impl Share {
 /// after the cable comes out is still a summary, not a late message.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChargingSummary {
+    /// When the session took place. [`None`] only where a peer left it out.
+    pub period: Option<Period>,
     /// The total energy delivered, in watt-hours [EVCS-002]. Table 8 fixes the unit.
     pub energy_wh: f64,
     /// The total cost [EVCS-001], in [`currency`](Self::currency).
     pub cost: f64,
     /// The currency the cost is in.
     pub currency: Currency,
-    /// The share that came from the grid [EVCS-005], [EVCS-006].
+    /// The share that came from the grid [EVCS-005], [EVCS-006]. [`None`] only where a
+    /// peer left it out.
     pub from_grid: Option<Share>,
     /// The share that came from the building's own generation [EVCS-003], [EVCS-004].
+    /// [`None`] only where a peer left it out.
     pub self_produced: Option<Share>,
     /// The `billId` it belongs to. [`BILL_ID`] unless a peer's was read first.
     pub bill: BillId,
 }
 
 impl ChargingSummary {
-    /// A session's totals, with no split yet.
-    pub fn new(energy_wh: f64, cost: f64, currency: Currency) -> Self {
+    /// A session with everything Table 8 makes mandatory: its period, its totals and both
+    /// shares. A building that generates nothing says `Share::new(0.0, 0.0)`.
+    pub fn new(
+        period: Period,
+        energy_wh: f64,
+        cost: f64,
+        currency: Currency,
+        from_grid: Share,
+        self_produced: Share,
+    ) -> Self {
         Self {
+            period: Some(period),
             energy_wh,
             cost,
             currency,
-            from_grid: None,
-            self_produced: None,
+            from_grid: Some(from_grid),
+            self_produced: Some(self_produced),
             bill: BILL_ID,
         }
-    }
-
-    /// Records the grid's share.
-    #[must_use]
-    pub fn from_grid(mut self, share: Share) -> Self {
-        self.from_grid = Some(share);
-        self
-    }
-
-    /// Records the roof's share.
-    #[must_use]
-    pub fn self_produced(mut self, share: Share) -> Self {
-        self.self_produced = Some(share);
-        self
     }
 
     /// Addresses it to the `billId` this peer publishes, rather than to this crate's.
@@ -307,9 +377,9 @@ impl ChargingSummary {
 
     /// Builds the `billListData` an Energy Broker writes (Table 8).
     ///
-    /// Every element Table 8 marks `M \W` is here; a share that was not recorded produces
-    /// no position rather than a position of zero, because "no self-production was
-    /// measured" and "none was used" are different claims.
+    /// Every element Table 8 marks `M \W` is here for a summary built with
+    /// [`new`](Self::new). One read from a peer that left something out leaves it out
+    /// again: a missing share is not a share of zero.
     pub fn write(&self) -> CmdData {
         let mut position = Vec::new();
         if let Some(grid) = self.from_grid {
@@ -324,6 +394,7 @@ impl ChargingSummary {
                 bill_id: Some(self.bill),
                 bill_type: Some(SUMMARY),
                 total: Some(BillDataTotal {
+                    time_period: self.period.map(Period::write),
                     value: Some(vec![BillDataTotalValue {
                         value_id: Some(TOTAL_VALUE),
                         unit: Some(UnitOfMeasurement::Wh),
@@ -395,6 +466,7 @@ impl ChargingSummary {
             .find(|cost| cost.cost_type.as_ref() == Some(&BillCostType::AbsolutePrice))?;
 
         let mut summary = Self {
+            period: total.time_period.as_ref().and_then(Period::read),
             energy_wh: value.value.as_ref().and_then(ScaledNumber::to_f64)?,
             cost: cost.cost.as_ref().and_then(ScaledNumber::to_f64)?,
             currency: cost.currency.clone()?,
@@ -550,9 +622,14 @@ mod tests {
     use super::*;
 
     fn a_session() -> ChargingSummary {
-        ChargingSummary::new(18_000.0, 4.20, Currency::EUR)
-            .from_grid(Share::new(25.0, 90.0))
-            .self_produced(Share::new(75.0, 10.0))
+        ChargingSummary::new(
+            Period::since(Duration::from_secs(3 * 3_600)).until(Duration::from_secs(30)),
+            18_000.0,
+            4.20,
+            Currency::EUR,
+            Share::new(25.0, 90.0),
+            Share::new(75.0, 10.0),
+        )
     }
 
     /// [EVCS-001] to [EVCS-006]: the totals and both shares survive the round trip.
@@ -593,12 +670,24 @@ mod tests {
             Some(&BillCostType::AbsolutePrice)
         );
         assert_eq!(entry.position.as_ref().unwrap().len(), 2);
+        // The past is a negative duration (SPINE Resource Specification §3.10.2.3).
+        let period = total
+            .time_period
+            .as_ref()
+            .expect("Table 8 makes it mandatory");
+        assert_eq!(period.start_time.as_ref().unwrap().as_str(), "-PT3H");
+        assert_eq!(period.end_time.as_ref().unwrap().as_str(), "-PT30S");
     }
 
-    /// A share that was never measured produces no position, rather than a zero.
+    /// What a peer left out stays absent, rather than becoming a zero.
     #[test]
-    fn an_unmeasured_share_is_absent_rather_than_zero() {
-        let summary = ChargingSummary::new(18_000.0, 4.20, Currency::EUR);
+    fn a_share_a_peer_left_out_is_absent_rather_than_zero() {
+        let summary = ChargingSummary {
+            period: None,
+            from_grid: None,
+            self_produced: None,
+            ..a_session()
+        };
         let CmdData::BillListData(list) = summary.write() else {
             panic!("expected billListData");
         };
@@ -611,6 +700,7 @@ mod tests {
         );
 
         let read = ChargingSummary::read(&summary.write()).expect("a summary");
+        assert_eq!(read.period, None);
         assert_eq!(read.self_produced_energy_wh(), None);
         assert!(!read.shares_add_up());
     }

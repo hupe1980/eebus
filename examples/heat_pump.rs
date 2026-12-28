@@ -109,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     } else {
         for peer in trust.peers() {
-            println!("trusting {}", peer.ski.to_display_string());
+            println!("trusting {}", peer.ski().to_display_string());
         }
         println!();
     }
@@ -152,7 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let now = hub.now();
-    let mut actor = actor.install(hub.engine_mut(), now);
+    let mut actor = actor.install(hub.engine_mut(), now)?;
     report(&actor);
 
     // A person at a terminal, standing in for the button on a real device.
@@ -194,15 +194,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("[pump] {ski} is {}", device.as_str());
             }
             HubEvent::Spine(event) => {
-                let decision = actor
-                    .handle_event_with(hub.engine_mut(), &event, now, |write| decide(write, floor));
-                if let Some(decision) = decision {
-                    announce_decision(&decision);
+                let decisions =
+                    actor.handle_event_with(hub.engine_mut(), &event, now, |_, write| {
+                        decide(write, floor)
+                    });
+                for decision in &decisions {
+                    announce_decision(decision);
                     report(&actor);
                 }
             }
             HubEvent::Tick => {
-                if let Some(decision) = actor.handle_timeout(hub.engine_mut(), now) {
+                for decision in actor.handle_timeout(hub.engine_mut(), now) {
                     announce_decision(&decision);
                     report(&actor);
                 }
@@ -291,7 +293,7 @@ fn announce_decision(decision: &CsEvent) {
             println!("[pump] a failsafe write was {outcome:?}")
         }
         CsEvent::GuardIdentified { .. } => println!("[pump] the Energy Guard has both bindings"),
-        CsEvent::StateChanged { from, to } => println!("[pump] {from} → {to}"),
+        CsEvent::StateChanged { from, to, .. } => println!("[pump] {from} → {to}"),
         // The crate keeps adding events; a consumer that does not need them says so.
         _ => {}
     }
@@ -321,18 +323,19 @@ fn build(failsafe: f64, nominal: f64) -> (Engine, ControllableSystemBuilder) {
     let mut engine = Engine::new(device);
     engine.add_use_case([1], 1, &lpc::CONTROLLABLE_SYSTEM);
 
-    let actor = ControllableSystemActor::builder(
+    let actor = ControllableSystemActor::builder(CsFeatures {
+        load_control,
+        device_configuration: configuration,
+        device_diagnosis: diagnosis,
+        device_diagnosis_client: diagnosis_client,
+    })
+    .serving(
+        lpc::DIRECTION,
         ControllableSystem::new(
             CsConfig::new(failsafe, Duration::from_secs(2 * 3_600)).with_nominal_max(nominal),
             Duration::ZERO,
-        ),
-        lpc::DIRECTION,
-        CsFeatures {
-            load_control,
-            device_configuration: configuration,
-            device_diagnosis: diagnosis,
-            device_diagnosis_client: diagnosis_client,
-        },
+        )
+        .unwrap(),
     )
     .with_electrical_connection(electrical);
     (engine, actor)

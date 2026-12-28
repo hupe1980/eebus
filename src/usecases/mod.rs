@@ -54,7 +54,7 @@
 //! | does not | every use case in [`hvac`], including all six that write |
 //!
 //! So [`crate::spine::WriteBinding`] is per feature, and the constructors here set it.
-
+//!
 //! # Driving an actor
 //!
 //! Every actor here is driven the same way, from the loop that owns the engine:
@@ -79,11 +79,18 @@
 //! worth more than a uniform signature that would make every caller unwrap a `Some` that
 //! is always there.
 //!
-//! `handle_event` returns what the actor made of one engine event: an `Option` almost
-//! everywhere, and a `Vec` from [`hvac::HvacApplianceActor`] alone. That is the payloads
-//! rather than a taste: one `hvacSystemFunctionListData` carries every system function the
-//! appliance has, so a single notification legitimately moves a room's heating *and* its
-//! cooling, and there is no one event to return.
+//! `handle_event` returns what the actor made of one engine event. An actor that follows
+//! several units, or reads lists that describe several things, returns a `Vec`:
+//! [`hvac::HvacApplianceActor`], [`monitoring::MonitoringApplianceActor`] and
+//! [`emobility::charging::OverloadGuardActor`]. One message can move a room's heating and its
+//! cooling, and one departing device can take several units along. The others return an
+//! `Option`.
+//!
+//! An actor that follows a unit of a peer keeps following it when the peer removes the
+//! entity and adds it again: it says that the unit is gone, and binds, subscribes and reads
+//! again once it is back. Subscribe to the peer's discovery with
+//! [`Engine::subscribe_to_discovery`](crate::spine::Engine::subscribe_to_discovery) so that
+//! the engine hears of either; the runtime does so for every peer.
 //!
 //! A driver with several actors on one engine folds what they report and sleeps until the
 //! earliest, then hands the same `now` to each `handle_timeout`. Order does not matter
@@ -114,6 +121,7 @@ pub mod addressing;
 pub mod cob;
 pub mod descriptor;
 pub mod emobility;
+mod exchange;
 pub mod hvac;
 pub mod limitation;
 pub mod lpc;
@@ -129,4 +137,5 @@ pub mod signals;
 mod unit;
 
 pub use descriptor::{ActorRole, Delivery, FunctionUse, Scenario, Support, UseCaseDescriptor};
+pub use exchange::{publish_entries, write_entries};
 pub use unit::UnitId;

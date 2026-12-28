@@ -1,8 +1,9 @@
 +++
 title = "Status"
-description = "What eebus has proven, how each claim is checked, and what is not proven yet."
+description = "What eebus has proven, the test or CI job behind each claim, and what is not proven."
 weight = 133
 [extra]
+seo_title = "Status: what is proven"
 group = "Project"
 +++
 
@@ -19,6 +20,7 @@ the command or CI job that proves it, and what is not proven.
 | Another implementation accepts what this crate sends, and the reverse | CI runs `eebus-go` at a pinned revision over TLS: its control box limits this crate's heat pump (LPC) and inverter (LPP), and this crate's control box limits both directions of an `eebus-go` device and leaves it holding the box's failsafe values |
 | Malformed input does not crash the stack | CI fuzzes SHIP frames, SPINE datagrams and the engine: briefly on every pull request, for ten minutes per target every night |
 | The core runs on a microcontroller | CI runs the `no_std` core on a Cortex-M4F under QEMU, with flash, RAM, heap and stack held to a budget. See [Embedded targets](@/docs/embedded.md) |
+| The merge rules and the limitation state machine are pinned by their tests | `scripts/mutants-check.sh` changes the code of both and compares what no test notices with a committed list, each entry with its reason |
 | The examples work over real sockets | CI runs `cargo xtask simulators`: a control box and a heat pump exchange limits and failsafe values over TLS |
 
 ### The control box suite
@@ -49,7 +51,7 @@ communication fault, and the EEBUS test cases for the Energy Guard. Each test na
 - **Breadth of interoperability.** One independent implementation, and only for LPC and
   LPP. MPC, MGCP and the other use cases have no interop evidence. No real control box,
   heat pump or inverter is in CI.
-- **The FNN test cases.** The FNN *Testfallspezifikation Steuerbox* is not public and has
-  not been run. For protocol conformance it defers to the EEBUS test specifications, which
-  are covered.
+- **The FNN test cases.** The FNN *Testfallspezifikation Steuerbox* is available to members
+  or for purchase, and has not been run. For protocol conformance it defers to the EEBUS
+  test specifications; [Conformance](@/docs/conformance.md) counts what is covered.
 - **The Pairing Service.** It is implemented, but none of its test cases is cited.

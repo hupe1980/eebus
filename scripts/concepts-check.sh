@@ -3,6 +3,8 @@
 # 1. Every roadmap item (### `#anchor`) in concepts/ROADMAP.md names one spec folder on a
 #    **Specified as:** line, and every folder under specs/ (outside archive/) is named once.
 # 2. Nothing published cites a path into concepts/, specs/ or .specify/: its reader cannot open it.
+# 3. A count in concepts/ is one the tests hold (tests/generated_model_size.rs,
+#    tests/conformance.rs) and agrees with them; a version or a test total is not written there.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0; roadmap=concepts/ROADMAP.md
@@ -20,5 +22,18 @@ for d in specs/[0-9][0-9][0-9]-*/; do
 done
 leaks=$(grep -rnE '(^|[^A-Za-z0-9_-])(concepts/|specs/|\.specify/)' src README.md site/content tests examples 2>/dev/null || true)
 [ -z "$leaks" ] || { echo "✗ the published tree cites a path its reader does not have:" >&2; echo "$leaks" | sed 's/^/  /' >&2; fail=1; }
+# DECISIONS.md is a dated record, so its numbers are allowed to be history.
+notes=$(ls concepts/*.md | grep -v DECISIONS.md)
+held() { sed -nE "s/^const $1: usize = ([0-9]+);/\1/p" tests/generated_model_size.rs; }
+wrong() { # <phrase after the number> <the number that is right>
+    # shellcheck disable=SC2086
+    grep -nE "\b[0-9]+ $1" $notes | grep -vE "\b$2 $1" || true
+}
+stale=$(wrong '(generated )?SPINE types' "$(held SPINE_TYPES)"
+        wrong 'SHIP messages' "$(held SHIP_TYPES)"
+        wrong 'RFE functions\b' "$(held RESTRICTED_FUNCTIONS)"
+        # shellcheck disable=SC2086
+        grep -nE '\bv?[0-9]+\.[0-9]+\.[0-9]+ in the tree|versions? published|releases published|[0-9]+ `#\[test\]`|[0-9]+ (documentation tests|executions)' $notes || true)
+[ -z "$stale" ] || { echo "✗ a count in concepts/ is wrong, or is one nothing holds:" >&2; echo "$stale" | sed 's/^/  /' >&2; fail=1; }
 [ "$fail" -eq 0 ] || exit 1
 echo "✓ $items roadmap items, each with its specification; no published path into concepts/, specs/ or .specify/"

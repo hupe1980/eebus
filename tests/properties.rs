@@ -212,11 +212,10 @@ proptest! {
     /// Deleting what was just written leaves what was there before.
     #[test]
     fn a_delete_undoes_the_entries_it_names(stored in measurement_list()) {
-        use rfe::ListData;
-
-        let mut emptied = stored.clone();
-        rfe::delete_entries(&mut emptied, &stored);
-        prop_assert_eq!(emptied.entries().unwrap_or_default().len(), 0);
+        let data = CmdData::MeasurementListData(stored);
+        let mut emptied = data.clone();
+        emptied.delete_restricted(&data, &[], None).unwrap();
+        prop_assert_eq!(emptied.entry_count(), 0);
     }
 
     /// A restricted read returns a subset, never something that was not stored.
@@ -232,7 +231,7 @@ proptest! {
         );
         let data = CmdData::MeasurementListData(stored.clone());
         let CmdData::MeasurementListData(narrowed) = data
-            .restrict(Some(&selectors), None)
+            .restrict(core::slice::from_ref(&selectors), None)
             .expect("the selector addresses this function")
         else {
             panic!("the function changed under a filter");
@@ -532,7 +531,7 @@ proptest! {
         let mut cs = ControllableSystem::new(
             CsConfig::new(4_200.0, Duration::from_secs(2 * 3_600)),
             Duration::ZERO,
-        );
+        ).unwrap();
         let mut now = Duration::ZERO;
 
         for (step, advance) in steps {
@@ -594,7 +593,7 @@ proptest! {
         let mut cs = ControllableSystem::new(
             CsConfig::new(4_200.0, Duration::from_secs(2 * 3_600)),
             Duration::ZERO,
-        );
+        ).unwrap();
         cs.on_heartbeat(Duration::from_secs(1));
         cs.on_limit_write(
             &LimitWrite {
@@ -627,7 +626,7 @@ proptest! {
             CsConfig::new(4_200.0, Duration::from_secs(2 * 3_600))
                 .with_contractual_max(contract),
             Duration::ZERO,
-        );
+        ).unwrap();
         cs.on_heartbeat(Duration::from_secs(1));
         cs.on_limit_write(
             &LimitWrite::active(limit),
@@ -752,23 +751,32 @@ proptest! {
     #[test]
     fn a_cob_setpoint_keeps_its_exact_value_end_to_end(value in scaled_number(), minutes in 0u64..1_000) {
         use eebus::usecases::cob::{
-            self, BatteryControl, CobConfig, ControlMode, EffectiveControl, InverterKind, SetpointWrite,
+            self, BatteryControl, Bounds, CobConfig, ControlMode, EffectiveControl, Frame, InverterKind,
+            SetpointWrite,
         };
         let write = SetpointWrite::active_for(value, Duration::from_secs(60 * minutes + 60));
         let mut inverter = BatteryControl::new(
-            CobConfig::new(InverterKind::Battery, Duration::from_secs(2 * 3_600)),
+            CobConfig::new(
+                InverterKind::Battery,
+                Duration::from_secs(2 * 3_600),
+                Bounds::new(-1e16, 1e16),
+                Bounds::new(-1e16, 1e16),
+            ),
             Duration::ZERO,
         );
         inverter.on_heartbeat(Duration::from_secs(1));
         inverter.on_control_mode(ControlMode::Power, true, Duration::from_secs(2));
 
-        let received = cob::read_setpoint_write(&cob::setpoint_write_data(&write, cob::SETPOINT_ID))
+        let received = cob::read_setpoint_write(
+            &cob::setpoint_write_data(&write, cob::POWER_SETPOINT_ID),
+            cob::POWER_SETPOINT_ID,
+        )
             .expect("a representable value is read");
         prop_assert_eq!(received, write);
-        prop_assert!(inverter.on_setpoint(&received, true, Duration::from_secs(3)).is_accepted());
+        prop_assert!(inverter.on_setpoint(Frame::Power, &received, true, Duration::from_secs(3)).is_accepted());
         prop_assert_eq!(inverter.effective(), EffectiveControl::Setpoint(value.canonical()));
 
-        let published = cob::read_setpoint_write(&cob::setpoint_data(&inverter)).expect("published");
+        let published = cob::read_setpoint_write(&cob::setpoint_data(&inverter), cob::POWER_SETPOINT_ID).expect("published");
         prop_assert_eq!(published.scaled(), value.canonical());
     }
 }
@@ -873,4 +881,240 @@ fn deep_unknown_nesting_decodes_on_a_small_stack() {
         })
         .expect("a thread");
     worker.join().expect("no stack overflow");
+}
+
+// ---- e-mobility: what a peer says about a charging current ---------------------------
+
+/// A number no device should send, about as often as one that a device would.
+fn any_number() -> impl Strategy<Value = Option<ScaledNumber>> {
+    prop_oneof![
+        3 => (-40i64..400, -1i16..=0).prop_map(|(n, s)| Some(ScaledNumber::new(n, s))),
+        1 => (any::<i64>(), any::<i16>()).prop_map(|(n, s)| Some(ScaledNumber::new(n, s))),
+        1 => Just(None),
+    ]
+}
+
+/// One of the four lists a car's charging limits are made of, with small identifiers so
+/// that entries of different lists meet.
+fn charging_payload() -> impl Strategy<Value = CmdData> {
+    use eebus::model::{
+        ElectricalConnectionId, ElectricalConnectionParameterDescriptionData,
+        ElectricalConnectionParameterDescriptionListData, ElectricalConnectionParameterId,
+        ElectricalConnectionPermittedValueSetData, ElectricalConnectionPermittedValueSetListData,
+        ElectricalConnectionPhaseName as Phase, LoadControlLimitDescriptionData,
+        LoadControlLimitDescriptionListData, LoadControlLimitType, ScaledNumberRange,
+        ScaledNumberSet, ScopeType,
+    };
+    use eebus::usecases::emobility::charging::Purpose;
+
+    let id = || proptest::option::weighted(0.9, 0u32..5);
+    let purpose = prop_oneof![
+        Just(Purpose::OverloadProtection),
+        Just(Purpose::SelfConsumption)
+    ];
+    let phase = prop_oneof![
+        Just(None),
+        Just(Some(Phase::A)),
+        Just(Some(Phase::B)),
+        Just(Some(Phase::C)),
+        Just(Some(Phase::Abc)),
+    ];
+    let limits = (id(), any::<Option<bool>>(), any_number()).prop_map(|(id, active, value)| {
+        LoadControlLimitData {
+            limit_id: id.map(LoadControlLimitId),
+            is_limit_active: active,
+            value,
+            ..Default::default()
+        }
+    });
+    let descriptions = (id(), id(), purpose).prop_map(|(id, measurement, purpose)| {
+        LoadControlLimitDescriptionData {
+            limit_id: id.map(LoadControlLimitId),
+            measurement_id: measurement.map(MeasurementId),
+            limit_type: Some(LoadControlLimitType::MaxValueLimit),
+            limit_category: Some(purpose.limit_category()),
+            scope_type: Some(purpose.scope_type()),
+            ..Default::default()
+        }
+    });
+    let parameters =
+        (id(), id(), id(), phase).prop_map(|(connection, parameter, measurement, phase)| {
+            ElectricalConnectionParameterDescriptionData {
+                electrical_connection_id: connection.map(ElectricalConnectionId),
+                parameter_id: parameter.map(ElectricalConnectionParameterId),
+                measurement_id: measurement.map(MeasurementId),
+                ac_measured_phases: phase,
+                scope_type: Some(ScopeType::AcCurrent),
+                ..Default::default()
+            }
+        });
+    let permitted =
+        (id(), id(), any_number(), any_number()).prop_map(|(connection, parameter, min, max)| {
+            ElectricalConnectionPermittedValueSetData {
+                electrical_connection_id: connection.map(|id| ElectricalConnectionId(id % 2)),
+                parameter_id: parameter.map(ElectricalConnectionParameterId),
+                permitted_value_set: Some(vec![ScaledNumberSet {
+                    range: Some(vec![ScaledNumberRange { min, max }]),
+                    ..Default::default()
+                }]),
+            }
+        });
+    use proptest::collection::vec;
+    prop_oneof![
+        vec(limits, 0..5).prop_map(|entries| {
+            CmdData::LoadControlLimitListData(LoadControlLimitListData {
+                load_control_limit_data: Some(entries),
+            })
+        }),
+        vec(descriptions, 0..5).prop_map(|entries| {
+            CmdData::LoadControlLimitDescriptionListData(LoadControlLimitDescriptionListData {
+                load_control_limit_description_data: Some(entries),
+            })
+        }),
+        vec(parameters, 0..5).prop_map(|entries| {
+            CmdData::ElectricalConnectionParameterDescriptionListData(
+                ElectricalConnectionParameterDescriptionListData {
+                    electrical_connection_parameter_description_data: Some(entries),
+                },
+            )
+        }),
+        vec(permitted, 0..5).prop_map(|entries| {
+            CmdData::ElectricalConnectionPermittedValueSetListData(
+                ElectricalConnectionPermittedValueSetListData {
+                    electrical_connection_permitted_value_set_data: Some(entries),
+                },
+            )
+        }),
+    ]
+}
+
+proptest! {
+    /// Nothing a car publishes makes the guard panic, and nothing it publishes makes the
+    /// guard ask for more current than the supply can carry.
+    #[test]
+    fn no_data_from_a_car_panics_the_guard_or_raises_a_ceiling(
+        payloads in proptest::collection::vec((any::<bool>(), charging_payload()), 0..12),
+        amperes in proptest::option::of(prop_oneof![-10.0f64..100.0, any::<f64>()]),
+    ) {
+        use eebus::model::{DeviceType, EntityType, FeatureType, Role};
+        use eebus::spine::{
+            Engine, ErrorNumber, LocalDevice, LocalEntity, LocalFeature, SpineEvent,
+            device_address, feature_address,
+        };
+        use eebus::usecases::UnitId;
+        use eebus::usecases::emobility::charging::{
+            self, ChargingCurrents, EvPeer, OverloadGuardActor, Purpose,
+        };
+
+        let mut device =
+            LocalDevice::new("i:12345", "CEM-1", DeviceType::EnergyManagementSystem).unwrap();
+        device
+            .add_entity(
+                LocalEntity::new([1], EntityType::CEM)
+                    .with_feature(LocalFeature::new(1, FeatureType::Generic, Role::Client))
+                    .with_feature(OverloadGuardActor::device_diagnosis_feature(2)),
+            )
+            .unwrap();
+        let (client, diagnosis) = (device.address_of(&[1], 1), device.address_of(&[1], 2));
+        let mut engine = Engine::new(device);
+        let mut guard = OverloadGuardActor::new(client, diagnosis, Duration::ZERO);
+
+        let car = device_address("i:67890", "Wallbox-1").unwrap();
+        let [load_control, electrical_connection] =
+            [1, 2].map(|feature| feature_address(&car, &[1, 1], feature));
+        let unit = UnitId::of(&load_control).unwrap();
+        guard.attach(
+            &mut engine,
+            EvPeer {
+                unit: unit.clone(),
+                load_control: load_control.clone(),
+                electrical_connection: electrical_connection.clone(),
+                purposes: vec![Purpose::OverloadProtection, Purpose::SelfConsumption],
+            },
+            Duration::ZERO,
+        );
+        // Every request is granted, the binding among them.
+        for datagram in core::iter::from_fn(|| engine.poll_transmit()).collect::<Vec<_>>() {
+            let granted = SpineEvent::ResultReceived {
+                request: datagram.header.unwrap().msg_counter.unwrap(),
+                error: ErrorNumber::None,
+            };
+            guard.handle_event(&mut engine, &granted, Duration::ZERO);
+        }
+
+        let currents = ChargingCurrents { a: amperes, b: amperes, c: amperes };
+        for purpose in [Purpose::OverloadProtection, Purpose::SelfConsumption] {
+            guard.require(&mut engine, &unit, purpose, currents, Duration::ZERO).unwrap();
+        }
+        // A car that is described, and then says anything at all.
+        let described = [
+            (true, charging::limit_descriptions(Purpose::OverloadProtection, &charging::PHASES)),
+            (false, charging::parameter_descriptions(&charging::PHASES)),
+        ];
+        for (on_load_control, data) in described.into_iter().chain(payloads) {
+            let feature = if on_load_control { &load_control } else { &electrical_connection };
+            let event = SpineEvent::DataNotified {
+                is_partial: false,
+                feature: feature.clone(),
+                resolved: data.clone(),
+                data,
+            };
+            guard.handle_event(&mut engine, &event, Duration::ZERO);
+        }
+        guard.handle_timeout(&mut engine, Duration::from_secs(20));
+
+        let ceiling = amperes.filter(|amperes| *amperes > 0.0).unwrap_or(0.0);
+        while let Some(datagram) = engine.poll_transmit() {
+            for cmd in datagram.payload.unwrap().cmd.into_iter().flatten() {
+                let Some(CmdData::LoadControlLimitListData(list)) = cmd.data else {
+                    continue;
+                };
+                for entry in list.load_control_limit_data.iter().flatten() {
+                    prop_assert_eq!(entry.is_limit_active, Some(amperes.is_some()));
+                    let sent = entry.value.as_ref().and_then(ScaledNumber::to_f64);
+                    prop_assert!(sent.unwrap_or(0.0) <= ceiling, "{sent:?} for {amperes:?}");
+                }
+            }
+        }
+    }
+
+    /// Nothing a manager writes makes a car panic or charge above what was written.
+    #[test]
+    fn no_write_panics_a_car_or_is_raised(
+        written in charging_payload(),
+        resolved in charging_payload(),
+        described in proptest::collection::vec(charging_payload(), 0..6),
+        band in (any::<f64>(), any::<f64>()),
+    ) {
+        use eebus::usecases::emobility::charging::{
+            self, ChargingCurrents, EvCharging, PhaseLimits, Purpose, read_limits,
+            read_permitted_range,
+        };
+
+        let mut limits = PhaseLimits::new();
+        let own = [
+            charging::limit_descriptions(Purpose::OverloadProtection, &charging::PHASES),
+            charging::parameter_descriptions(&charging::PHASES),
+        ];
+        for data in own.iter().chain(&described) {
+            limits.learn(data, Purpose::OverloadProtection);
+        }
+        let declared = read_permitted_range(&resolved, &limits);
+        for data in [&written, &resolved] {
+            let Ok(Some(currents)) = read_limits(data, data, &limits, ChargingCurrents::same(6.0))
+            else {
+                continue;
+            };
+            let mut car = EvCharging::new(ChargingCurrents::same(6.0), Duration::ZERO)
+                .with_range(band.0, band.1);
+            car.on_heartbeat(Duration::ZERO);
+            car.on_limit(currents, Duration::ZERO);
+            for followed in [car.effective_currents(), currents.within(&declared)] {
+                for (phase, amperes) in currents.phases() {
+                    let followed = followed.get(phase).expect("a limit stays a limit");
+                    prop_assert!(followed <= amperes.max(0.0), "{followed} for {amperes}");
+                }
+            }
+        }
+    }
 }

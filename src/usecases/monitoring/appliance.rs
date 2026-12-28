@@ -9,11 +9,12 @@
 use alloc::vec::Vec;
 
 use crate::model::{
-    AbsoluteOrRelativeTime, CmdData, ElectricalConnectionPhaseName, MeasurementId,
+    AbsoluteOrRelativeTime, CmdData, ElectricalConnectionPhaseName, MeasurementData, MeasurementId,
     MeasurementValueState, ScopeType,
 };
 
 use super::measurand::{Measurand, Quantity};
+use crate::usecases::exchange::Presence;
 
 /// One resolved value from a Monitored Unit.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +152,8 @@ struct Known {
 pub struct Readings {
     known: Vec<Known>,
     values: Vec<(MeasurementId, Reading)>,
+    /// Values that arrived before the descriptions that give them a meaning.
+    waiting: Vec<MeasurementData>,
 }
 
 impl Readings {
@@ -163,8 +166,10 @@ impl Readings {
     ///
     /// Both carry a `scopeType`, which gives the quantity. Only the parameter
     /// descriptions carry `acMeasuredPhases`, so a measurement stays without phases until
-    /// those are read — which is why MPC §3.2.2.2 makes them mandatory. The two may
-    /// arrive in either order.
+    /// those are read — which is why MPC §3.2.2.2 makes them mandatory.
+    ///
+    /// Descriptions and values may arrive in any order: a value that came first is
+    /// readable as soon as both of its descriptions are here.
     pub fn describe(&mut self, data: &CmdData) -> bool {
         match data {
             CmdData::MeasurementDescriptionListData(list) => {
@@ -178,6 +183,7 @@ impl Readings {
                     };
                     self.learn(id, quantity, phasing_of(scope));
                 }
+                self.resolve();
                 true
             }
             CmdData::ElectricalConnectionParameterDescriptionListData(list) => {
@@ -197,6 +203,7 @@ impl Readings {
                     // absence here is authoritative: a direct-current measurement.
                     self.learn(id, quantity, Some(entry.ac_measured_phases.clone()));
                 }
+                self.resolve();
                 true
             }
             _ => false,
@@ -225,11 +232,24 @@ impl Readings {
         }
     }
 
+    /// Reads the values held against the descriptions as they are now.
+    fn resolve(&mut self) {
+        let mut values = core::mem::take(&mut self.values);
+        for (id, reading) in &mut values {
+            if let Some(measurand) = self.measurand_of(*id) {
+                reading.measurand = measurand;
+            }
+        }
+        self.values = values;
+        for entry in core::mem::take(&mut self.waiting) {
+            self.take(&entry);
+        }
+    }
+
     /// Applies a `measurementListData`, returning what it resolved to.
     ///
-    /// Values whose `measurementId` has no description, or whose phases are not yet
-    /// known, are dropped: a number without a meaning is worse than no number, because it
-    /// invites a guess.
+    /// A value whose `measurementId` has no description, or whose phases are not yet
+    /// known, is held back until [`describe`](Self::describe) gives it a meaning.
     ///
     /// **Give it the resolved state, not a fragment.** A notification may be partial, and
     /// an omitted element then means *unchanged* (SPINE IG §3.3) — a measurement whose
@@ -240,36 +260,35 @@ impl Readings {
         let CmdData::MeasurementListData(list) = data else {
             return Vec::new();
         };
-        let mut applied = Vec::new();
-        for entry in list.measurement_data.iter().flatten() {
-            let Some(id) = entry.measurement_id else {
-                continue;
-            };
-            let Some(measurand) = self.measurand_of(id) else {
-                continue;
-            };
-            let state = match entry.value_state.as_ref() {
+        list.measurement_data
+            .iter()
+            .flatten()
+            .filter_map(|entry| self.take(entry))
+            .collect()
+    }
+
+    fn take(&mut self, entry: &MeasurementData) -> Option<Reading> {
+        let id = entry.measurement_id?;
+        let Some(measurand) = self.measurand_of(id) else {
+            self.waiting.retain(|held| held.measurement_id != Some(id));
+            self.waiting.push(entry.clone());
+            return None;
+        };
+        let reading = Reading {
+            measurand,
+            value: entry.value.as_ref().and_then(|v| v.to_f64()),
+            state: match entry.value_state.as_ref() {
                 Some(MeasurementValueState::OutOfRange) => ReadingState::OutOfRange,
                 Some(MeasurementValueState::Error) => ReadingState::Error,
                 _ => ReadingState::Normal,
-            };
-            let reading = Reading {
-                measurand,
-                value: entry.value.as_ref().and_then(|v| v.to_f64()),
-                state,
-                // Only what the peer sent. Give this the *resolved* state and an absent
-                // element is a peer that sent no timestamp: a partial update that omits it
-                // leaves the stored one in place, which is §7.1.5's rule and not this
-                // reader's to second-guess.
-                timestamp: entry.timestamp.clone(),
-            };
-            match self.values.iter_mut().find(|(known, _)| *known == id) {
-                Some((_, stored)) => *stored = reading.clone(),
-                None => self.values.push((id, reading.clone())),
-            }
-            applied.push(reading);
+            },
+            timestamp: entry.timestamp.clone(),
+        };
+        match self.values.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, stored)) => *stored = reading.clone(),
+            None => self.values.push((id, reading.clone())),
         }
-        applied
+        Some(reading)
     }
 
     /// The measurements described so far, whether or not a value has arrived for them.
@@ -461,6 +480,11 @@ impl MonitoredUnitPeer {
         if feature.device.as_ref().is_none_or(|d| d != &self.device) {
             return false;
         }
+        self.features()
+            .any(|known| crate::spine::same_feature(known, feature))
+    }
+
+    fn features(&self) -> impl Iterator<Item = &crate::model::FeatureAddress> {
         [
             self.measurement.as_ref(),
             self.curtailment.as_ref(),
@@ -468,7 +492,6 @@ impl MonitoredUnitPeer {
         ]
         .into_iter()
         .flatten()
-        .any(|known| crate::spine::same_feature(known, feature))
     }
 
     /// A peer whose only feature is a `Measurement` server.
@@ -551,6 +574,8 @@ pub struct MonitoringApplianceActor {
 #[derive(Debug)]
 struct TrackedUnit {
     peer: MonitoredUnitPeer,
+    /// Whether the peer serves the unit's features at present.
+    live: bool,
     readings: Readings,
     described: bool,
     /// MGCP scenario 1, where the peer serves it.
@@ -589,6 +614,15 @@ pub enum MonitoringEvent {
         /// The factor, as a percentage in `0..=100`.
         factor_percent: f64,
     },
+    /// A unit went away: its device disconnected, or removed the entity.
+    ///
+    /// Its readings are cleared, and it stays attached. When it returns at the same
+    /// address, however soon, the actor reads and subscribes again and reports
+    /// [`UnitDescribed`](Self::UnitDescribed).
+    UnitLost {
+        /// The unit.
+        unit: UnitId,
+    },
 }
 
 impl MonitoringApplianceActor {
@@ -618,9 +652,8 @@ impl MonitoringApplianceActor {
 
     /// Starts monitoring a unit: reads its descriptions, then subscribes to its values.
     ///
-    /// Calling it again for a unit already tracked restarts the exchange, which is what
-    /// a reconnection needs — the subscription did not survive it, and the descriptions
-    /// may have changed while the connection was down.
+    /// Calling it again for a unit already tracked restarts the exchange. After a
+    /// reconnection the actor does that itself.
     ///
     /// "Already tracked" is by [`UnitId`] — device *and* entity — so several units of one
     /// device sit here side by side. A heat-pump gateway announcing one `HVACRoom` per room
@@ -684,6 +717,7 @@ impl MonitoringApplianceActor {
 
         self.peers.push(TrackedUnit {
             peer,
+            live: true,
             readings: Readings::new(),
             described: false,
             curtailment: crate::usecases::mgcp::Curtailment::new(),
@@ -695,11 +729,10 @@ impl MonitoringApplianceActor {
         self.peers.retain(|t| !t.peer.is_unit(unit));
     }
 
-    /// Stops monitoring every unit on a device — what a lost connection removes.
+    /// Stops monitoring every unit on a device.
     ///
-    /// A device that goes away takes all of its entities with it, and a Monitoring
-    /// Appliance holding one room of a gateway and not the other three is worse than one
-    /// holding none.
+    /// For a device that is no longer wanted. One that merely disconnected is taken up
+    /// again when it returns.
     pub fn detach_device(&mut self, device: &crate::model::AddressDevice) {
         self.peers.retain(|t| &t.peer.device != device);
     }
@@ -748,9 +781,15 @@ impl MonitoringApplianceActor {
     }
 
     /// Feeds one engine event to the actor.
-    pub fn handle_event(&mut self, event: &crate::spine::SpineEvent) -> Option<MonitoringEvent> {
+    pub fn handle_event(
+        &mut self,
+        engine: &mut crate::spine::Engine,
+        event: &crate::spine::SpineEvent,
+        now: core::time::Duration,
+    ) -> Vec<MonitoringEvent> {
         use crate::spine::SpineEvent;
 
+        let mut events = self.follow_presence(engine, event, now);
         let (feature, data) = match event {
             // `resolved`, not `data`. A Monitored Unit is asked to notify rather than be
             // polled (SPINE IG §3.2.2), and a notification may be partial — a measurement
@@ -762,13 +801,18 @@ impl MonitoringApplianceActor {
             | SpineEvent::DataNotified {
                 feature, resolved, ..
             } => (feature, resolved),
-            _ => return None,
+            _ => return events,
         };
         // By feature, not by device. Two `HVACRoom` entities of one gateway are two units
         // with two `Measurement` features, and a device-wide lookup would resolve both
         // rooms' notifications against whichever was attached first.
-        let index = self.peers.iter().position(|t| t.peer.serves(feature))?;
-        let tracked = &mut self.peers[index];
+        let Some(tracked) = self
+            .peers
+            .iter_mut()
+            .find(|t| t.live && t.peer.serves(feature))
+        else {
+            return events;
+        };
         let unit = tracked.peer.id();
 
         // MGCP scenario 1: a `DeviceConfiguration` payload from the feature this peer
@@ -781,37 +825,68 @@ impl MonitoringApplianceActor {
             .is_some_and(|known| crate::spine::same_feature(known, feature))
         {
             let before = tracked.curtailment.factor_percent();
-            if tracked.curtailment.describe(data) {
-                // A description can complete a value that arrived before it.
-                return changed(before, tracked.curtailment.factor_percent()).map(|factor| {
-                    MonitoringEvent::CurtailmentChanged {
-                        unit,
-                        factor_percent: factor,
-                    }
-                });
+            // A description can complete a value that arrived before it.
+            if !tracked.curtailment.describe(data) {
+                tracked.curtailment.apply(data);
             }
-            let after = tracked.curtailment.apply(data);
-            return changed(before, after).map(|factor| MonitoringEvent::CurtailmentChanged {
-                unit,
-                factor_percent: factor,
-            });
+            events.extend(changed(before, tracked.curtailment.factor_percent()).map(
+                |factor_percent| MonitoringEvent::CurtailmentChanged {
+                    unit,
+                    factor_percent,
+                },
+            ));
+            return events;
         }
 
-        if tracked.readings.describe(data) {
+        let held = tracked.readings.values.len();
+        let readings = if tracked.readings.describe(data) {
             // The descriptions are what make a value legible; a unit is "described" once
             // at least one measurement has both a meaning and its phases.
             if !tracked.described && tracked.readings.described().next().is_some() {
                 tracked.described = true;
-                return Some(MonitoringEvent::UnitDescribed { unit });
+                events.push(MonitoringEvent::UnitDescribed { unit: unit.clone() });
             }
-            return None;
+            // Values that were waiting for this description.
+            tracked.readings.all().skip(held).cloned().collect()
+        } else {
+            tracked.readings.apply(data)
+        };
+        if !readings.is_empty() {
+            events.push(MonitoringEvent::Measured { unit, readings });
         }
+        events
+    }
 
-        let readings = tracked.readings.apply(data);
-        if readings.is_empty() {
-            return None;
+    /// Clears what is known about a unit that went, and starts over with one that is back.
+    fn follow_presence(
+        &mut self,
+        engine: &mut crate::spine::Engine,
+        event: &crate::spine::SpineEvent,
+        now: core::time::Duration,
+    ) -> Vec<MonitoringEvent> {
+        let mut events = Vec::new();
+        let mut back = Vec::new();
+        for tracked in &mut self.peers {
+            let unit = tracked.peer.id();
+            let features = tracked.peer.features();
+            let Some(presence) = Presence::of(engine, event, &unit, features, tracked.live) else {
+                continue;
+            };
+            if tracked.live {
+                tracked.live = false;
+                tracked.described = false;
+                tracked.readings = Readings::new();
+                tracked.curtailment = crate::usecases::mgcp::Curtailment::new();
+                events.push(MonitoringEvent::UnitLost { unit });
+            }
+            if presence == Presence::Back {
+                back.push(tracked.peer.clone());
+            }
         }
-        Some(MonitoringEvent::Measured { unit, readings })
+        for peer in back {
+            self.attach(engine, peer, now);
+        }
+        events
     }
 }
 
@@ -825,10 +900,6 @@ fn changed(before: Option<f64>, after: Option<f64>) -> Option<f64> {
     (before != Some(after)).then_some(after)
 }
 
-/// Whether a scope is inherently about the whole connection rather than some phases.
-///
-/// `acPower`, `acCurrent` and `acVoltage` are the phase-specific ones; everything else
-/// these two use cases publish is a total.
 /// What a measurement description alone says about a measurand's phases.
 ///
 /// Three answers, and the distinction matters. `Some(Some(abc))`: a scope that covers the
@@ -905,4 +976,54 @@ fn quantity_of(scope: &ScopeType) -> Option<Quantity> {
         ScopeType::InsulationResistance => Quantity::InsulationResistance,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usecases::monitoring::MonitoredUnit;
+
+    /// Replies come back in any order, and a value is worth keeping until its meaning is
+    /// here.
+    #[test]
+    fn a_value_that_arrives_before_its_descriptions_is_read_once_they_are_here() {
+        let current = Measurand::on(Quantity::Current, ElectricalConnectionPhaseName::B);
+        let mut unit = MonitoredUnit::new(1).with(current.clone());
+        unit.set(&current, 7.5);
+
+        let mut readings = Readings::new();
+        assert_eq!(readings.apply(&unit.measurements()), []);
+        readings.describe(&unit.measurement_descriptions());
+        assert_eq!(
+            readings.value(&current),
+            None,
+            "a current, on no known phase"
+        );
+        readings.describe(&unit.parameter_descriptions());
+        assert_eq!(readings.value(&current), Some(7.5));
+    }
+
+    /// A unit that describes a measurement anew changes what its last value means.
+    #[test]
+    fn a_new_description_moves_the_value_it_describes() {
+        let on = |phase| Measurand::on(Quantity::Current, phase);
+        let (a, b) = (
+            on(ElectricalConnectionPhaseName::A),
+            on(ElectricalConnectionPhaseName::B),
+        );
+        let mut unit = MonitoredUnit::new(1).with(a.clone());
+        unit.set(&a, 7.5);
+        let mut readings = Readings::new();
+        readings.describe(&unit.measurement_descriptions());
+        readings.describe(&unit.parameter_descriptions());
+        readings.apply(&unit.measurements());
+
+        readings.describe(
+            &MonitoredUnit::new(1)
+                .with(b.clone())
+                .parameter_descriptions(),
+        );
+        assert_eq!(readings.value(&a), None);
+        assert_eq!(readings.value(&b), Some(7.5));
+    }
 }

@@ -1,8 +1,9 @@
 +++
 title = "LPC and LPP"
-description = "LPC and LPP in Rust: the §14a EnWG and §9 EEG power limits, their four scenarios and failsafe state machine, and both actors, including the Energy Guard's write schedule and failsafe values."
+description = "Limit power consumption (LPC) and production (LPP) for § 14a EnWG and § 9 EEG: scenarios, failsafe state machine, Energy Guard and Controllable System."
 weight = 80
 [extra]
+seo_title = "LPC and LPP: § 14a EnWG power limits in Rust"
 group = "Use cases"
 +++
 
@@ -117,8 +118,37 @@ use eebus::usecases::limitation::{ControllableSystem, CsConfig};
 let system = ControllableSystem::new(
     CsConfig::new(4_200.0, Duration::from_secs(2 * 3_600)).with_nominal_max(11_000.0),
     Duration::ZERO,
-);
+)?;
 ```
+
+`new` refuses a configuration the appliance could not hold: a failsafe limit that is
+negative or not finite, a duration outside 2–24 hours, or a longest duration below the
+configured one.
+
+A guard that asks for a longer failsafe duration than the appliance accepts is refused, and
+the appliance then holds its own maximum ([LPC-022/5]).
+
+## One appliance, both directions
+
+A storage inverter draws from the grid and feeds into it. It is one actor with one state
+machine per direction, on one `LoadControl`, one `DeviceConfiguration` and one heartbeat:
+
+```rust
+let storage = ControllableSystemActor::builder(features)
+    .consumption(ControllableSystem::new(CsConfig::new(4_200, two_hours), now)?)
+    .production(ControllableSystem::new(CsConfig::new(0, two_hours), now)?)
+    .install(&mut engine, now)?;
+
+let drawing = storage.system(Direction::Consumption);   // Option<&ControllableSystem>
+```
+
+* Each limit moves its own state machine. One guard's silence moves both, with one
+  `CsEvent::StateChanged` each.
+* A write that carries both limits has one answer, so both are applied or neither is. The
+  same holds for the failsafe values.
+* The failsafe duration is one value for the appliance. It is writable while either
+  direction permits it, and `install` refuses two systems that start with different ones.
+* An appliance limited in one direction gives the builder one system.
 
 ## The application decides
 
@@ -127,10 +157,10 @@ the merged state of the addressed entry and decides whether the appliance can ap
 The actor handles the result message and audit record.
 
 ```rust
-if let Some(CsEvent::LimitDecided { write, outcome, .. }) =
-    pump.handle_event_with(&mut engine, &event, now, decide)
-{
-    println!("{} W, active={}: {outcome:?}", write.watts(), write.is_active);
+for event in pump.handle_event_with(&mut engine, &event, now, decide) {
+    if let CsEvent::LimitDecided { direction, write, outcome, .. } = event {
+        println!("{direction}: {} W, active={}: {outcome:?}", write.watts(), write.is_active);
+    }
 }
 ```
 
@@ -149,12 +179,12 @@ The following example assumes a directly controlled heat pump with a configured
 4,200 W minimum. Use the floor applicable to the installation.
 
 ```rust
-use eebus::usecases::limitation::{LimitWrite, LocalDecision, RejectReason};
+use eebus::usecases::limitation::{Direction, LimitWrite, LocalDecision, RejectReason};
 
 /// Configured minimum for this installation.
 const FLOOR_WATTS: f64 = 4_200.0;
 
-fn policy(write: &LimitWrite) -> LocalDecision {
+fn policy(_: Direction, write: &LimitWrite) -> LocalDecision {
     if write.is_active && write.watts() < FLOOR_WATTS {
         LocalDecision::Reject(RejectReason::Regulatory)
     } else {
@@ -166,7 +196,7 @@ pump.handle_event_with(&mut engine, &event, now, policy);
 ```
 
 The refusal goes to the guard as `errorNumber` 7 with no reason attached ([LPC-003]). It is
-recorded in `pump.audit()` as `Rejected(CannotApply(Regulatory))`, with the device address
+recorded in `pump.audit()` as `Refused(CannotApply(Regulatory))`, with the device address
 of the peer that sent it. The heartbeat gate is checked first: a write with no recent
 heartbeat is `NoRecentHeartbeat` whatever the policy answers.
 
@@ -193,7 +223,8 @@ The sign applies specifically to the Active Power Production Limit. Failsafe Pro
 Active Power Limit, Power Production Nominal Max and Contractual Production Nominal Max
 all use nonnegative wire values. The tester signal `lpp:limit` follows the active limit’s
 wire sign. Application policies and audit records report the magnitude. When
-`isLimitActive` is false the peer ignores the numeric limit. See §2.8.1 and Tables 22–23 of the [LPP technical specification](https://www.eebus.org/specifications/).
+`isLimitActive` is false the peer ignores the numeric limit. See §2.8.1 and Tables 22–23 of
+the [LPP technical specification](https://www.eebus.org/specifications/).
 
 Every constructor takes `impl IntoScaled`: whole watts, an exact `ScaledNumber`, or an
 `f64` kept to three decimals. Values are held exactly through the guard, the appliance's
@@ -203,7 +234,8 @@ policy and the audit log, and print exactly. Every use case's sign rule is on
 ```rust
 let config = CsConfig::new(ScaledNumber::new(42_005, -1), failsafe_duration);
 guard.require(&device, Direction::Consumption, Some(LimitWrite::active(3_000)))?;
-let applied = pump.system().effective_limit();   // prints "3000 W (active)"
+let pump = actor.system(Direction::Consumption).expect("a heat pump is limited in what it draws");
+let applied = pump.effective_limit();            // prints "3000 W (active)"
 ```
 
 ## The other half: the Energy Guard
@@ -218,8 +250,9 @@ let failsafe = FailsafeValues::new(Duration::from_secs(2 * 3_600))
     .production(0);       // LPP: what it may feed in
 let mut guard = EnergyGuardActor::new(client, diagnosis, failsafe, now)?;
 
-guard.require(&heat_pump, Direction::Consumption, Some(LimitWrite::active(4_200)))?;
-guard.require(&inverter, Direction::Production, Some(LimitWrite::active(0)))?;
+// What the grid requires right now, before the first connection. None is a release.
+guard.require_all(Direction::Consumption, Some(LimitWrite::active(4_200)))?;
+guard.require_all(Direction::Production, None)?;
 ```
 
 The failsafe values are required: a device that is never sent them falls back on its
@@ -228,19 +261,31 @@ cannot be built without a value for at least one direction, and it serves exactl
 directions it has a value for. Announce the matching use cases, `lpc::ENERGY_GUARD` and
 `lpp::ENERGY_GUARD`, on the guard's entity.
 
-Requirements are held for a device that is not reachable yet, and kept across a
-reconnection. `GuardEvent::LimitAccepted` reports the acknowledgment; every event names its
-device and its direction. A requirement for a direction the guard does not serve returns
-`RequireError::NotServed`; an invalid value returns `RequireError::Invalid` and keeps the
-existing requirement.
+### State the grid situation first
 
-After commissioning, the guard sends a heartbeat before the opening write (§2.11). On
-reconnect it reapplies the current requirement (§2.13). An active write carries a positive
-duration or no expiry (§2.2). Ordinary writes are spaced five minutes apart (§2.10). After a
-refusal the retry delay grows by one minute per refusal (§2.5). Writes to one feature of a
-device go one at a time: the next leaves when the previous one is answered, so a device that
-serves both limits from one feature and approves each write per use case never loses one to
-the other.
+Call `require_all` for every direction before the hub starts, with the limit in force from
+the application's own storage. The guard owes every device an opening limit write as soon as
+it is commissioned (§2.11). With nothing stated, that write is a deactivation, so a box that
+restarts during a curtailment would release its devices. `GuardEvent::RequirementMissing`
+reports a device taken up with nothing stated; the opening write follows within a few
+messages.
+
+`require_all` covers the devices attached now, those that are away and those that appear
+later. `require` states an exception for one device, until the next `require_all`. Both are
+kept across a reconnection, and the opening write then carries the requirement (§2.13).
+`GuardEvent::LimitAccepted` reports the acknowledgment; every event names its device and its
+direction. A direction the guard does not serve returns `RequireError::NotServed`; an invalid
+value returns `RequireError::Invalid` and keeps the existing requirement.
+
+A duration (`LimitWrite::active_for`) runs from the first write to the device, or from the
+call for a device that is not attached. Any later write, after a refusal or a reconnection,
+carries what is left. When the duration is over the requirement ends with it: the device
+deactivates the limit itself, and nothing is renewed.
+
+Writes to one feature of a device go one at a time: the next leaves when the previous one is
+answered, so a device that serves both limits from one feature and approves each write per
+use case does not lose one to the other. A device that announces `write` without `partial`
+is sent its complete list, with only the guard's own entries changed.
 
 ### When the limit goes out
 
@@ -255,8 +300,28 @@ match guard.next_limit_write(&device, Direction::Consumption, now) {
 ```
 
 `Hold` names the rule: `SubscriptionGrace` (the peer has not subscribed to the heartbeat
-yet; ten seconds at most), `RefusalBackoff` (§2.5) or `RateLimit` (§2.10). `poll_timeout`
-is the earliest such instant over all peers, and never earlier than the last `now` passed in.
+yet; ten seconds at most), `RefusalBackoff` (§2.5, a minute more per refusal) or `RateLimit`
+(§2.10, five minutes between writes). `poll_timeout` is the earliest such instant over all
+peers, and never earlier than the last `now` passed in.
+
+A changed limit does not wait behind a failure. It replaces an unanswered write once the
+device's response time is over (ten seconds unless it announces another), and it goes out at
+once after a refusal. Only a change that follows an accepted limit waits out the five
+minutes. §2.10 is a recommendation, and `expedite` lifts it for one write when a tightening
+cannot wait:
+
+```rust
+guard.require(&device, Direction::Consumption, Some(LimitWrite::active(1_500)))?;
+guard.expedite(&device, Direction::Consumption);
+```
+
+`audit` keeps a record of every write and its `LimitAnswer`: `Accepted`, `Refused`, or
+`Unanswered` when the device stayed silent, the connection ended first, or a newer limit
+replaced the write. After an unanswered write the device may or may not follow the limit, so
+the guard writes the requirement again, a release included.
+
+A device that refuses a binding, usually because another energy manager holds it (§3.5), is
+reported as `GuardEvent::BindingRefused`. The request is repeated, a minute later each time.
 
 ### Failsafe values
 
@@ -302,8 +367,7 @@ Two answers belong to the failsafe values alone. `AwaitingLimit` means no limit 
 been acknowledged in this session yet; it ends by itself and starts again on every
 reconnection. `NotReady` on a commissioned device is a fault instead: the configuration
 binding or the value's key is missing. `Refused` means the device refused the stated value;
-it is retried as described above. The only hold is
-`RateLimit`, five minutes per value.
+it is retried as described above. The only hold is `RateLimit`, five minutes per value.
 
 ### Commissioning a writable limit
 
@@ -353,7 +417,7 @@ same holds for the `endTime` Element used for the duration of validity ([LPC-004
 schema allows more: `timePeriod.endTime` is the `AbsoluteOrRelativeTimeType` union, so
 `2026-09-05T10:00:00Z` is schema-valid and use-case-invalid.
 
-For custom integrations, `limit_data(&system, direction, now)` publishes the duration
+For custom integrations, `limit_data(&systems, now)` publishes the duration
 remaining at the supplied monotonic time. A three-minute limit has two minutes left
 when read one minute after acceptance. A partial write updating only the wattage
 retains that deadline.
@@ -381,11 +445,11 @@ Which one is published follows from the configuration:
 let device = ControllableSystem::new(
     CsConfig::new(4_200.0, failsafe_duration).with_nominal_max(11_000.0),
     now,
-);
+)?;
 let manager = ControllableSystem::new(
     CsConfig::new(4_200.0, failsafe_duration).with_contractual_max(30_000.0).on_cem(),
     now,
-);
+)?;
 ```
 
 An Energy Guard reads it in the pre-scenario exchange and hears about it as
@@ -394,8 +458,8 @@ An Energy Guard reads it in the pre-scenario exchange and hears about it as
 
 ## The §14a record
 
-Every accepted or refused limit is recorded with its timestamp, value and outcome — the
-evidence the regulation asks for.
+Every limit is recorded with its timestamp, value and outcome — accepted, refused or
+unanswered — which is the evidence the regulation asks for.
 
 ```rust
 guard.audit().records();   // what was asked, what was answered, when
