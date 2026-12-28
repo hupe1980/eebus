@@ -32,10 +32,8 @@ use core::time::Duration;
 use crate::model::{
     AddressDevice, CmdData, DeviceConfigurationKeyId, DeviceConfigurationKeyValueData,
     DeviceConfigurationKeyValueListData, DeviceConfigurationKeyValueValue, FeatureAddress,
-    FeatureType, Filter, FilterElements, FilterSelectors, Function, IntoScaled,
-    LoadControlLimitData, LoadControlLimitDataElements, LoadControlLimitId,
-    LoadControlLimitListData, LoadControlLimitListDataSelectors, MsgCounter, Role, ScaledNumber,
-    TimePeriodElements,
+    FeatureType, Filter, Function, IntoScaled, LoadControlLimitData, LoadControlLimitListData,
+    MsgCounter, Role, ScaledNumber,
 };
 use crate::spine::{
     DEFAULT_MAX_RESPONSE_DELAY, Engine, ErrorNumber, HeartbeatMonitor, HeartbeatProducer,
@@ -45,7 +43,9 @@ use crate::spine::{
 use crate::usecases::exchange::accepts_partial_write;
 
 use super::Direction;
-use super::actor::{LimitResolutionError, NominalMax, PeerIds, resolve_writable_limit};
+use super::actor::{
+    LimitResolutionError, NominalMax, PeerIds, limit_withdrawals, resolve_writable_limit,
+};
 use super::audit::{AuditLog, LimitAnswer, LimitRecord};
 use super::state::{FAILSAFE_DURATION_RANGE, InvalidLimit, LimitWrite, NackReason, check_value};
 
@@ -2822,9 +2822,11 @@ impl EnergyGuardActor {
         let direction = self.peers[index].direction();
         let function = Function::LoadControlLimitListData;
         let (entries, filters) = if accepts_partial_write(engine, &target, &function) {
+            let mut filters = limit_withdrawals(&limit, limit_id);
+            filters.push(Filter::partial());
             (
                 vec![super::actor::limit_entry(&limit, limit_id, direction)],
-                limit_filters(&limit, limit_id),
+                filters,
             )
         } else if let Some(entries) = self.all_limits(engine, index, now) {
             (entries, Vec::new())
@@ -2919,111 +2921,10 @@ fn normalise(mut limit: LimitWrite) -> LimitWrite {
     limit
 }
 
-/// The filters a limit write carries (LPC/LPP §3.4.1.4).
-///
-/// Always a `partial` update — a write that replaced the whole function would erase
-/// `isLimitChangeable` and whatever else the Controllable System keeps there. And, when
-/// the limit has **no** duration, a `delete` filter ahead of it that withdraws the
-/// `endTime`.
-///
-/// That delete is not optional and not cosmetic. Under the partial concept an absent
-/// element means *unchanged*, so a guard that follows "4.2 kW for fifteen minutes" with
-/// "4.2 kW, open-ended" and simply omits the `timePeriod` leaves the old end time in
-/// force: the limit lapses a quarter of an hour later, the household goes back to full
-/// draw, and the operator's record says it asked for something indefinite. The
-/// specification spells the remedy out and puts both filters in one command, which is
-/// also what keeps it atomic — there is no instant in which the peer holds neither the
-/// old duration nor the new value.
-///
-/// It is sent unconditionally rather than only when the peer is known to hold a duration:
-/// deleting an element that is not there is a no-op, and the alternative is tracking the
-/// peer's stored state well enough to be sure — which, after a reconnection, this side
-/// cannot be.
-fn limit_filters(limit: &LimitWrite, limit_id: LoadControlLimitId) -> Vec<Filter> {
-    if limit.duration.is_some() {
-        return alloc::vec![Filter::partial()];
-    }
-    let withdraw_end_time = Filter::delete()
-        .select(FilterSelectors::LoadControlLimitListDataSelectors(
-            LoadControlLimitListDataSelectors {
-                limit_id: Some(limit_id),
-            },
-        ))
-        .covering(FilterElements::LoadControlLimitDataElements(
-            LoadControlLimitDataElements {
-                time_period: Some(TimePeriodElements {
-                    end_time: Some(crate::codec::ElementTag),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        ));
-    alloc::vec![withdraw_end_time, Filter::partial()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::ScaledNumber;
-
-    /// A peer's identifier, deliberately not the one this crate publishes for itself.
-    ///
-    /// Every test here addresses the limit by a number the *peer* chose, because that is
-    /// the only thing the wire ever carries: a guard that assumed [`super::super::LIMIT_ID`]
-    /// would write into whatever that peer keeps under `1`.
-    const PEER_LIMIT: LoadControlLimitId = LoadControlLimitId(7);
-
-    /// §3.4.1.4: a limit without a duration carries the delete that withdraws the old
-    /// `endTime`, because an omitted element means "unchanged" and would leave the
-    /// previous duration in force.
-    #[test]
-    fn a_limit_without_a_duration_withdraws_the_old_end_time() {
-        let filters = limit_filters(&LimitWrite::active(4_200.0), PEER_LIMIT);
-        assert_eq!(filters.len(), 2, "one delete, then the partial update");
-
-        let delete = &filters[0];
-        assert!(delete.is_delete());
-        assert!(
-            !delete.is_partial(),
-            "the delete and the update are separate filters"
-        );
-        assert_eq!(
-            delete.selectors.as_deref(),
-            Some(
-                &[FilterSelectors::LoadControlLimitListDataSelectors(
-                    LoadControlLimitListDataSelectors {
-                        limit_id: Some(PEER_LIMIT),
-                    }
-                )][..]
-            ),
-            "the delete names the limit it addresses"
-        );
-        match &delete.elements {
-            Some(FilterElements::LoadControlLimitDataElements(elements)) => {
-                assert!(
-                    elements
-                        .time_period
-                        .as_ref()
-                        .is_some_and(|period| period.end_time.is_some()),
-                    "and the element it withdraws"
-                );
-                assert!(
-                    elements.value.is_none() && elements.is_limit_active.is_none(),
-                    "and nothing else: the value and the activation are being written"
-                );
-            }
-            other => panic!("expected load-control elements, saw {other:?}"),
-        }
-        assert!(filters[1].is_partial());
-
-        // A limit that *has* a duration writes it, so there is nothing to withdraw.
-        let with_duration = limit_filters(
-            &LimitWrite::active_for(4_200.0, Duration::from_secs(900)),
-            PEER_LIMIT,
-        );
-        assert_eq!(with_duration.len(), 1);
-        assert!(with_duration[0].is_partial());
-    }
 
     /// §2.2: an activated limit never goes out with a duration of zero.
     #[test]

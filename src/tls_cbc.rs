@@ -14,8 +14,8 @@
 use alloc::boxed::Box;
 
 use aes::Aes128;
-use aes::cipher::{Block, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use hmac::{Hmac, Mac};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+use hmac::{Hmac, KeyInit, Mac};
 use rustls::crypto::SecureRandom;
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaqueMessage, InboundPlainMessage, KeyBlockShape, MessageDecrypter,
@@ -127,7 +127,7 @@ impl MessageEncrypter for Encrypter {
 
         let mut cipher = cbc::Encryptor::<Aes128>::new(&self.key.into(), &iv.into());
         for block in payload.as_mut()[BLOCK..].as_chunks_mut::<BLOCK>().0 {
-            cipher.encrypt_block_mut(block.into());
+            cipher.encrypt_block(block.into());
         }
         Ok(OutboundOpaqueMessage::new(msg.typ, msg.version, payload))
     }
@@ -155,11 +155,12 @@ impl MessageDecrypter for Decrypter {
         {
             return Err(Error::DecryptError);
         }
-        let (iv, body) = record.split_at_mut(BLOCK);
-        let mut cipher =
-            cbc::Decryptor::<Aes128>::new(&self.key.into(), Block::<Aes128>::from_slice(iv));
+        let (iv, body) = record
+            .split_first_chunk_mut::<BLOCK>()
+            .expect("checked above");
+        let mut cipher = cbc::Decryptor::<Aes128>::new(&self.key.into(), (&*iv).into());
         for block in body.as_chunks_mut::<BLOCK>().0 {
-            cipher.decrypt_block_mut(block.into());
+            cipher.decrypt_block(block.into());
         }
 
         let (content, valid) = self.authenticate(body, seq, msg.typ);
@@ -286,7 +287,7 @@ const SHA256_INITIAL: [u32; 8] = [
 ];
 
 fn compress(state: &mut [u32; 8], block: &[u8; HASH_BLOCK]) {
-    sha2::compress256(state, core::slice::from_ref(block.into()));
+    sha2::block_api::compress256(state, core::slice::from_ref(block));
 }
 
 fn bytes_of(state: &[u32; 8]) -> [u8; MAC] {
@@ -357,7 +358,7 @@ mod tests {
 
     #[test]
     fn a_change_to_any_byte_is_refused() {
-        // 029-audit-hardening/SR-024
+        // 029-audit-hardening/SR-024, 031-list-writes/SR-022
         for (length, padding) in [(0, 15), (5, 10), (60, 3), (20, 255)] {
             let good = body(&alloc::vec![0x5A; length], padding);
             assert!(authenticate(&good).is_some());

@@ -452,6 +452,12 @@ pub enum ModeRefused {
     /// The peer described no overrun of the kind this use case carries.
     #[error("the peer has no overrun of this kind")]
     NoOverrun,
+    /// The appliance takes whole lists only, and the list to repeat is not known in full. It
+    /// is being read: try again after the next event of this unit.
+    ///
+    /// Raised only by [`HvacApplianceActor`](super::HvacApplianceActor).
+    #[error("the appliance takes whole lists only, and its list is still being read")]
+    ListNotRead,
 }
 
 impl ModeRefused {
@@ -460,7 +466,7 @@ impl ModeRefused {
         match self {
             // "the command is not accepted in this state" — the mode exists and the
             // circuit will not take it now.
-            Self::NotChangeable => crate::model::ErrorNumber::CommandRejected,
+            Self::NotChangeable | Self::ListNotRead => crate::model::ErrorNumber::CommandRejected,
             // Everything else names something the request asked for that is not there.
             Self::FunctionUnknown | Self::NotAddressed | Self::NotRelated | Self::NoOverrun => {
                 crate::model::ErrorNumber::DestinationUnknown

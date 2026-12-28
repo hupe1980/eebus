@@ -7,13 +7,11 @@ use super::{
     Bounds, CONTROL_MODE_KEY_NAME, Change, ControlMode, FAILSAFE_DURATION_RANGE, Frame,
     HEARTBEAT_PERIOD, HEARTBEAT_TIMEOUT, INVERTER_ACTOR, InverterKind, NAME, SetpointWrite,
     configured_power_payload, control_mode_payload, failsafe_duration_payload, is_quantity,
-    read_control_mode, setpoint_write_data,
+    read_control_mode, setpoint_withdrawals, setpoint_write_data,
 };
-use crate::codec::ElementTag;
 use crate::model::{
     AddressDevice, CmdData, DeviceConfigurationKeyName as Key, EntityType, FeatureAddress,
-    FeatureType, Filter, FilterElements, FilterSelectors, Function, MsgCounter, Role, ScopeType,
-    SetpointDataElements, SetpointId, SetpointListDataSelectors, TimePeriodElements,
+    FeatureType, Filter, Function, MsgCounter, Role, ScopeType, SetpointId,
 };
 use crate::spine::{
     Engine, ErrorNumber, HeartbeatMonitor, HeartbeatProducer, RETRY_SCHEDULE, RemoteDevice,
@@ -21,7 +19,7 @@ use crate::spine::{
 };
 use crate::usecases::UnitId;
 use crate::usecases::addressing::KeyIds;
-use crate::usecases::exchange::{Presence, accepts_partial_write};
+use crate::usecases::exchange::{Presence, WriteError, accepts_partial_write};
 
 /// How long after a refusal, of a binding as well, or after the inverter dropped what it had accepted, a
 /// requirement is stated again.
@@ -193,6 +191,20 @@ enum Progress {
     Later {
         at: Duration,
     },
+    /// Waiting for the list a full write has to repeat, which is read again at this time.
+    Unread {
+        at: Duration,
+    },
+}
+
+impl Progress {
+    /// When it is owed again without an answer from the inverter.
+    fn due_at(self) -> Option<Duration> {
+        match self {
+            Self::Later { at } | Self::Unread { at } => Some(at),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -257,6 +269,14 @@ impl Tracked {
             && session.watches
             && session.kind.is_some()
             && session.keys.get(&CONTROL_MODE_KEY_NAME).is_some()
+    }
+
+    /// The feature that holds the value `change` is about.
+    fn target(&self, change: &Change) -> &FeatureAddress {
+        match change {
+            Change::Setpoint(..) => &self.peer.setpoint,
+            _ => &self.peer.device_configuration,
+        }
     }
 
     /// The names a power key can have, by machine (Table 36).
@@ -511,10 +531,7 @@ impl CemActor {
                 let retries = tracked
                     .required
                     .iter()
-                    .filter_map(|held| match held.progress {
-                        Progress::Later { at } => Some(at),
-                        _ => None,
-                    });
+                    .filter_map(|held| held.progress.due_at());
                 retries
                     .chain(tracked.session.resume_at)
                     .chain(tracked.session.rebind_at)
@@ -539,7 +556,7 @@ impl CemActor {
                 tracked.owe_everything(engine);
             }
             for held in &mut tracked.required {
-                if matches!(held.progress, Progress::Later { at } if at <= now) {
+                if held.progress.due_at().is_some_and(|at| at <= now) {
                     held.progress = Progress::Owed;
                     if matches!(held.change, Change::ControlMode(_)) {
                         // Whatever else is owed waits for the answer: an inverter in its
@@ -747,8 +764,10 @@ impl CemActor {
                     CmdData::DeviceConfigurationKeyValueListData(_) => !held.is_setpoint(),
                     _ => false,
                 };
-                if listed && held.progress == Progress::Accepted {
-                    held.progress = Progress::Applied;
+                match held.progress {
+                    Progress::Accepted if listed => held.progress = Progress::Applied,
+                    Progress::Unread { .. } if listed => held.progress = Progress::Owed,
+                    _ => {}
                 }
             }
             match data {
@@ -979,13 +998,30 @@ impl CemActor {
                 self.heartbeat.beat_now(engine, &self.diagnosis, now);
                 self.last_beat = Some(now);
             }
-            let sent = self.write(engine, index, &held, now);
-            if let Some(request) = sent {
-                // A retry would repeat a duration that has run on, or a whole list that has
-                // changed since. It is written anew instead.
-                engine.expect_first_answer(request);
-                self.inverters[index].required[at].progress = Progress::Sent(request);
-            }
+            let progress = match self.write(engine, index, &held, now) {
+                Some(Ok(request)) => {
+                    // A retry would repeat a duration that has run on, or a whole list that
+                    // has changed since. It is written anew instead.
+                    engine.expect_first_answer(request);
+                    Progress::Sent(request)
+                }
+                Some(Err(WriteError::ListNotRead(function))) => {
+                    let tracked = &self.inverters[index];
+                    let asked = tracked.required.iter().any(|other| {
+                        other.is_setpoint() == held.is_setpoint()
+                            && matches!(other.progress, Progress::Unread { .. })
+                    });
+                    if !asked {
+                        let target = tracked.target(&held.change);
+                        let request = engine.read(target, &self.client, function, now);
+                        // Asked again below, so the engine's own retries would pile up.
+                        engine.expect_first_answer(request);
+                    }
+                    Progress::Unread { at: now + RETRY }
+                }
+                Some(Err(_)) | None => continue,
+            };
+            self.inverters[index].required[at].progress = progress;
         }
     }
 
@@ -999,31 +1035,33 @@ impl CemActor {
         index: usize,
         held: &Required,
         now: Duration,
-    ) -> Option<MsgCounter> {
+    ) -> Option<Result<MsgCounter, WriteError>> {
+        let tracked = &self.inverters[index];
         let Tracked {
-            peer,
-            session,
-            required,
-            ..
-        } = &self.inverters[index];
+            session, required, ..
+        } = tracked;
         let data = session.payload(held, now)?;
-        let target = match held.change {
-            Change::Setpoint(..) => &peer.setpoint,
-            _ => &peer.device_configuration,
-        };
+        let target = tracked.target(&held.change);
         let function = Function::from(data.key());
         if accepts_partial_write(engine, target, &function) {
-            let mut filters = Vec::new();
-            if let Change::Setpoint(frame, _) = held.change
-                && held.until.is_none()
-            {
-                // An `endTime` it does not carry would stay from the last one (§3.4.1.4).
-                filters.push(without_end_time(session.setpoint_ids[frame as usize]?));
-            }
+            let mut filters = match &held.change {
+                Change::Setpoint(frame, write) => {
+                    setpoint_withdrawals(write, session.setpoint_ids[*frame as usize]?)
+                }
+                _ => Vec::new(),
+            };
             filters.push(Filter::partial());
-            return Some(engine.write_filtered(target, &self.client, data, filters, now));
+            return Some(Ok(engine.write_filtered(
+                target,
+                &self.client,
+                data,
+                filters,
+                now,
+            )));
         }
-        let mut list = engine.remote_data(target, &function)?.clone();
+        let Some(mut list) = engine.complete_remote_data(target, &function).cloned() else {
+            return Some(Err(WriteError::ListNotRead(function)));
+        };
         let standing = required.iter().filter(|other| {
             other.change.slot() != held.change.slot()
                 && other.is_setpoint() == held.is_setpoint()
@@ -1031,7 +1069,7 @@ impl CemActor {
                     Progress::Sent(_) | Progress::Accepted => true,
                     // The list has it with the duration of the day it was sent.
                     Progress::Applied => other.until.is_some(),
-                    Progress::Owed | Progress::Later { .. } => false,
+                    Progress::Owed | Progress::Later { .. } | Progress::Unread { .. } => false,
                 }
         });
         for data in standing
@@ -1044,7 +1082,7 @@ impl CemActor {
             }
             list.apply(data, true).ok()?;
         }
-        Some(engine.write_filtered(target, &self.client, list, Vec::new(), now))
+        Some(Ok(engine.write(target, &self.client, list, false, now)))
     }
 }
 
@@ -1073,20 +1111,4 @@ impl Session {
             Change::Setpoint(..) => None,
         }
     }
-}
-
-fn without_end_time(id: SetpointId) -> Filter {
-    Filter::delete()
-        .select(FilterSelectors::SetpointListDataSelectors(
-            SetpointListDataSelectors {
-                setpoint_id: Some(id),
-            },
-        ))
-        .covering(FilterElements::SetpointDataElements(SetpointDataElements {
-            time_period: Some(TimePeriodElements {
-                end_time: Some(ElementTag),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
 }

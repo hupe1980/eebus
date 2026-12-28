@@ -23,7 +23,8 @@
 
 <title>{% if page_title %}{{ page_title }} · {{ config.title }}{% else %}{{ config.title }} — {{ config.extra.tagline }}{% endif %}</title>
 <meta name="description" content="{{ page_desc }}">
-<link rel="canonical" href="{{ canonical | safe }}">
+{% block robots %}<link rel="canonical" href="{{ canonical | safe }}">
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">{% endblock %}
 
 <meta property="og:type" content="{{ og_type }}">
 <meta property="og:locale" content="en_US">
@@ -34,6 +35,7 @@
 <meta property="og:image" content="{{ get_url(path='og.png') | safe }}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{{ config.title }} — {{ config.extra.tagline }}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{% if page_title %}{{ page_title }}{% else %}{{ config.title }} — {{ config.extra.tagline }}{% endif %}">
 <meta name="twitter:description" content="{{ page_desc }}">
@@ -56,7 +58,7 @@
 {"@type":"SoftwareSourceCode","name":"eebus","description":{{ config.description | json_encode | safe }},
  "codeRepository":"{{ config.extra.repo }}","programmingLanguage":"Rust","runtimePlatform":"Rust",
  "license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],
- "keywords":"EEBUS, SHIP, SPINE, LPC, LPP, § 14a EnWG, Steuerbox, Rust, no_std","url":"{{ config.base_url }}/","author":{"@type":"Person","name":"{{ config.author }}"}},
+ "keywords":"EEBUS, SHIP, SPINE, LPC, LPP, § 14a EnWG, Steuerbox, Rust, no_std","url":"{{ config.base_url }}/","sameAs":["{{ config.extra.crate }}","{{ config.extra.apidocs }}"],"author":{"@type":"Person","name":"{{ config.author }}"}},
 {"@type":"WebSite","name":"eebus","url":"{{ config.base_url }}/","description":{{ config.description | json_encode | safe }}}
 {%- if section.extra.faq -%},
 {"@type":"FAQPage","mainEntity":[

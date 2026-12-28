@@ -14,6 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use crate::codec::ElementTag;
 use crate::model::{
     CmdData, DeviceConfigurationKeyId, DeviceConfigurationKeyValueData,
     DeviceConfigurationKeyValueDescriptionData, DeviceConfigurationKeyValueDescriptionListData,
@@ -21,10 +22,12 @@ use crate::model::{
     DeviceDiagnosisHeartbeatData, ElectricalConnectionCharacteristicContext,
     ElectricalConnectionCharacteristicData, ElectricalConnectionCharacteristicId,
     ElectricalConnectionCharacteristicListData, ElectricalConnectionCharacteristicType,
-    ElectricalConnectionId, ElectricalConnectionParameterId, FeatureAddress, FeatureType, Function,
-    LoadControlCategory, LoadControlLimitData, LoadControlLimitDescriptionData,
+    ElectricalConnectionId, ElectricalConnectionParameterId, FeatureAddress, FeatureType, Filter,
+    FilterElements, FilterSelectors, Function, LoadControlCategory, LoadControlLimitData,
+    LoadControlLimitDataElements, LoadControlLimitDescriptionData,
     LoadControlLimitDescriptionListData, LoadControlLimitId, LoadControlLimitListData,
-    LoadControlLimitType, MeasurementId, Role, ScaledNumber, ScopeType, UnitOfMeasurement,
+    LoadControlLimitListDataSelectors, LoadControlLimitType, MeasurementId, Role, ScaledNumber,
+    ScopeType, TimePeriodElements, UnitOfMeasurement,
 };
 use crate::spine::{Engine, HeartbeatProducer, LocalFeature, Operations, SpineEvent};
 
@@ -251,6 +254,51 @@ pub fn limit_data(systems: &Systems, now: Duration) -> CmdData {
     CmdData::LoadControlLimitListData(LoadControlLimitListData {
         load_control_limit_data: Some(systems.iter().map(entry).collect()),
     })
+}
+
+/// The `loadControlLimitListData` write that puts `limit` on a peer's limit `id`.
+///
+/// `id` is the peer's own, from [`resolve_writable_limit`]. The limit is a magnitude in both
+/// directions; a production limit goes out negative (LPP §2.8.1). [`LimitWrite::check`] says
+/// beforehand whether the specification allows it.
+///
+/// Send it with [`write_entries`](crate::usecases::write_entries), together with the
+/// [`limit_withdrawals`].
+pub fn limit_write_data(
+    limit: &LimitWrite,
+    id: LoadControlLimitId,
+    direction: Direction,
+) -> CmdData {
+    CmdData::LoadControlLimitListData(LoadControlLimitListData {
+        load_control_limit_data: Some(vec![limit_entry(limit, id, direction)]),
+    })
+}
+
+/// What a write of `limit` has to withdraw: the old `endTime`, where `limit` has no duration
+/// (LPC/LPP §3.4.1.4).
+///
+/// An element left out of a partial write is unchanged. Without this, the end time of an
+/// earlier limit would lift the open-ended one that replaced it. Withdrawing an end time that
+/// is not there changes nothing, so the peer's state need not be known.
+pub fn limit_withdrawals(limit: &LimitWrite, id: LoadControlLimitId) -> Vec<Filter> {
+    if limit.duration.is_some() {
+        return Vec::new();
+    }
+    vec![
+        Filter::delete()
+            .select(FilterSelectors::LoadControlLimitListDataSelectors(
+                LoadControlLimitListDataSelectors { limit_id: Some(id) },
+            ))
+            .covering(FilterElements::LoadControlLimitDataElements(
+                LoadControlLimitDataElements {
+                    time_period: Some(TimePeriodElements {
+                        end_time: Some(ElementTag),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+    ]
 }
 
 pub(super) fn limit_entry(
@@ -1545,5 +1593,57 @@ impl crate::usecases::signals::Signals for ControllableSystemActor {
                 ));
         }
         signals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §3.4.1.4: a limit without a duration carries the delete that withdraws the old
+    /// `endTime`, because an omitted element means "unchanged" and would leave the
+    /// previous duration in force.
+    #[test]
+    fn a_limit_without_a_duration_withdraws_the_old_end_time() {
+        let filters = limit_withdrawals(&LimitWrite::active(4_200.0), LoadControlLimitId(7));
+        assert_eq!(filters.len(), 1);
+
+        let delete = &filters[0];
+        assert!(delete.is_delete());
+        assert!(
+            !delete.is_partial(),
+            "the delete and the update are separate filters"
+        );
+        assert_eq!(
+            delete.selectors.as_deref(),
+            Some(
+                &[FilterSelectors::LoadControlLimitListDataSelectors(
+                    LoadControlLimitListDataSelectors {
+                        limit_id: Some(LoadControlLimitId(7)),
+                    }
+                )][..]
+            ),
+            "the delete names the limit it addresses"
+        );
+        match &delete.elements {
+            Some(FilterElements::LoadControlLimitDataElements(elements)) => {
+                assert!(
+                    elements
+                        .time_period
+                        .as_ref()
+                        .is_some_and(|period| period.end_time.is_some()),
+                    "and the element it withdraws"
+                );
+                assert!(
+                    elements.value.is_none() && elements.is_limit_active.is_none(),
+                    "and nothing else: the value and the activation are being written"
+                );
+            }
+            other => panic!("expected load-control elements, saw {other:?}"),
+        }
+
+        // A limit that *has* a duration writes it, so there is nothing to withdraw.
+        let timed = LimitWrite::active_for(4_200.0, Duration::from_secs(900));
+        assert!(limit_withdrawals(&timed, LoadControlLimitId(7)).is_empty());
     }
 }

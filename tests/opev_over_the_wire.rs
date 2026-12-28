@@ -34,6 +34,8 @@ struct Pair {
     now: Duration,
     guard_events: Vec<GuardEvent>,
     ev_events: Vec<EvEvent>,
+    /// The car's answers with this list get lost.
+    losing: Option<Function>,
 }
 
 impl Pair {
@@ -92,6 +94,7 @@ impl Pair {
             now,
             guard_events: Vec::new(),
             ev_events: Vec::new(),
+            losing: None,
         }
     }
 
@@ -133,8 +136,14 @@ impl Pair {
                 moved = true;
             }
             while let Some(datagram) = self.car.poll_transmit() {
-                self.manager
-                    .handle_datagram(&round_trip(&datagram), self.now);
+                let commands = datagram.payload.iter().flat_map(|p| p.cmd.iter().flatten());
+                let lost = commands
+                    .filter_map(|cmd| cmd.data.as_ref())
+                    .any(|data| Some(Function::from(data.key())) == self.losing);
+                if !lost {
+                    self.manager
+                        .handle_datagram(&round_trip(&datagram), self.now);
+                }
                 moved = true;
             }
             let events: Vec<SpineEvent> = core::iter::from_fn(|| self.car.poll_event()).collect();
@@ -623,6 +632,20 @@ fn a_car_that_takes_only_full_writes_keeps_the_limits_a_write_is_not_about() {
         3,
         "the offer is still on every phase"
     );
+}
+
+/// A car that takes only full writes and never sends its list is limited all the same, ten
+/// seconds later: a cable over its limit cannot wait for good.
+#[test]
+fn a_car_that_keeps_its_list_to_itself_is_limited_after_ten_seconds() {
+    let mut pair = Pair::taking(Operations::read_write_full());
+    pair.losing = Some(Function::LoadControlLimitListData);
+    pair.commission();
+    pair.require(ChargingCurrents::same(10.0));
+    assert_eq!(pair.accepted(), [], "the list may still come");
+
+    pair.advance(Duration::from_secs(10));
+    assert_eq!(pair.ev.ceiling(), ChargingCurrents::same(10.0));
 }
 
 /// A write the car cannot apply is refused, and what was in force stays in force.

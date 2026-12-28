@@ -40,6 +40,8 @@ const THEIR_HEATING: SetpointId = SetpointId(3);
 const THEIR_COOLING: SetpointId = SetpointId(4);
 
 struct Room {
+    /// The room's answers with this list get lost.
+    losing: Option<Function>,
     manager: Engine,
     room: Engine,
     /// What the manager learned about the room's setpoints — one reader for both use cases,
@@ -218,6 +220,7 @@ impl Room {
         }
 
         Self {
+            losing: None,
             manager,
             room,
             setpoints: crht::reader(),
@@ -342,8 +345,14 @@ impl Room {
                 moved = true;
             }
             while let Some(datagram) = self.room.poll_transmit() {
-                self.manager
-                    .handle_datagram(&round_trip(&datagram), self.now);
+                let commands = datagram.payload.iter().flat_map(|p| p.cmd.iter().flatten());
+                let lost = commands
+                    .filter_map(|cmd| cmd.data.as_ref())
+                    .any(|data| Some(Function::from(data.key())) == self.losing);
+                if !lost {
+                    self.manager
+                        .handle_datagram(&round_trip(&datagram), self.now);
+                }
                 moved = true;
             }
 
@@ -1018,6 +1027,31 @@ fn a_room_that_takes_only_full_writes_keeps_its_other_setpoint() {
         actor.temperature(&unit, &hvac::HEATING),
         Some((THEIR_HEATING, 21.5))
     );
+    assert_eq!(
+        actor.temperature(&unit, &hvac::COOLING),
+        Some((THEIR_COOLING, 26.0))
+    );
+}
+
+/// 031-list-writes/SR-020: while the room's list is not known, setting the heating would
+/// delete the cooling's setpoint. The actor says so, reads the list, and the next call works.
+#[test]
+fn a_full_write_is_refused_until_the_list_is_read() {
+    let mut room = Room::taking(eebus::spine::Operations::read_write_full());
+    room.losing = Some(Function::SetpointListData);
+    let unit = room.follow();
+    room.losing = None;
+
+    let actor = room.actor.take().expect("the actor");
+    let set = |room: &mut Room| {
+        actor.set_temperature(&mut room.manager, &unit, &hvac::HEATING, 21.5, room.now)
+    };
+    assert_eq!(set(&mut room), Err(WriteRefused::ListNotRead));
+    room.settle();
+    assert!(set(&mut room).is_ok());
+    room.actor = Some(actor);
+    room.settle();
+    let actor = room.actor.as_ref().expect("the actor");
     assert_eq!(
         actor.temperature(&unit, &hvac::COOLING),
         Some((THEIR_COOLING, 26.0))

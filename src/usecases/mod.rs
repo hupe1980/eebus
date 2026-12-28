@@ -138,5 +138,5 @@ pub mod signals;
 mod unit;
 
 pub use descriptor::{ActorRole, Delivery, FunctionUse, Scenario, Support, UseCaseDescriptor};
-pub use exchange::{publish_entries, write_entries};
+pub use exchange::{WriteError, publish_entries, write_entries};
 pub use unit::UnitId;

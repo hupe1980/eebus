@@ -106,8 +106,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # RustSec advisories, yanked crates, licences and sources, per `deny.toml`. Nightly
-      # as well as per change, because an advisory arrives without a commit.
+      # RustSec advisories, yanked crates, duplicate versions, licences and sources, per
+      # `deny.toml`. Nightly as well as per change, because an advisory arrives without a
+      # commit.
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   docs:

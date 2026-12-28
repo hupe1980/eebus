@@ -367,6 +367,12 @@ pub enum WriteRefused {
         /// The highest.
         max: f64,
     },
+    /// The appliance takes whole lists only, and the list to repeat is not known in full. It
+    /// is being read: try again after the next event of this unit.
+    ///
+    /// Raised only by [`HvacApplianceActor`](super::HvacApplianceActor).
+    #[error("the appliance takes whole lists only, and its list is still being read")]
+    ListNotRead,
 }
 
 /// A Configuration Appliance's view of one server's setpoints, in one scope.

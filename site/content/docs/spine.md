@@ -333,9 +333,33 @@ withdraws a limit's `timePeriod.endTime`, the second writes its new value as a p
 update — so a command's filters are applied **in order**. Answering only the delete removes
 the limit instead of making it open-ended.
 
-`Engine::write_filtered` sends that shape, and the Energy Guard uses it automatically: a
-limit with no duration always carries the delete that withdraws the old `endTime`, since
-omitting the `timePeriod` would leave the previous end time in force.
+The Energy Guard and the battery manager send that shape on their own.
+`Engine::write_filtered` sends any other.
+
+### Change one entry of a peer's list
+
+`write_entries` changes the entries you name, withdraws the elements you name, and leaves the
+rest of the list alone, whatever kind of write the peer takes:
+
+```rust
+use eebus::usecases::{WriteError, limitation, write_entries};
+
+let data = limitation::limit_write_data(&limit, id, direction);
+let withdraw = limitation::limit_withdrawals(&limit, id); // the old end time, if `limit` has none
+match write_entries(&mut engine, &client, &target, data, withdraw, now) {
+    Ok(request) => { /* ResultReceived answers it */ }
+    Err(WriteError::ListNotRead(function)) => { engine.read(&target, &client, function, now); }
+    Err(error) => return Err(error.into()),
+}
+```
+
+| The peer's `possibleOperations` | What is sent |
+|---|---|
+| `write` with `partial`, or none announced | the entries and the withdrawals, in one command |
+| `write` without `partial` | its whole list as last read, with the same changes made |
+
+A peer of the second kind deletes whatever a write leaves out. While its list has not been
+read in full, `write_entries` sends nothing and returns `WriteError::ListNotRead`.
 
 **Reads go the same way.** `Engine::read_filtered` asks for part of a function, which §7.1.3
 and §7.5.3 both describe: "where is your `LoadControl` feature?" costs a few hundred bytes
